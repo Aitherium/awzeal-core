@@ -181,6 +181,42 @@ __global__ void k_rmsnorm(
     }
 }
 
+/* Fused residual add + RMSNorm (DeepInfer Dec 1 norm_forward residual pattern):
+ * Bit-exact equivalent of k_add_vec(x, att) followed by k_rmsnorm(y, x, w, n, eps),
+ * eliminating 128 kernel launches + 128 full d_x global-memory reads per decode step. */
+__global__ void k_add_rmsnorm(
+    float * __restrict__ y, float * __restrict__ x, const float * __restrict__ att,
+    const float * __restrict__ w, uint32_t n, float eps
+) {
+    const uint32_t t = blockIdx.x;
+    float *xt = x + (size_t)t * n;
+    const float *at = att + (size_t)t * n;
+    float *yt = y + (size_t)t * n;
+    double sum = 0.0;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xt[i] + at[i];
+        xt[i] = v;
+        double dv = (double)v;
+        sum += dv * dv;
+    }
+    __shared__ double s_sum[8];
+    uint32_t lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0u) s_sum[wid] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        double tot = 0.0;
+        uint32_t nw = blockDim.x >> 5;
+        for (uint32_t k = 0; k < nw; k++) tot += s_sum[k];
+        s_sum[0] = (double)(1.0f / sqrtf((float)(tot / (double)n) + eps));
+    }
+    __syncthreads();
+    float sc = (float)s_sum[0];
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        yt[i] = (xt[i] * sc) * w[i];
+    }
+}
+
 /* Sign multiply + normalized Sylvester-Walsh-Hadamard (block_size <= 1024) */
 __global__ void k_fwht_sign(
     float * __restrict__ out, const float * __restrict__ in, const float * __restrict__ sign,
@@ -581,6 +617,24 @@ typedef struct {
     int fgate_f, fup_f, fdown_f;
 } GpuLayer;
 
+#define AWZEAL_SAMP_MAX_BATCH    8u
+#define AWZEAL_SAMP_MAX_RECENT_B 256u
+#define AWZEAL_SAMP_TOP_CAP      1024u
+#define AWZEAL_SAMP_STAGE1_BLKS  64u
+
+typedef struct {
+    uint64_t seed[AWZEAL_SAMP_MAX_BATCH];
+    float    temperature[AWZEAL_SAMP_MAX_BATCH];
+    int32_t  top_k[AWZEAL_SAMP_MAX_BATCH];
+    float    top_p[AWZEAL_SAMP_MAX_BATCH];
+    float    min_p[AWZEAL_SAMP_MAX_BATCH];
+    float    repeat_penalty[AWZEAL_SAMP_MAX_BATCH];
+    float    presence_penalty[AWZEAL_SAMP_MAX_BATCH];
+    uint32_t n_recent[AWZEAL_SAMP_MAX_BATCH];
+    uint32_t do_sample[AWZEAL_SAMP_MAX_BATCH];
+    int32_t  recent_ids[AWZEAL_SAMP_MAX_BATCH][AWZEAL_SAMP_MAX_RECENT_B];
+} AwzealBatchSampleCtrl;
+
 typedef struct {
     bz_model_desc_t desc;
     GpuLayer L[64];
@@ -635,6 +689,26 @@ typedef struct {
     float    *h_sample_max;
     cudaGraphExec_t batch_graphs[4];
     uint64_t decode_graph_hits;
+    /* DeepInfer Dec 1-derived Bucketed Target-Sampling CUDA Graphs + Mapped Pinned I/O + ZOS Async Event */
+    AwzealBatchSampleCtrl *h_samp_ctrl;
+    AwzealBatchSampleCtrl *d_samp_ctrl;
+    float    *d_samp_blk_max;    /* [8 * 64] */
+    int32_t  *d_samp_blk_idx;    /* [8 * 64] */
+    float    *d_samp_row_max;    /* [8] */
+    int32_t  *d_samp_row_argmax; /* [8] */
+    uint32_t *d_samp_cand_cnt;   /* [8] */
+    int32_t  *d_samp_cands;      /* [8 * 1024] */
+    float    *d_samp_scores;     /* [8 * 1024] */
+    int32_t  *d_batch_sampled;   /* [16] */
+    int32_t  *h_batch_sampled;   /* [16] pinned + mapped */
+    int32_t  *d_batch_sampled_mapped; /* zero-copy device alias (NULL if unmapped) */
+    int32_t  *d_batch_argmax_mapped;  /* zero-copy device alias (NULL if unmapped) */
+    cudaGraphExec_t sample_graphs[4];
+    uint64_t sample_graph_hits;
+    cudaEvent_t step_done_ev;
+    int      async_pending;
+    int      async_need_sample;
+    uint32_t async_B;
     cudaStream_t stream;
     int ready;
     uint64_t fwd_calls;
@@ -803,10 +877,12 @@ static int gpu_forward_full(
     cudaMemcpyAsync(gm->d_x, gm->h_x_in, x_b, cudaMemcpyHostToDevice, gm->stream);
     cudaMemcpyAsync(gm->d_pos, gm->h_pos, sizeof(uint32_t), cudaMemcpyHostToDevice, gm->stream);
 
-    /* 2. Run ALL layers 100% on GPU — ZERO CPU syncs! */
+    /* 2. Run ALL layers 100% on GPU — ZERO CPU syncs! (Fused residual+RMSNorm) */
+    if (m->n_layer > 0) {
+        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->L[0].attn_norm, E, m->eps);
+    }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
-        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->attn_norm, E, m->eps);
 
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
@@ -862,8 +938,7 @@ static int gpu_forward_full(
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, T, gm->d_att);
         }
 
-        k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
-        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->post_norm, E, m->eps);
+        k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, T, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, T, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->fup_f);
@@ -871,7 +946,11 @@ static int gpu_forward_full(
         k_swiglu<<<(T * F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, T * F);
         gpu_prep_q8(gm, gm->d_g, F, T, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, T, gm->d_att);
-        k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
+        if (il + 1 < m->n_layer) {
+            k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
+        } else {
+            k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
+        }
     }
 
     /* 3. Final norm + lm_head (full vocab, batch argmax for speculative verify, or N-candidate subset) */
@@ -954,9 +1033,11 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
     const uint32_t CH = (uint32_t)m->conv_ch, VD = (uint32_t)m->v_dim, KD = (uint32_t)m->key_dim;
     const uint32_t CK = (uint32_t)m->conv_k, S = (uint32_t)m->d_state, HV = (uint32_t)m->dt_rank, HKk = (uint32_t)m->n_group;
 
+    if (m->n_layer > 0) {
+        k_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->L[0].attn_norm, E, m->eps);
+    }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
-        k_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->attn_norm, E, m->eps);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, 1u, gm->d_big);
@@ -999,8 +1080,7 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
             gpu_prep_q8(gm, gm->d_o, OW, 1u, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, 1u, gm->d_att);
         }
-        k_add_vec<<<(E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, E);
-        k_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->post_norm, E, m->eps);
+        k_add_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, 1u, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, 1u, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->fup_f);
@@ -1008,9 +1088,15 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
         k_swiglu<<<(F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, F);
         gpu_prep_q8(gm, gm->d_g, F, 1u, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, 1u, gm->d_att);
-        k_add_vec<<<(E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, E);
+        if (il + 1 < m->n_layer) {
+            k_add_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
+        } else {
+            k_add_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->d_out_norm, E, m->eps);
+        }
     }
-    k_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_out_norm, E, m->eps);
+    if (m->n_layer == 0) {
+        k_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_out_norm, E, m->eps);
+    }
     gpu_prep_q8(gm, gm->d_xn, E, 1u, m->output.folded);
     gpu_matmul(gm, gm->d_output, m->output.type, (uint32_t)m->n_vocab, E, 1u, gm->d_logits);
     k_argmax_vocab<<<1, 256, 0, gm->stream>>>(gm->d_logits, (uint32_t)m->n_vocab, gm->d_argmax);
@@ -1183,8 +1269,44 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     cudaHostAlloc(&gm->h_pos, sizeof(uint32_t), cudaHostAllocDefault);
     cudaHostAlloc(&gm->h_batch_slots,  16 * sizeof(uint32_t), cudaHostAllocDefault);
     cudaHostAlloc(&gm->h_batch_pos,    16 * sizeof(uint32_t), cudaHostAllocDefault);
-    cudaHostAlloc(&gm->h_batch_argmax, 16 * sizeof(int32_t), cudaHostAllocDefault);
+    cudaHostAlloc(&gm->h_batch_argmax, 16 * sizeof(int32_t),  cudaHostAllocMapped);
     cudaHostAlloc(&gm->h_argmax, sizeof(int32_t), cudaHostAllocDefault);
+
+    /* DeepInfer Dec 1-derived Batched Target-Sampling CUDA Graph + Mapped Pinned I/O + ZOS Async Event */
+    cudaMalloc(&gm->d_samp_ctrl,       sizeof(AwzealBatchSampleCtrl));
+    cudaMalloc(&gm->d_samp_blk_max,    AWZEAL_SAMP_MAX_BATCH * AWZEAL_SAMP_STAGE1_BLKS * sizeof(float));
+    cudaMalloc(&gm->d_samp_blk_idx,    AWZEAL_SAMP_MAX_BATCH * AWZEAL_SAMP_STAGE1_BLKS * sizeof(int32_t));
+    cudaMalloc(&gm->d_samp_row_max,    AWZEAL_SAMP_MAX_BATCH * sizeof(float));
+    cudaMalloc(&gm->d_samp_row_argmax, AWZEAL_SAMP_MAX_BATCH * sizeof(int32_t));
+    cudaMalloc(&gm->d_samp_cand_cnt,   AWZEAL_SAMP_MAX_BATCH * sizeof(uint32_t));
+    cudaMalloc(&gm->d_samp_cands,      AWZEAL_SAMP_MAX_BATCH * AWZEAL_SAMP_TOP_CAP * sizeof(int32_t));
+    cudaMalloc(&gm->d_samp_scores,     AWZEAL_SAMP_MAX_BATCH * AWZEAL_SAMP_TOP_CAP * sizeof(float));
+    cudaMalloc(&gm->d_batch_sampled,   16 * sizeof(int32_t));
+    cudaHostAlloc(&gm->h_samp_ctrl,     sizeof(AwzealBatchSampleCtrl), cudaHostAllocDefault);
+    cudaHostAlloc(&gm->h_batch_sampled, 16 * sizeof(int32_t), cudaHostAllocMapped);
+    memset(gm->h_samp_ctrl, 0, sizeof(AwzealBatchSampleCtrl));
+
+    gm->d_batch_argmax_mapped  = NULL;
+    gm->d_batch_sampled_mapped = NULL;
+    {
+        int dev_id = 0;
+        cudaDeviceProp prop;
+        if (cudaGetDevice(&dev_id) == cudaSuccess &&
+            cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess &&
+            prop.canMapHostMemory) {
+            void *p_arg = NULL, *p_smp = NULL;
+            if (cudaHostGetDevicePointer(&p_arg, gm->h_batch_argmax, 0) == cudaSuccess) {
+                gm->d_batch_argmax_mapped = (int32_t *)p_arg;
+            }
+            if (cudaHostGetDevicePointer(&p_smp, gm->h_batch_sampled, 0) == cudaSuccess) {
+                gm->d_batch_sampled_mapped = (int32_t *)p_smp;
+            }
+        }
+    }
+    cudaEventCreateWithFlags(&gm->step_done_ev, cudaEventDisableTiming);
+    gm->async_pending = 0;
+    gm->async_need_sample = 0;
+    gm->async_B = 0;
 
     gm->ready = 1;
     hooks->gpu_forward = gpu_forward_full;

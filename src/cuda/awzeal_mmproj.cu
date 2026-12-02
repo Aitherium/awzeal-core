@@ -520,6 +520,68 @@ __global__ void k_mm_residual_add_bias_f16(
     }
 }
 
+/* Fused residual + bias -> FP16 store to x0, then bit-exact LayerNorm -> FP16 dst
+ * (DeepInfer Dec 1 fused_linear_add_norm epilogue pattern for SM_89/SM_120/SM_121). */
+__global__ void k_mm_residual_bias_layernorm(
+    __half       * __restrict__ x0,
+    const __half * src,
+    const float  * __restrict__ bias,
+    const float  * __restrict__ ln_w,
+    const float  * __restrict__ ln_b,
+    __half       * dst,
+    int D, float eps
+) {
+    int row = blockIdx.x;
+    __half       *r = x0  + (size_t)row * D;
+    const __half *s = src + (size_t)row * D;
+    __half       *o = dst + (size_t)row * D;
+
+    __shared__ float smem[16];
+    int tid    = threadIdx.x;
+    int lane   = tid & 31;
+    int warp   = tid >> 5;
+    int nwarps = blockDim.x >> 5;
+
+    float sum = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        float v = __half2float(r[i]) + __half2float(s[i]) + bias[i];
+        __half h = __float2half_rn(v);
+        r[i] = h;
+        sum += __half2float(h);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int wi = 0; wi < nwarps; wi++) tot += smem[wi];
+        smem[0] = tot / (float)D;
+    }
+    __syncthreads();
+    float mean = smem[0];
+
+    float var = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        float diff = __half2float(r[i]) - mean;
+        var += diff * diff;
+    }
+    var = warp_reduce_sum(var);
+    if (lane == 0) smem[warp] = var;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int wi = 0; wi < nwarps; wi++) tot += smem[wi];
+        smem[0] = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    float inv_std = smem[0];
+
+    for (int i = tid; i < D; i += blockDim.x) {
+        float v = (__half2float(r[i]) - mean) * inv_std * ln_w[i] + ln_b[i];
+        o[i] = __float2half_rn(v);
+    }
+}
+
 /* Fused bias + tanh GELU in-place on [rows, cols] FP16 */
 __global__ void k_mm_gelu_bias_f16(
     __half * __restrict__ x, const float * __restrict__ bias, int rows, int cols
@@ -1100,15 +1162,16 @@ extern "C" int awzeal_mmproj_encode_rgb(
         k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_pre_ln_w, mm->d_pre_ln_b, mm->d_x0, D, mm->eps);
     }
 
-    /* 5. 27 ViT transformer layers */
+    /* 5. 27 ViT transformer layers (with fused residual+bias+LayerNorm epilogues) */
     float kq_scale = 1.0f / sqrtf((float)mm->d_head);
     size_t fa_shmem = (size_t)(2 * VIT_FA_BK * mm->d_head) * sizeof(__half);
 
+    if (mm->n_layer > 0) {
+        k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, mm->layers[0].d_ln1_w, mm->layers[0].d_ln1_b, mm->d_x1, D, mm->eps);
+    }
+
     for (int l = 0; l < mm->n_layer; l++) {
         const MmLayer *L = &mm->layers[l];
-
-        /* LN1: d_x0 -> d_x1 */
-        k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, L->d_ln1_w, L->d_ln1_b, mm->d_x1, D, mm->eps);
 
         /* QKV projection: d_big[N, 3*D] = d_x1[N, D] @ qkv_w^T + qkv_b */
         if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->qkv_w, mm->d_big) != 0) return -5;
@@ -1132,16 +1195,10 @@ extern "C" int awzeal_mmproj_encode_rgb(
                 mm->d_big, mm->d_x1, N, D, mm->d_head, kq_scale);
         }
 
-        /* Attention output proj: d_big[N, D] = d_x1[N, D] @ out_w^T, then residual + bias into d_x0 */
+        /* Attention output proj: d_big[N, D] = d_x1[N, D] @ out_w^T, then fused residual + bias + LN2 -> d_x1 */
         if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->out_w, mm->d_big) != 0) return -6;
-        {
-            size_t tot = (size_t)N * (size_t)D;
-            k_mm_residual_add_bias_f16<<<(unsigned int)((tot + 255u) / 256u), 256, 0, st>>>(
-                mm->d_x0, mm->d_big, L->d_out_b, N, D);
-        }
-
-        /* LN2: d_x0 -> d_x1 */
-        k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, L->d_ln2_w, L->d_ln2_b, mm->d_x1, D, mm->eps);
+        k_mm_residual_bias_layernorm<<<N, 256, 0, st>>>(
+            mm->d_x0, mm->d_big, L->d_out_b, L->d_ln2_w, L->d_ln2_b, mm->d_x1, D, mm->eps);
 
         /* FFN up: d_big[N, F] = d_x1[N, D] @ ffn_up_w^T, then fused bias + tanh GELU */
         if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->ffn_up_w, mm->d_big) != 0) return -7;
@@ -1151,17 +1208,22 @@ extern "C" int awzeal_mmproj_encode_rgb(
                 mm->d_big, L->d_ffn_up_b, N, F);
         }
 
-        /* FFN down: d_x1[N, D] = d_big[N, F] @ ffn_dn_w^T, then residual + bias into d_x0 */
+        /* FFN down: d_x1[N, D] = d_big[N, F] @ ffn_dn_w^T, then fused residual + bias + next LN1 (or post_ln) */
         if (mm_gemm_f16(mm, mm->d_big, N, F, &L->ffn_dn_w, mm->d_x1) != 0) return -8;
-        {
-            size_t tot = (size_t)N * (size_t)D;
-            k_mm_residual_add_bias_f16<<<(unsigned int)((tot + 255u) / 256u), 256, 0, st>>>(
-                mm->d_x0, mm->d_x1, L->d_ffn_dn_b, N, D);
+        if (l + 1 < mm->n_layer) {
+            const MmLayer *Ln = &mm->layers[l + 1];
+            k_mm_residual_bias_layernorm<<<N, 256, 0, st>>>(
+                mm->d_x0, mm->d_x1, L->d_ffn_dn_b, Ln->d_ln1_w, Ln->d_ln1_b, mm->d_x1, D, mm->eps);
+        } else {
+            k_mm_residual_bias_layernorm<<<N, 256, 0, st>>>(
+                mm->d_x0, mm->d_x1, L->d_ffn_dn_b, mm->d_post_ln_w, mm->d_post_ln_b, mm->d_x1, D, mm->eps);
         }
     }
 
-    /* 6. Post-LayerNorm on [N, D] -> d_x1 (already in 2x2 merge order -> zero-copy [N_vis, 4*D]!) */
-    k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_post_ln_w, mm->d_post_ln_b, mm->d_x1, D, mm->eps);
+    /* 6. Post-LayerNorm already fused into final layer when n_layer > 0 (d_x1 in 2x2 merge order -> zero-copy!) */
+    if (mm->n_layer == 0) {
+        k_mm_layernorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_post_ln_w, mm->d_post_ln_b, mm->d_x1, D, mm->eps);
+    }
 
     /* 7. Merger MLP: mm.0 (4608 -> 4608) + bias + tanh GELU -> mm.2 (4608 -> 5120) + bias -> FP32 */
     int merged_d = D * mm->merge_size * mm->merge_size;

@@ -529,6 +529,71 @@ __global__ void k_argmax_vocab_b(const float * __restrict__ logits, uint32_t V, 
     if (threadIdx.x == 0u) out_ids[b] = s_i[0];
 }
 
+/* Full-bandwidth 2-stage batched argmax (64 blocks/row across all SMs, exact smallest-id tie-break) */
+__global__ void k_argmax_vocab_b_s1(
+    const float * __restrict__ logits, uint32_t V,
+    float * __restrict__ blk_max, int32_t * __restrict__ blk_idx
+) {
+    const uint32_t b = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const float *row = logits + (size_t)b * V;
+    float best_v = -3.0e38f;
+    int32_t best_i = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + tid; i < V; i += stride) {
+        float v = row[i];
+        if (v > best_v || (v == best_v && (int32_t)i < best_i)) { best_v = v; best_i = (int32_t)i; }
+    }
+    uint32_t lane = tid & 31u, wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0u) { s_v[wid] = best_v; s_i[wid] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = s_v[0]; int32_t fi = s_i[0];
+        for (uint32_t k = 1u; k < (blockDim.x >> 5); k++) {
+            if (s_v[k] > fv || (s_v[k] == fv && s_i[k] < fi)) { fv = s_v[k]; fi = s_i[k]; }
+        }
+        size_t o = (size_t)b * gridDim.x + blockIdx.x;
+        blk_max[o] = fv;
+        blk_idx[o] = fi;
+    }
+}
+
+__global__ void k_argmax_vocab_b_s2(
+    const float * __restrict__ blk_max, const int32_t * __restrict__ blk_idx,
+    uint32_t n_blk, int32_t * __restrict__ out_ids
+) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    size_t base = (size_t)b * n_blk;
+    float best_v = (tid < n_blk) ? blk_max[base + tid] : -3.0e38f;
+    int32_t best_i = (tid < n_blk) ? blk_idx[base + tid] : 0x7FFFFFFF;
+    uint32_t lane = tid & 31u, wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[4];
+    __shared__ int32_t s_i[4];
+    if (lane == 0u) { s_v[wid] = best_v; s_i[wid] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = s_v[0]; int32_t fi = s_i[0];
+        uint32_t nw = blockDim.x >> 5;
+        for (uint32_t k = 1u; k < nw; k++) {
+            if (s_v[k] > fv || (s_v[k] == fv && s_i[k] < fi)) { fv = s_v[k]; fi = s_i[k]; }
+        }
+        out_ids[b] = fi;
+    }
+}
+
 extern "C" int awzeal_cuda_num_slots(void) {
     return (g_gpu_model && g_gpu_model->ready) ? (int)g_gpu_model->num_slots : 0;
 }
@@ -1032,9 +1097,11 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
     int32_t sec0 = m->rope_sections[0], sec1 = m->rope_sections[1], sec2 = m->rope_sections[2];
     if (sec0 == 0 && sec1 == 0 && sec2 == 0) { sec0 = 11; sec1 = 11; sec2 = 10; }
 
+    if (m->n_layer > 0) {
+        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->L[0].attn_norm, E, m->eps);
+    }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
-        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->attn_norm, E, m->eps);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, T, gm->d_big);
@@ -1088,8 +1155,7 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
             gpu_prep_q8(gm, gm->d_o, OW, T, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, T, gm->d_att);
         }
-        k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
-        k_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->post_norm, E, m->eps);
+        k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, T, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, T, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->fup_f);
@@ -1097,7 +1163,11 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
         k_swiglu<<<(T * F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, T * F);
         gpu_prep_q8(gm, gm->d_g, F, T, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, T, gm->d_att);
-        k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
+        if (il + 1 < m->n_layer) {
+            k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
+        } else {
+            k_add_vec<<<(T * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, T * E);
+        }
     }
 
     if (want_argmax && out_argmax) {
@@ -1121,12 +1191,9 @@ extern "C" int awzeal_cuda_slot_prefill(
 }
 
 /* Bucketed Full-Batch Continuous Decode (B in {1, 2, 4, 8} -> 1 cudaGraphLaunch for ALL B users!) */
-extern "C" int awzeal_cuda_batch_step(
-    const float *x_in, const uint32_t *slot_ids, const uint32_t *positions,
-    uint32_t B, int32_t *out_argmax
+static int _awzeal_batch_step_enqueue(
+    GpuModelCtx *gm, const float *x_in, const uint32_t *slot_ids, const uint32_t *positions, uint32_t B
 ) {
-    if (!g_gpu_model || !g_gpu_model->ready || B == 0u || B > 8u || !x_in || !slot_ids || !positions || !out_argmax) return -1;
-    GpuModelCtx *gm = g_gpu_model;
     const bz_model_desc_t *m = &gm->desc;
     const uint32_t E = (uint32_t)m->n_embd;
 
@@ -1147,8 +1214,6 @@ extern "C" int awzeal_cuda_batch_step(
 
     if (gm->batch_graphs[bucket]) {
         if (cudaGraphLaunch(gm->batch_graphs[bucket], gm->stream) != cudaSuccess) return -2;
-        if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -3;
-        memcpy(out_argmax, gm->h_batch_argmax, (size_t)B * sizeof(int32_t));
         gm->decode_graph_hits++;
         gm->fwd_calls++;
         return 0;
@@ -1168,9 +1233,11 @@ extern "C" int awzeal_cuda_batch_step(
     cudaMemcpyAsync(gm->d_batch_slots, gm->h_batch_slots, (size_t)Bp * sizeof(uint32_t), cudaMemcpyHostToDevice, gm->stream);
     cudaMemcpyAsync(gm->d_batch_pos,   gm->h_batch_pos,   (size_t)Bp * sizeof(uint32_t), cudaMemcpyHostToDevice, gm->stream);
 
+    if (m->n_layer > 0) {
+        k_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->L[0].attn_norm, E, m->eps);
+    }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
-        k_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->attn_norm, E, m->eps);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, Bp, gm->d_big);
@@ -1230,8 +1297,7 @@ extern "C" int awzeal_cuda_batch_step(
             gpu_prep_q8(gm, gm->d_o, OW, Bp, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, Bp, gm->d_att);
         }
-        k_add_vec<<<(Bp * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, Bp * E);
-        k_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, L->post_norm, E, m->eps);
+        k_add_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, Bp, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, Bp, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, Bp, L->fup_f);
@@ -1239,21 +1305,36 @@ extern "C" int awzeal_cuda_batch_step(
         k_swiglu<<<(Bp * F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, Bp * F);
         gpu_prep_q8(gm, gm->d_g, F, Bp, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, Bp, gm->d_att);
-        k_add_vec<<<(Bp * E + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_x, gm->d_att, Bp * E);
+        if (il + 1 < m->n_layer) {
+            k_add_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
+        } else {
+            k_add_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->d_out_norm, E, m->eps);
+        }
     }
 
-    /* ONE batched lm_head + ONE batched argmax across all Bp users! */
-    k_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_out_norm, E, m->eps);
+    /* ONE batched lm_head + full-bandwidth 2-stage argmax with zero-copy mapped pinned output! */
+    if (m->n_layer == 0) {
+        k_rmsnorm<<<Bp, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_out_norm, E, m->eps);
+    }
     gpu_prep_q8(gm, gm->d_xn, E, Bp, m->output.folded);
     gpu_matmul(gm, gm->d_output, m->output.type, (uint32_t)m->n_vocab, E, Bp, gm->d_logits);
-    k_argmax_vocab_b<<<Bp, 256, 0, gm->stream>>>(gm->d_logits, (uint32_t)m->n_vocab, gm->d_batch_argmax);
-    cudaMemcpyAsync(gm->h_batch_argmax, gm->d_batch_argmax, (size_t)Bp * sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
+    int32_t *arg_dst = gm->d_batch_argmax_mapped ? gm->d_batch_argmax_mapped : gm->d_batch_argmax;
+    k_argmax_vocab_b_s1<<<dim3(AWZEAL_SAMP_STAGE1_BLKS, Bp, 1u), 256, 0, gm->stream>>>(
+        gm->d_logits, (uint32_t)m->n_vocab, gm->d_samp_blk_max, gm->d_samp_blk_idx
+    );
+    k_argmax_vocab_b_s2<<<Bp, 64, 0, gm->stream>>>(
+        gm->d_samp_blk_max, gm->d_samp_blk_idx, AWZEAL_SAMP_STAGE1_BLKS, arg_dst
+    );
+    if (!gm->d_batch_argmax_mapped) {
+        cudaMemcpyAsync(gm->h_batch_argmax, gm->d_batch_argmax, (size_t)Bp * sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
+    }
 
     if (capturing) {
         cudaGraph_t graph = NULL;
         if (cudaStreamEndCapture(gm->stream, &graph) == cudaSuccess && graph) {
             if (cudaGraphInstantiate(&gm->batch_graphs[bucket], graph, NULL, NULL, 0) == cudaSuccess) {
-                fprintf(stderr, "[awzeal-cuda] v1.1 ZEAL-BATCH CUDA GRAPH CAPTURED (B=%u, 1 launch for %u concurrent users!)\n", Bp, Bp);
+                fprintf(stderr, "[awzeal-cuda] v1.2 ZEAL-BATCH CUDA GRAPH CAPTURED (B=%u, fused-norm + %s output!)\n",
+                        Bp, gm->d_batch_argmax_mapped ? "zero-copy-mapped" : "pinned-d2h");
                 if (cudaGraphLaunch(gm->batch_graphs[bucket], gm->stream) != cudaSuccess) {
                     cudaGraphDestroy(graph);
                     return -5;
@@ -1262,9 +1343,20 @@ extern "C" int awzeal_cuda_batch_step(
             cudaGraphDestroy(graph);
         }
     }
+    gm->fwd_calls++;
+    return 0;
+}
+
+extern "C" int awzeal_cuda_batch_step(
+    const float *x_in, const uint32_t *slot_ids, const uint32_t *positions,
+    uint32_t B, int32_t *out_argmax
+) {
+    if (!g_gpu_model || !g_gpu_model->ready || B == 0u || B > 8u || !x_in || !slot_ids || !positions || !out_argmax) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    int rc = _awzeal_batch_step_enqueue(gm, x_in, slot_ids, positions, B);
+    if (rc != 0) return rc;
     if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -4;
     memcpy(out_argmax, gm->h_batch_argmax, (size_t)B * sizeof(int32_t));
-    gm->fwd_calls++;
     return 0;
 }
 
@@ -1389,13 +1481,483 @@ static int _cmp_cand_desc(const void *a, const void *b) {
     return 0;
 }
 
-static uint64_t _splitmix64(uint64_t x) {
+__device__ __host__ __forceinline__ uint64_t _splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
 
+/* O(1) open-addressed host dedup (512-slot power-of-2 table, replaces legacy O(N^2) loop) */
+static uint32_t _dedup_recent_ids(const int32_t *src, uint32_t n_src, uint32_t V, int32_t *dst, uint32_t max_out) {
+    int32_t tab[512];
+    for (int i = 0; i < 512; i++) tab[i] = -1;
+    uint32_t n_out = 0u;
+    uint32_t lim = (n_src > max_out) ? max_out : n_src;
+    for (uint32_t i = 0; i < lim; i++) {
+        int32_t tid = src[i];
+        if (tid < 0 || (uint32_t)tid >= V) continue;
+        uint32_t h = ((uint32_t)tid * 2654435761u) & 511u;
+        int dup = 0;
+        while (tab[h] != -1) {
+            if (tab[h] == tid) { dup = 1; break; }
+            h = (h + 1u) & 511u;
+        }
+        if (!dup) {
+            tab[h] = tid;
+            dst[n_out++] = tid;
+        }
+    }
+    return n_out;
+}
+
+/* ---------------------------------------------------------------------------
+ * DeepInfer Dec 1-Derived 100%-On-GPU Bucketed Target-Sampling CUDA Graphs
+ * + Mapped Pinned-Host Zero-Copy Output + Zero-Overhead Scheduling (ZOS) API
+ *
+ * Eliminates:
+ *   - Per-slot serial sampling loop & 2*B extra cudaStreamSynchronize stalls
+ *   - Unpinned host stack H2D copies & CPU qsort candidate transfers
+ * Captures ALL B lanes (penalties -> parallel max -> collect -> shmem bitonic
+ * sort -> top_k/min_p/top_p/SplitMix64 -> mapped pinned output) in 1 graph!
+ * --------------------------------------------------------------------------- */
+
+__global__ void k_batch_apply_penalties(
+    float * __restrict__ logits, uint32_t V,
+    const AwzealBatchSampleCtrl * __restrict__ ctrl
+) {
+    const uint32_t b   = blockIdx.y;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!ctrl->do_sample[b]) return;
+    if (idx >= ctrl->n_recent[b]) return;
+    float rep  = ctrl->repeat_penalty[b];
+    float pres = ctrl->presence_penalty[b];
+    if (rep == 1.0f && pres == 0.0f) return;
+    int32_t tid = ctrl->recent_ids[b][idx];
+    if (tid < 0 || (uint32_t)tid >= V) return;
+    float *row = logits + (size_t)b * V;
+    float v = row[tid];
+    if (rep != 1.0f && rep > 0.0f) {
+        v = (v > 0.0f) ? (v / rep) : (v * rep);
+    }
+    if (pres != 0.0f) {
+        v -= pres;
+    }
+    row[tid] = v;
+}
+
+__global__ void k_batch_max_s1(
+    const float * __restrict__ logits, uint32_t V,
+    const AwzealBatchSampleCtrl * __restrict__ ctrl,
+    float * __restrict__ blk_max, int32_t * __restrict__ blk_idx
+) {
+    const uint32_t b = blockIdx.y;
+    if (!ctrl->do_sample[b]) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const float *row = logits + (size_t)b * V;
+    float best_v = -3.0e38f;
+    int32_t best_i = 0;
+    for (uint32_t i = blockIdx.x * blockDim.x + tid; i < V; i += stride) {
+        float v = row[i];
+        if (v > best_v || (v == best_v && (int32_t)i < best_i)) { best_v = v; best_i = (int32_t)i; }
+    }
+    uint32_t lane = tid & 31u, wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0u) { s_v[wid] = best_v; s_i[wid] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = s_v[0]; int32_t fi = s_i[0];
+        for (uint32_t k = 1u; k < (blockDim.x >> 5); k++) {
+            if (s_v[k] > fv || (s_v[k] == fv && s_i[k] < fi)) { fv = s_v[k]; fi = s_i[k]; }
+        }
+        size_t o = (size_t)b * gridDim.x + blockIdx.x;
+        blk_max[o] = fv;
+        blk_idx[o] = fi;
+    }
+}
+
+__global__ void k_batch_max_s2(
+    const AwzealBatchSampleCtrl * __restrict__ ctrl,
+    const float * __restrict__ blk_max, const int32_t * __restrict__ blk_idx,
+    const int32_t * __restrict__ argmax_ids,
+    uint32_t n_blk,
+    float * __restrict__ row_max, int32_t * __restrict__ row_argmax,
+    uint32_t * __restrict__ cand_cnt,
+    int32_t * __restrict__ out_ids
+) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (!ctrl->do_sample[b]) {
+        if (tid == 0u && argmax_ids) out_ids[b] = argmax_ids[b];
+        return;
+    }
+    size_t base = (size_t)b * n_blk;
+    float best_v = (tid < n_blk) ? blk_max[base + tid] : -3.0e38f;
+    int32_t best_i = (tid < n_blk) ? blk_idx[base + tid] : 0x7FFFFFFF;
+    uint32_t lane = tid & 31u, wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[4];
+    __shared__ int32_t s_i[4];
+    if (lane == 0u) { s_v[wid] = best_v; s_i[wid] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float fv = s_v[0]; int32_t fi = s_i[0];
+        uint32_t nw = blockDim.x >> 5;
+        for (uint32_t k = 1u; k < nw; k++) {
+            if (s_v[k] > fv || (s_v[k] == fv && s_i[k] < fi)) { fv = s_v[k]; fi = s_i[k]; }
+        }
+        row_max[b]    = fv;
+        row_argmax[b] = fi;
+        cand_cnt[b]   = 0u;
+        if (ctrl->temperature[b] <= 1e-5f) {
+            out_ids[b] = fi;
+        }
+    }
+}
+
+__global__ void k_batch_collect_cands(
+    const float * __restrict__ logits, uint32_t V,
+    const AwzealBatchSampleCtrl * __restrict__ ctrl,
+    const float * __restrict__ row_max,
+    int32_t * __restrict__ out_cands, float * __restrict__ out_scores,
+    uint32_t * __restrict__ cand_cnt
+) {
+    const uint32_t b = blockIdx.y;
+    if (!ctrl->do_sample[b]) return;
+    float temp = ctrl->temperature[b];
+    if (temp <= 1e-5f) return;
+    float mp = ctrl->min_p[b];
+    float floor_p = (mp > 1e-4f && mp < 0.99f) ? mp : 1e-4f;
+    float cutoff = row_max[b] + temp * logf(floor_p);
+    const float *row = logits + (size_t)b * V;
+    int32_t *c_dst = out_cands  + (size_t)b * AWZEAL_SAMP_TOP_CAP;
+    float   *s_dst = out_scores + (size_t)b * AWZEAL_SAMP_TOP_CAP;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += stride) {
+        float v = row[i];
+        if (v >= cutoff) {
+            uint32_t pos = atomicAdd(&cand_cnt[b], 1u);
+            if (pos < AWZEAL_SAMP_TOP_CAP) {
+                c_dst[pos] = (int32_t)i;
+                s_dst[pos] = v;
+            }
+        }
+    }
+}
+
+__global__ void k_batch_finalize_sample(
+    const float * __restrict__ logits, uint32_t V,
+    const AwzealBatchSampleCtrl * __restrict__ ctrl,
+    const float * __restrict__ row_max, const int32_t * __restrict__ row_argmax,
+    const int32_t * __restrict__ in_cands, const float * __restrict__ in_scores,
+    const uint32_t * __restrict__ cand_cnt,
+    int32_t * __restrict__ out_ids
+) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (!ctrl->do_sample[b]) return;
+    float temp = ctrl->temperature[b];
+    if (temp <= 1e-5f) return; /* already written by k_batch_max_s2 */
+
+    __shared__ float    s_val[AWZEAL_SAMP_TOP_CAP];
+    __shared__ int32_t  s_id[AWZEAL_SAMP_TOP_CAP];
+    __shared__ uint32_t s_cnt;
+
+    float max_v = row_max[b];
+    uint32_t cnt = cand_cnt[b];
+    if (cnt == 0u) {
+        if (tid == 0u) out_ids[b] = row_argmax[b];
+        return;
+    }
+
+    const float *row = logits + (size_t)b * V;
+    if (cnt > AWZEAL_SAMP_TOP_CAP) {
+        /* Rare high-temp flat distribution: tighten floor to 0.02 in-block */
+        if (tid == 0u) s_cnt = 0u;
+        __syncthreads();
+        float mp = ctrl->min_p[b];
+        float floor_p2 = (mp > 0.02f && mp < 0.99f) ? mp : 0.02f;
+        float cutoff2 = max_v + temp * logf(floor_p2);
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            float v = row[i];
+            if (v >= cutoff2) {
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < AWZEAL_SAMP_TOP_CAP) {
+                    s_id[pos]  = (int32_t)i;
+                    s_val[pos] = v;
+                }
+            }
+        }
+        __syncthreads();
+        cnt = s_cnt;
+        if (cnt == 0u || cnt > AWZEAL_SAMP_TOP_CAP) {
+            /* Exact deterministic GPU Gumbel-Max over full vocab (never silently degrades to greedy) */
+            float inv_t = 1.0f / temp;
+            uint64_t seed = ctrl->seed[b];
+            float best_g = -3.0e38f;
+            int32_t best_id = row_argmax[b];
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                uint64_t r = _splitmix64(seed ^ ((uint64_t)(i + 1u) * 0x9E3779B97F4A7C15ULL));
+                float u = (float)((r >> 40) + 1u) * (1.0f / 16777217.0f);
+                float g = (row[i] - max_v) * inv_t - logf(-logf(u));
+                if (g > best_g || (g == best_g && (int32_t)i < best_id)) {
+                    best_g = g;
+                    best_id = (int32_t)i;
+                }
+            }
+            uint32_t lane = tid & 31u, wid = tid >> 5;
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_g, off);
+                int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+                if (ov > best_g || (ov == best_g && oi < best_id)) { best_g = ov; best_id = oi; }
+            }
+            if (lane == 0u) { s_val[wid] = best_g; s_id[wid] = best_id; }
+            __syncthreads();
+            if (tid == 0u) {
+                float fg = s_val[0]; int32_t fi = s_id[0];
+                for (uint32_t k = 1u; k < (blockDim.x >> 5); k++) {
+                    if (s_val[k] > fg || (s_val[k] == fg && s_id[k] < fi)) { fg = s_val[k]; fi = s_id[k]; }
+                }
+                out_ids[b] = fi;
+            }
+            return;
+        }
+    } else {
+        const int32_t *c_src = in_cands  + (size_t)b * AWZEAL_SAMP_TOP_CAP;
+        const float   *s_src = in_scores + (size_t)b * AWZEAL_SAMP_TOP_CAP;
+        for (uint32_t i = tid; i < cnt; i += blockDim.x) {
+            s_id[i]  = c_src[i];
+            s_val[i] = s_src[i];
+        }
+    }
+
+    /* Next power-of-2 P in [2, 1024] for deterministic shared-memory Bitonic Sort descending */
+    uint32_t P = 2u;
+    while (P < cnt && P < AWZEAL_SAMP_TOP_CAP) P <<= 1;
+    for (uint32_t i = cnt + tid; i < P; i += blockDim.x) {
+        s_val[i] = -3.0e38f;
+        s_id[i]  = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    for (uint32_t k = 2u; k <= P; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            for (uint32_t idx = tid; idx < P; idx += blockDim.x) {
+                uint32_t ixj = idx ^ j;
+                if (ixj > idx) {
+                    float va = s_val[idx], vb = s_val[ixj];
+                    int32_t ia = s_id[idx], ib = s_id[ixj];
+                    int a_better = (va > vb) || (va == vb && ia < ib);
+                    int want_desc = ((idx & k) == 0u);
+                    if ((want_desc && !a_better) || (!want_desc && a_better)) {
+                        s_val[idx] = vb; s_id[idx] = ib;
+                        s_val[ixj] = va; s_id[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0u) {
+        uint32_t n = cnt;
+        int32_t top_k = ctrl->top_k[b];
+        if (top_k > 0 && (uint32_t)top_k < n) n = (uint32_t)top_k;
+        float top_v = s_val[0];
+        float inv_t = 1.0f / temp;
+        float min_p = ctrl->min_p[b];
+        float top_p = ctrl->top_p[b];
+
+        float sum_p = 0.0f;
+        uint32_t kept = 0u;
+        for (uint32_t i = 0u; i < n; i++) {
+            float p = expf((s_val[i] - top_v) * inv_t);
+            if (i > 0u && min_p > 0.0f && p < min_p) break;
+            s_val[kept++] = p;
+            sum_p += p;
+        }
+        if (kept == 0u || sum_p <= 0.0f) {
+            out_ids[b] = s_id[0];
+            return;
+        }
+
+        uint32_t n_nuc = kept;
+        float nuc_sum = sum_p;
+        if (top_p > 0.0f && top_p < 1.0f && kept > 1u) {
+            float target = top_p * sum_p;
+            float acc = 0.0f;
+            n_nuc = 0u;
+            for (uint32_t i = 0u; i < kept; i++) {
+                acc += s_val[i];
+                n_nuc = i + 1u;
+                if (acc >= target) break;
+            }
+            nuc_sum = acc;
+        }
+
+        uint64_t r64 = _splitmix64(ctrl->seed[b]);
+        double u = ((double)(r64 >> 11) * (1.0 / 9007199254740992.0)) * (double)nuc_sum;
+        double cum = 0.0;
+        int32_t chosen = s_id[n_nuc - 1u];
+        for (uint32_t i = 0u; i < n_nuc; i++) {
+            cum += (double)s_val[i];
+            if (u <= cum) {
+                chosen = s_id[i];
+                break;
+            }
+        }
+        out_ids[b] = chosen;
+    }
+}
+
+static int _awzeal_batch_sample_enqueue(
+    GpuModelCtx *gm, uint32_t B, const AwzealBatchSampleCtrl *ctrl
+) {
+    const uint32_t V = (uint32_t)gm->desc.n_vocab;
+    int bucket = (B <= 1u) ? 0 : ((B <= 2u) ? 1 : ((B <= 4u) ? 2 : 3));
+    uint32_t Bp = 1u << bucket;
+
+    /* Copy control block into pinned staging, O(1)-deduping recent_ids per active lane */
+    for (uint32_t b = 0u; b < B; b++) {
+        gm->h_samp_ctrl->seed[b]             = ctrl->seed[b];
+        gm->h_samp_ctrl->temperature[b]      = ctrl->temperature[b];
+        gm->h_samp_ctrl->top_k[b]            = ctrl->top_k[b];
+        gm->h_samp_ctrl->top_p[b]            = ctrl->top_p[b];
+        gm->h_samp_ctrl->min_p[b]            = ctrl->min_p[b];
+        gm->h_samp_ctrl->repeat_penalty[b]   = ctrl->repeat_penalty[b];
+        gm->h_samp_ctrl->presence_penalty[b] = ctrl->presence_penalty[b];
+        gm->h_samp_ctrl->do_sample[b]        = ctrl->do_sample[b];
+        if (ctrl->do_sample[b] && ctrl->n_recent[b] > 0u &&
+            (ctrl->repeat_penalty[b] != 1.0f || ctrl->presence_penalty[b] != 0.0f)) {
+            gm->h_samp_ctrl->n_recent[b] = _dedup_recent_ids(
+                ctrl->recent_ids[b], ctrl->n_recent[b], V,
+                gm->h_samp_ctrl->recent_ids[b], AWZEAL_SAMP_MAX_RECENT_B
+            );
+        } else {
+            gm->h_samp_ctrl->n_recent[b] = 0u;
+        }
+    }
+    for (uint32_t b = B; b < Bp; b++) {
+        gm->h_samp_ctrl->do_sample[b] = 0u;
+        gm->h_samp_ctrl->n_recent[b]  = 0u;
+    }
+
+    if (gm->sample_graphs[bucket]) {
+        if (cudaGraphLaunch(gm->sample_graphs[bucket], gm->stream) != cudaSuccess) return -2;
+        gm->sample_graph_hits++;
+        return 0;
+    }
+
+    const int32_t *arg_src = gm->d_batch_argmax_mapped  ? gm->d_batch_argmax_mapped  : gm->d_batch_argmax;
+    int32_t       *out_dst = gm->d_batch_sampled_mapped ? gm->d_batch_sampled_mapped : gm->d_batch_sampled;
+
+    int capturing = (cudaStreamBeginCapture(gm->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+    cudaMemcpyAsync(gm->d_samp_ctrl, gm->h_samp_ctrl, sizeof(AwzealBatchSampleCtrl), cudaMemcpyHostToDevice, gm->stream);
+    k_batch_apply_penalties<<<dim3(4u, Bp, 1u), 64, 0, gm->stream>>>(gm->d_logits, V, gm->d_samp_ctrl);
+    k_batch_max_s1<<<dim3(AWZEAL_SAMP_STAGE1_BLKS, Bp, 1u), 256, 0, gm->stream>>>(
+        gm->d_logits, V, gm->d_samp_ctrl, gm->d_samp_blk_max, gm->d_samp_blk_idx
+    );
+    k_batch_max_s2<<<Bp, 64, 0, gm->stream>>>(
+        gm->d_samp_ctrl, gm->d_samp_blk_max, gm->d_samp_blk_idx, arg_src,
+        AWZEAL_SAMP_STAGE1_BLKS, gm->d_samp_row_max, gm->d_samp_row_argmax,
+        gm->d_samp_cand_cnt, out_dst
+    );
+    k_batch_collect_cands<<<dim3(AWZEAL_SAMP_STAGE1_BLKS, Bp, 1u), 256, 0, gm->stream>>>(
+        gm->d_logits, V, gm->d_samp_ctrl, gm->d_samp_row_max,
+        gm->d_samp_cands, gm->d_samp_scores, gm->d_samp_cand_cnt
+    );
+    k_batch_finalize_sample<<<Bp, 256, 0, gm->stream>>>(
+        gm->d_logits, V, gm->d_samp_ctrl, gm->d_samp_row_max, gm->d_samp_row_argmax,
+        gm->d_samp_cands, gm->d_samp_scores, gm->d_samp_cand_cnt, out_dst
+    );
+    if (!gm->d_batch_sampled_mapped) {
+        cudaMemcpyAsync(gm->h_batch_sampled, gm->d_batch_sampled, (size_t)Bp * sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
+    }
+
+    if (capturing) {
+        cudaGraph_t graph = NULL;
+        if (cudaStreamEndCapture(gm->stream, &graph) == cudaSuccess && graph) {
+            if (cudaGraphInstantiate(&gm->sample_graphs[bucket], graph, NULL, NULL, 0) == cudaSuccess) {
+                fprintf(stderr, "[awzeal-cuda] v1.2 TARGET-SAMPLING CUDA GRAPH CAPTURED (B=%u, 100%% GPU + %s!)\n",
+                        Bp, gm->d_batch_sampled_mapped ? "zero-copy-mapped" : "pinned-d2h");
+                if (cudaGraphLaunch(gm->sample_graphs[bucket], gm->stream) != cudaSuccess) {
+                    cudaGraphDestroy(graph);
+                    return -5;
+                }
+            }
+            cudaGraphDestroy(graph);
+        }
+    }
+    return 0;
+}
+
+/* Async ZOS launch: enqueues batch_graph[bucket] (+ optional sample_graph[bucket]) + event, returns immediately! */
+extern "C" int awzeal_cuda_batch_step_sample_launch(
+    const float *x_in, const uint32_t *slot_ids, const uint32_t *positions,
+    uint32_t B, const AwzealBatchSampleCtrl *ctrl, int need_sample
+) {
+    if (!g_gpu_model || !g_gpu_model->ready || B == 0u || B > 8u || !x_in || !slot_ids || !positions) return -1;
+    if (need_sample && !ctrl) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    if (gm->async_pending) {
+        if (cudaEventSynchronize(gm->step_done_ev) != cudaSuccess) return -9;
+        gm->async_pending = 0;
+    }
+    int rc = _awzeal_batch_step_enqueue(gm, x_in, slot_ids, positions, B);
+    if (rc != 0) return rc;
+    if (need_sample) {
+        rc = _awzeal_batch_sample_enqueue(gm, B, ctrl);
+        if (rc != 0) return rc;
+    }
+    if (cudaEventRecord(gm->step_done_ev, gm->stream) != cudaSuccess) return -6;
+    gm->async_pending     = 1;
+    gm->async_need_sample = need_sample ? 1 : 0;
+    gm->async_B           = B;
+    return 0;
+}
+
+/* Async ZOS sync: waits ONLY on step_done_ev and reads mapped pinned output tokens! */
+extern "C" int awzeal_cuda_batch_step_sample_sync(uint32_t B, int32_t *out_token_ids) {
+    if (!g_gpu_model || !g_gpu_model->ready || !out_token_ids || B == 0u || B > 8u) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    if (!gm->async_pending) return -7;
+    if (cudaEventSynchronize(gm->step_done_ev) != cudaSuccess) {
+        gm->async_pending = 0;
+        return -4;
+    }
+    uint32_t n = (B < gm->async_B) ? B : gm->async_B;
+    const int32_t *src = gm->async_need_sample ? gm->h_batch_sampled : gm->h_batch_argmax;
+    memcpy(out_token_ids, src, (size_t)n * sizeof(int32_t));
+    gm->async_pending = 0;
+    return 0;
+}
+
+/* Standalone synchronous batched GPU sampler on gm->d_logits[0..B-1] */
+extern "C" int awzeal_cuda_batch_sample(
+    uint32_t B, const AwzealBatchSampleCtrl *ctrl, int32_t *out_token_ids
+) {
+    if (!g_gpu_model || !g_gpu_model->ready || !ctrl || !out_token_ids || B == 0u || B > 8u) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    int rc = _awzeal_batch_sample_enqueue(gm, B, ctrl);
+    if (rc != 0) return rc;
+    if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -4;
+    memcpy(out_token_ids, gm->h_batch_sampled, (size_t)B * sizeof(int32_t));
+    return 0;
+}
+
+/* Legacy single-row API: now powered by the 100%-GPU Target-Sampling CUDA Graph (row_idx == 0)
+ * or fast single-row GPU path (row_idx > 0), with O(1) dedup and ZERO CPU qsort! */
 extern "C" int awzeal_cuda_sample_logits(
     uint32_t row_idx,
     float temperature,
@@ -1410,128 +1972,27 @@ extern "C" int awzeal_cuda_sample_logits(
     int32_t *out_token_id
 ) {
     if (!g_gpu_model || !g_gpu_model->ready || !out_token_id || row_idx >= 8u) return -1;
-    GpuModelCtx *gm = g_gpu_model;
-    const uint32_t V = (uint32_t)gm->desc.n_vocab;
-    float *row = gm->d_logits + (size_t)row_idx * (size_t)V;
 
-    /* 1. Apply repeat_penalty / presence_penalty in-place on GPU (caller deduplicates or we dedup up to 512) */
-    if (recent_ids && n_recent > 0u && (repeat_penalty != 1.0f || presence_penalty != 0.0f)) {
-        int32_t uniq[AWZEAL_SAMP_MAX_RECENT];
-        uint32_t n_uniq = 0u;
-        uint32_t lim = (n_recent > AWZEAL_SAMP_MAX_RECENT) ? AWZEAL_SAMP_MAX_RECENT : n_recent;
-        for (uint32_t i = 0; i < lim; i++) {
-            int32_t tid = recent_ids[i];
-            if (tid < 0 || (uint32_t)tid >= V) continue;
-            int seen = 0;
-            for (uint32_t j = 0; j < n_uniq; j++) {
-                if (uniq[j] == tid) { seen = 1; break; }
-            }
-            if (!seen) uniq[n_uniq++] = tid;
-        }
-        if (n_uniq > 0u) {
-            cudaMemcpyAsync(gm->d_recent_ids, uniq, (size_t)n_uniq * sizeof(int32_t), cudaMemcpyHostToDevice, gm->stream);
-            k_apply_penalties<<<(n_uniq + 63u) / 64u, 64, 0, gm->stream>>>(
-                row, V, gm->d_recent_ids, n_uniq, repeat_penalty, presence_penalty
-            );
-        }
+    AwzealBatchSampleCtrl ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    uint32_t lim = (n_recent > AWZEAL_SAMP_MAX_RECENT_B) ? AWZEAL_SAMP_MAX_RECENT_B : n_recent;
+    ctrl.seed[row_idx]             = seed;
+    ctrl.temperature[row_idx]      = temperature;
+    ctrl.top_k[row_idx]            = top_k;
+    ctrl.top_p[row_idx]            = top_p;
+    ctrl.min_p[row_idx]            = min_p;
+    ctrl.repeat_penalty[row_idx]   = repeat_penalty;
+    ctrl.presence_penalty[row_idx] = presence_penalty;
+    ctrl.do_sample[row_idx]        = 1u;
+    if (recent_ids && lim > 0u) {
+        ctrl.n_recent[row_idx] = lim;
+        memcpy(ctrl.recent_ids[row_idx], recent_ids, (size_t)lim * sizeof(int32_t));
     }
 
-    /* 2. Greedy argmax fast path (still respects penalties!) */
-    if (temperature <= 1e-5f) {
-        k_argmax_vocab<<<1, 256, 0, gm->stream>>>(row, V, gm->d_argmax);
-        cudaMemcpyAsync(gm->h_argmax, gm->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
-        if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -2;
-        *out_token_id = *gm->h_argmax;
-        return 0;
-    }
-
-    /* 3. Exact GPU candidate filter: find max logit, collect tokens above min_p floor */
-    k_vocab_max_stage1<<<256, 256, 0, gm->stream>>>(row, V, gm->d_sample_max);
-    k_vocab_max_stage2<<<1, 256, 0, gm->stream>>>(gm->d_sample_max, 256u);
-
-    float min_p_floor = (min_p > 1e-4f && min_p < 0.99f) ? min_p : 1e-4f;
-    uint32_t cnt = 0u;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        float floor_p = (attempt == 0) ? min_p_floor : fmaxf(min_p_floor, 0.02f);
-        float delta_cut = temperature * logf(floor_p);
-        cudaMemsetAsync(gm->d_cand_count, 0, sizeof(uint32_t), gm->stream);
-        k_collect_cands<<<256, 256, 0, gm->stream>>>(
-            row, V, gm->d_sample_max, delta_cut,
-            gm->d_cands, gm->d_cand_scores, gm->d_cand_count, AWZEAL_SAMP_MAX_CANDS
-        );
-        cudaMemcpyAsync(gm->h_cand_count, gm->d_cand_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, gm->stream);
-        cudaMemcpyAsync(gm->h_sample_max, gm->d_sample_max, sizeof(float), cudaMemcpyDeviceToHost, gm->stream);
-        if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -3;
-        cnt = *gm->h_cand_count;
-        if (cnt > 0u && cnt <= AWZEAL_SAMP_MAX_CANDS) break;
-    }
-
-    if (cnt == 0u || cnt > AWZEAL_SAMP_MAX_CANDS) {
-        /* Fallback to exact GPU argmax if distribution is totally flat */
-        k_argmax_vocab<<<1, 256, 0, gm->stream>>>(row, V, gm->d_argmax);
-        cudaMemcpyAsync(gm->h_argmax, gm->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
-        if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -4;
-        *out_token_id = *gm->h_argmax;
-        return 0;
-    }
-
-    cudaMemcpyAsync(gm->h_cands, gm->d_cands, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gm->stream);
-    cudaMemcpyAsync(gm->h_cand_scores, gm->d_cand_scores, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gm->stream);
-    if (cudaStreamSynchronize(gm->stream) != cudaSuccess) return -5;
-
-    awzeal_cand_t cands[AWZEAL_SAMP_MAX_CANDS];
-    for (uint32_t i = 0; i < cnt; i++) {
-        cands[i].id  = gm->h_cands[i];
-        cands[i].val = gm->h_cand_scores[i];
-    }
-    qsort(cands, cnt, sizeof(awzeal_cand_t), _cmp_cand_desc);
-
-    uint32_t n = cnt;
-    if (top_k > 0 && (uint32_t)top_k < n) n = (uint32_t)top_k;
-
-    float max_v = cands[0].val;
-    float inv_t = 1.0f / temperature;
-    float probs[AWZEAL_SAMP_MAX_CANDS];
-    float sum_p = 0.0f;
-    uint32_t kept = 0u;
-    for (uint32_t i = 0; i < n; i++) {
-        float p = expf((cands[i].val - max_v) * inv_t);
-        if (i > 0u && min_p > 0.0f && p < min_p) break; /* since p[0] == 1.0 */
-        probs[kept++] = p;
-        sum_p += p;
-    }
-    if (kept == 0u || sum_p <= 0.0f) {
-        *out_token_id = cands[0].id;
-        return 0;
-    }
-
-    /* top_p nucleus truncation */
-    uint32_t n_nuc = kept;
-    float nuc_sum = sum_p;
-    if (top_p > 0.0f && top_p < 1.0f && kept > 1u) {
-        float target = top_p * sum_p;
-        float acc = 0.0f;
-        n_nuc = 0u;
-        for (uint32_t i = 0; i < kept; i++) {
-            acc += probs[i];
-            n_nuc = i + 1u;
-            if (acc >= target) break;
-        }
-        nuc_sum = acc;
-    }
-
-    uint64_t r64 = _splitmix64(seed);
-    double u = ((double)(r64 >> 11) * (1.0 / 9007199254740992.0)) * (double)nuc_sum;
-    double cum = 0.0;
-    int32_t chosen = cands[n_nuc - 1u].id;
-    for (uint32_t i = 0; i < n_nuc; i++) {
-        cum += (double)probs[i];
-        if (u <= cum) {
-            chosen = cands[i].id;
-            break;
-        }
-    }
-    *out_token_id = chosen;
+    int32_t out_all[8];
+    int rc = awzeal_cuda_batch_sample(row_idx + 1u, &ctrl, out_all);
+    if (rc != 0) return rc;
+    *out_token_id = out_all[row_idx];
     return 0;
 }
 
