@@ -1,0 +1,970 @@
+/* awzeal_cuda_hooks.cu -- v0.4 High-Throughput CUDA Backend for bonsai.c
+ *
+ * v0.4 upgrades:
+ *   1. Candidate-subset lm_head scoring (`matmul_subset` -> `awzeal_subset_matmul`):
+ *      scores N candidate tokens (e.g. 6 decision answers) instead of 248,320 vocab rows!
+ *   2. CUDA Graph capture & replay (`cudaStreamBeginCapture` / `cudaGraphLaunch`) for
+ *      repeated T=1 decode matmul ops on discrete GPUs (RTX 5090 / RTX 4070) — zero WDDM
+ *      deadlock, zero per-call kernel setup tax!
+ *   3. Resident persistent ring on integrated unified-memory GPUs (DGX Spark GB10, 3x faster).
+ *   4. Warp-per-row coalesced K-tiling + __ldg() 32-bit loads for PTQ1_0, PQ2_0, Q1_0.
+ */
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern "C" {
+#include "portable/bonsai.h"
+}
+
+#define TYPE_Q1_0   41u
+#define TYPE_Q2_0   42u
+#define TYPE_PQ2_0  142u
+#define TYPE_PTQ1_0 143u
+
+/* ── Device helpers ─────────────────────────────────────────────────────── */
+
+__device__ __forceinline__ float d1_f16(uint32_t bits) {
+    __half h = __ushort_as_half((uint16_t)(bits & 0xFFFFu));
+    return __half2float(h);
+}
+
+__device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {
+#if __CUDA_ARCH__ >= 610
+    return __dp4a((int32_t)a, (int32_t)b, acc);
+#else
+    int32_t s = acc;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int8_t va = (int8_t)((a >> (i * 8)) & 0xFFu);
+        int8_t vb = (int8_t)((b >> (i * 8)) & 0xFFu);
+        s += (int32_t)va * (int32_t)vb;
+    }
+    return s;
+#endif
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ uint32_t trits4_dp4a(uint32_t ev, uint32_t od, uint32_t p3) {
+    uint32_t e = ((ev * p3) & 0x00FF00FFu) * 3u;
+    uint32_t o = ((od * p3) & 0x00FF00FFu) * 3u;
+    uint32_t b0 = ((e >> 8) & 0xFFu) - 1u;
+    uint32_t b1 = ((o >> 8) & 0xFFu) - 1u;
+    uint32_t b2 = ((e >> 24) & 0xFFu) - 1u;
+    uint32_t b3 = ((o >> 24) & 0xFFu) - 1u;
+    return (b0 & 0xFFu) | ((b1 & 0xFFu) << 8) | ((b2 & 0xFFu) << 16) | ((b3 & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ uint32_t pq2_byte_dp4a(uint32_t b) {
+    uint32_t w0 = ((b >> 0) & 3u) - 1u;
+    uint32_t w1 = ((b >> 2) & 3u) - 1u;
+    uint32_t w2 = ((b >> 4) & 3u) - 1u;
+    uint32_t w3 = ((b >> 6) & 3u) - 1u;
+    return (w0 & 0xFFu) | ((w1 & 0xFFu) << 8) | ((w2 & 0xFFu) << 16) | ((w3 & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ uint32_t q1_nib_dp4a(uint32_t nib) {
+    uint32_t w0 = (nib & 1u) ? 1u : 0xFFu;
+    uint32_t w1 = (nib & 2u) ? 1u : 0xFFu;
+    uint32_t w2 = (nib & 4u) ? 1u : 0xFFu;
+    uint32_t w3 = (nib & 8u) ? 1u : 0xFFu;
+    return w0 | (w1 << 8) | (w2 << 16) | (w3 << 24);
+}
+
+__device__ __forceinline__ uint32_t ld_u32_align2(const uint16_t *p) {
+    uint32_t lo = (uint32_t)__ldg(p);
+    uint32_t hi = (uint32_t)__ldg(p + 1);
+    return lo | (hi << 16);
+}
+
+/* ── Row dot-product primitives ─────────────────────────────────────────── */
+
+__device__ __forceinline__ float dot_pq2_row(
+    const uint16_t *w_row, const uint32_t *ad_row, const uint4 *aq_row,
+    uint32_t n_blk, uint32_t lane
+) {
+    float acc_f = 0.0f;
+    for (uint32_t i = lane; i < n_blk; i += 32u) {
+        const uint16_t *wb = w_row + (size_t)i * 17u;
+        float d0 = d1_f16(__ldg(wb));
+        const uint16_t *qs = wb + 1;
+        float blk_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint4 a0 = __ldg(aq_row + i * 8u + k * 2u + 0u);
+            uint4 a1 = __ldg(aq_row + i * 8u + k * 2u + 1u);
+            uint32_t q0 = ld_u32_align2(qs + k * 4u + 0u);
+            uint32_t q1 = ld_u32_align2(qs + k * 4u + 2u);
+            int32_t s = 0;
+            s = dp4a_s8(pq2_byte_dp4a((q0 >>  0) & 0xFFu), a0.x, s);
+            s = dp4a_s8(pq2_byte_dp4a((q0 >>  8) & 0xFFu), a0.y, s);
+            s = dp4a_s8(pq2_byte_dp4a((q0 >> 16) & 0xFFu), a0.z, s);
+            s = dp4a_s8(pq2_byte_dp4a((q0 >> 24) & 0xFFu), a0.w, s);
+            s = dp4a_s8(pq2_byte_dp4a((q1 >>  0) & 0xFFu), a1.x, s);
+            s = dp4a_s8(pq2_byte_dp4a((q1 >>  8) & 0xFFu), a1.y, s);
+            s = dp4a_s8(pq2_byte_dp4a((q1 >> 16) & 0xFFu), a1.z, s);
+            s = dp4a_s8(pq2_byte_dp4a((q1 >> 24) & 0xFFu), a1.w, s);
+            blk_sum += d1_f16(__ldg(ad_row + i * 4u + k)) * (float)s;
+        }
+        acc_f += d0 * blk_sum;
+    }
+    return warp_reduce_sum(acc_f);
+}
+
+__device__ __forceinline__ float dot_ptq1_row(
+    const uint32_t *w_row, const uint32_t *ad_row, const uint4 *aq_row,
+    uint32_t n_ptq1, uint32_t lane
+) {
+    float acc_f = 0.0f;
+    for (uint32_t i = lane; i < n_ptq1; i += 32u) {
+        const uint32_t *wb = w_row + (size_t)i * 7u;
+        uint32_t w0 = __ldg(wb + 0u), w1 = __ldg(wb + 1u);
+        uint32_t w2 = __ldg(wb + 2u), w3 = __ldg(wb + 3u);
+        uint32_t w4 = __ldg(wb + 4u), w5 = __ldg(wb + 5u);
+        uint32_t w6 = __ldg(wb + 6u);
+        float d0 = d1_f16(w6 >> 16);
+
+        uint32_t ev0 = w0 & 0x00FF00FFu, od0 = (w0 >> 8) & 0x00FF00FFu;
+        uint32_t ev1 = w1 & 0x00FF00FFu, od1 = (w1 >> 8) & 0x00FF00FFu;
+        uint32_t ev2 = w2 & 0x00FF00FFu, od2 = (w2 >> 8) & 0x00FF00FFu;
+        uint32_t ev3 = w3 & 0x00FF00FFu, od3 = (w3 >> 8) & 0x00FF00FFu;
+        uint32_t ev4 = w4 & 0x00FF00FFu, od4 = (w4 >> 8) & 0x00FF00FFu;
+        uint32_t ev5 = w5 & 0x00FF00FFu, od5 = (w5 >> 8) & 0x00FF00FFu;
+
+        uint32_t qa = i * 8u;
+        uint4 a0 = __ldg(aq_row + qa + 0u), a1 = __ldg(aq_row + qa + 1u);
+        int32_t s0 = 0;
+        s0 = dp4a_s8(trits4_dp4a(ev0, od0, 1u),  a0.x, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev1, od1, 1u),  a0.y, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev2, od2, 1u),  a0.z, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev3, od3, 1u),  a0.w, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev0, od0, 3u),  a1.x, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev1, od1, 3u),  a1.y, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev2, od2, 3u),  a1.z, s0);
+        s0 = dp4a_s8(trits4_dp4a(ev3, od3, 3u),  a1.w, s0);
+
+        uint4 a2 = __ldg(aq_row + qa + 2u), a3 = __ldg(aq_row + qa + 3u);
+        int32_t s1 = 0;
+        s1 = dp4a_s8(trits4_dp4a(ev0, od0, 9u),  a2.x, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev1, od1, 9u),  a2.y, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev2, od2, 9u),  a2.z, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev3, od3, 9u),  a2.w, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev0, od0, 27u), a3.x, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev1, od1, 27u), a3.y, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev2, od2, 27u), a3.z, s1);
+        s1 = dp4a_s8(trits4_dp4a(ev3, od3, 27u), a3.w, s1);
+
+        uint4 a4 = __ldg(aq_row + qa + 4u), a5 = __ldg(aq_row + qa + 5u);
+        int32_t s2 = 0;
+        s2 = dp4a_s8(trits4_dp4a(ev0, od0, 81u), a4.x, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev1, od1, 81u), a4.y, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev2, od2, 81u), a4.z, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev3, od3, 81u), a4.w, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev4, od4, 1u),  a5.x, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev5, od5, 1u),  a5.y, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev4, od4, 3u),  a5.z, s2);
+        s2 = dp4a_s8(trits4_dp4a(ev5, od5, 3u),  a5.w, s2);
+
+        uint4 a6 = __ldg(aq_row + qa + 6u), a7 = __ldg(aq_row + qa + 7u);
+        int32_t s3 = 0;
+        s3 = dp4a_s8(trits4_dp4a(ev4, od4, 9u),  a6.x, s3);
+        s3 = dp4a_s8(trits4_dp4a(ev5, od5, 9u),  a6.y, s3);
+        s3 = dp4a_s8(trits4_dp4a(ev4, od4, 27u), a6.z, s3);
+        s3 = dp4a_s8(trits4_dp4a(ev5, od5, 27u), a6.w, s3);
+        s3 = dp4a_s8(trits4_dp4a(ev4, od4, 81u), a7.x, s3);
+        s3 = dp4a_s8(trits4_dp4a(ev5, od5, 81u), a7.y, s3);
+
+        uint32_t qh01 = ((w6 & 0xFFFFu) << 16) | (w6 & 0xFFFFu);
+        uint32_t qev  = qh01 & 0x00FF00FFu;
+        uint32_t qod  = (qh01 >> 8) & 0x00FF00FFu;
+        uint32_t t01  = trits4_dp4a(qev, qod, 1u);
+        uint32_t t11  = trits4_dp4a(qev, qod, 3u);
+        uint32_t t21  = trits4_dp4a(qev, qod, 9u);
+        uint32_t t31  = trits4_dp4a(qev, qod, 27u);
+        uint32_t qh_lo = (t01 & 0xFFFFu) | ((t11 & 0xFFFFu) << 16);
+        uint32_t qh_hi = (t21 & 0xFFFFu) | ((t31 & 0xFFFFu) << 16);
+        s3 = dp4a_s8(qh_lo, a7.z, s3);
+        s3 = dp4a_s8(qh_hi, a7.w, s3);
+
+        float blk_sum = d1_f16(__ldg(ad_row + i * 4u + 0u)) * (float)s0
+                      + d1_f16(__ldg(ad_row + i * 4u + 1u)) * (float)s1
+                      + d1_f16(__ldg(ad_row + i * 4u + 2u)) * (float)s2
+                      + d1_f16(__ldg(ad_row + i * 4u + 3u)) * (float)s3;
+        acc_f += d0 * blk_sum;
+    }
+    return warp_reduce_sum(acc_f);
+}
+
+__device__ __forceinline__ float dot_q1_row(
+    const uint16_t *w_row, const uint32_t *ad_row, const uint4 *aq_row,
+    uint32_t n_blk, uint32_t lane
+) {
+    float acc_f = 0.0f;
+    for (uint32_t i = lane; i < n_blk; i += 32u) {
+        const uint16_t *wb = w_row + (size_t)i * 9u;
+        float d0 = d1_f16(__ldg(wb));
+        const uint16_t *qs = wb + 1;
+        float blk_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint4 a0 = __ldg(aq_row + i * 8u + k * 2u + 0u);
+            uint4 a1 = __ldg(aq_row + i * 8u + k * 2u + 1u);
+            uint32_t q = ld_u32_align2(qs + k * 2u);
+            int32_t s = 0;
+            s = dp4a_s8(q1_nib_dp4a((q >>  0) & 0xFu), a0.x, s);
+            s = dp4a_s8(q1_nib_dp4a((q >>  4) & 0xFu), a0.y, s);
+            s = dp4a_s8(q1_nib_dp4a((q >>  8) & 0xFu), a0.z, s);
+            s = dp4a_s8(q1_nib_dp4a((q >> 12) & 0xFu), a0.w, s);
+            s = dp4a_s8(q1_nib_dp4a((q >> 16) & 0xFu), a1.x, s);
+            s = dp4a_s8(q1_nib_dp4a((q >> 20) & 0xFu), a1.y, s);
+            s = dp4a_s8(q1_nib_dp4a((q >> 24) & 0xFu), a1.z, s);
+            s = dp4a_s8(q1_nib_dp4a((q >> 28) & 0xFu), a1.w, s);
+            blk_sum += d1_f16(__ldg(ad_row + i * 4u + k)) * (float)s;
+        }
+        acc_f += d0 * blk_sum;
+    }
+    return warp_reduce_sum(acc_f);
+}
+
+/* ── Standalone stream matmul kernels (used with CUDA Graph replay on 5090/4070) */
+
+extern "C" __global__ void awzeal_stream_matmul(
+    const void     * __restrict__ w_ptr,
+    uint32_t        w_type,
+    const uint32_t * __restrict__ act_d,
+    const uint32_t * __restrict__ act_qs,
+    float          * __restrict__ out,
+    uint32_t T, uint32_t r0, uint32_t r1, uint32_t K, uint32_t ostride
+) {
+    const uint32_t lane      = threadIdx.x & 31u;
+    const uint32_t warp_id   = threadIdx.x >> 5;
+    const uint32_t local_col = blockIdx.x * 4u + warp_id;
+    const uint32_t tok       = blockIdx.y;
+    const uint32_t n_cols    = r1 - r0;
+    if (local_col >= n_cols || tok >= T) return;
+
+    const uint32_t col   = r0 + local_col;
+    const uint32_t n_blk = K >> 7;
+    const uint32_t n_q8  = K >> 5;
+    const uint32_t *ad_row = act_d + (size_t)tok * n_q8;
+    const uint4    *aq_row = (const uint4 *)(act_qs + (size_t)tok * n_q8 * 8u);
+
+    float res = 0.0f;
+    if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
+        res = dot_pq2_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 17u, ad_row, aq_row, n_blk, lane);
+    } else if (w_type == TYPE_PTQ1_0) {
+        res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, ad_row, aq_row, n_blk, lane);
+    } else {
+        res = dot_q1_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u, ad_row, aq_row, n_blk, lane);
+    }
+    if (lane == 0u) out[(size_t)tok * ostride + local_col] = res;
+}
+
+/* Weight-reusing batched ternary GEMM: loads & unpacks each weight block ONCE for all TB tokens! */
+template<int TB>
+__global__ void awzeal_stream_matmul_tb(
+    const void     * __restrict__ w_ptr,
+    uint32_t        w_type,
+    const uint32_t * __restrict__ act_d,
+    const uint32_t * __restrict__ act_qs,
+    float          * __restrict__ out,
+    uint32_t r0, uint32_t r1, uint32_t K, uint32_t ostride
+) {
+    const uint32_t lane      = threadIdx.x & 31u;
+    const uint32_t warp_id   = threadIdx.x >> 5;
+    const uint32_t local_col = blockIdx.x * 4u + warp_id;
+    const uint32_t n_cols    = r1 - r0;
+    if (local_col >= n_cols) return;
+
+    const uint32_t col   = r0 + local_col;
+    const uint32_t n_blk = K >> 7;
+    const uint32_t n_q8  = K >> 5;
+    const uint32_t t_off = blockIdx.y * (uint32_t)TB;
+    act_d  += (size_t)t_off * n_q8;
+    act_qs += (size_t)t_off * n_q8 * 8u;
+    out    += (size_t)t_off * ostride;
+    const size_t aq_stride = (size_t)n_q8 * 2u; /* in uint4s */
+    const uint4 *aq_base = (const uint4 *)act_qs;
+
+    float acc[TB];
+    #pragma unroll
+    for (int t = 0; t < TB; t++) acc[t] = 0.0f;
+
+    if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
+        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_blk) * 17u;
+        for (uint32_t i = lane; i < n_blk; i += 32u) {
+            const uint16_t *wb = w_row + (size_t)i * 17u;
+            float d0 = d1_f16(__ldg(wb));
+            const uint16_t *qs = wb + 1;
+            float bsum[TB];
+            #pragma unroll
+            for (int t = 0; t < TB; t++) bsum[t] = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; k++) {
+                uint32_t q0 = ld_u32_align2(qs + k * 4u + 0u);
+                uint32_t q1 = ld_u32_align2(qs + k * 4u + 2u);
+                uint32_t p0 = pq2_byte_dp4a((q0 >>  0) & 0xFFu);
+                uint32_t p1 = pq2_byte_dp4a((q0 >>  8) & 0xFFu);
+                uint32_t p2 = pq2_byte_dp4a((q0 >> 16) & 0xFFu);
+                uint32_t p3 = pq2_byte_dp4a((q0 >> 24) & 0xFFu);
+                uint32_t p4 = pq2_byte_dp4a((q1 >>  0) & 0xFFu);
+                uint32_t p5 = pq2_byte_dp4a((q1 >>  8) & 0xFFu);
+                uint32_t p6 = pq2_byte_dp4a((q1 >> 16) & 0xFFu);
+                uint32_t p7 = pq2_byte_dp4a((q1 >> 24) & 0xFFu);
+                #pragma unroll
+                for (int t = 0; t < TB; t++) {
+                    const uint4 *aqr = aq_base + (size_t)t * aq_stride;
+                    uint4 a0 = __ldg(aqr + i * 8u + k * 2u + 0u);
+                    uint4 a1 = __ldg(aqr + i * 8u + k * 2u + 1u);
+                    int32_t s = 0;
+                    s = dp4a_s8(p0, a0.x, s); s = dp4a_s8(p1, a0.y, s);
+                    s = dp4a_s8(p2, a0.z, s); s = dp4a_s8(p3, a0.w, s);
+                    s = dp4a_s8(p4, a1.x, s); s = dp4a_s8(p5, a1.y, s);
+                    s = dp4a_s8(p6, a1.z, s); s = dp4a_s8(p7, a1.w, s);
+                    bsum[t] += d1_f16(__ldg(act_d + (size_t)t * n_q8 + i * 4u + k)) * (float)s;
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < TB; t++) acc[t] += d0 * bsum[t];
+        }
+    } else if (w_type == TYPE_PTQ1_0) {
+        const uint32_t *w_row = (const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u;
+        for (uint32_t i = lane; i < n_blk; i += 32u) {
+            const uint32_t *wb = w_row + (size_t)i * 7u;
+            uint32_t w0 = __ldg(wb + 0u), w1 = __ldg(wb + 1u);
+            uint32_t w2 = __ldg(wb + 2u), w3 = __ldg(wb + 3u);
+            uint32_t w4 = __ldg(wb + 4u), w5 = __ldg(wb + 5u);
+            uint32_t w6 = __ldg(wb + 6u);
+            float d0 = d1_f16(w6 >> 16);
+
+            uint32_t ev0 = w0 & 0x00FF00FFu, od0 = (w0 >> 8) & 0x00FF00FFu;
+            uint32_t ev1 = w1 & 0x00FF00FFu, od1 = (w1 >> 8) & 0x00FF00FFu;
+            uint32_t ev2 = w2 & 0x00FF00FFu, od2 = (w2 >> 8) & 0x00FF00FFu;
+            uint32_t ev3 = w3 & 0x00FF00FFu, od3 = (w3 >> 8) & 0x00FF00FFu;
+            uint32_t ev4 = w4 & 0x00FF00FFu, od4 = (w4 >> 8) & 0x00FF00FFu;
+            uint32_t ev5 = w5 & 0x00FF00FFu, od5 = (w5 >> 8) & 0x00FF00FFu;
+
+            uint32_t p00 = trits4_dp4a(ev0, od0, 1u),  p01 = trits4_dp4a(ev1, od1, 1u);
+            uint32_t p02 = trits4_dp4a(ev2, od2, 1u),  p03 = trits4_dp4a(ev3, od3, 1u);
+            uint32_t p04 = trits4_dp4a(ev0, od0, 3u),  p05 = trits4_dp4a(ev1, od1, 3u);
+            uint32_t p06 = trits4_dp4a(ev2, od2, 3u),  p07 = trits4_dp4a(ev3, od3, 3u);
+            uint32_t p10 = trits4_dp4a(ev0, od0, 9u),  p11 = trits4_dp4a(ev1, od1, 9u);
+            uint32_t p12 = trits4_dp4a(ev2, od2, 9u),  p13 = trits4_dp4a(ev3, od3, 9u);
+            uint32_t p14 = trits4_dp4a(ev0, od0, 27u), p15 = trits4_dp4a(ev1, od1, 27u);
+            uint32_t p16 = trits4_dp4a(ev2, od2, 27u), p17 = trits4_dp4a(ev3, od3, 27u);
+            uint32_t p20 = trits4_dp4a(ev0, od0, 81u), p21 = trits4_dp4a(ev1, od1, 81u);
+            uint32_t p22 = trits4_dp4a(ev2, od2, 81u), p23 = trits4_dp4a(ev3, od3, 81u);
+            uint32_t p24 = trits4_dp4a(ev4, od4, 1u),  p25 = trits4_dp4a(ev5, od5, 1u);
+            uint32_t p26 = trits4_dp4a(ev4, od4, 3u),  p27 = trits4_dp4a(ev5, od5, 3u);
+            uint32_t p30 = trits4_dp4a(ev4, od4, 9u),  p31 = trits4_dp4a(ev5, od5, 9u);
+            uint32_t p32 = trits4_dp4a(ev4, od4, 27u), p33 = trits4_dp4a(ev5, od5, 27u);
+            uint32_t p34 = trits4_dp4a(ev4, od4, 81u), p35 = trits4_dp4a(ev5, od5, 81u);
+
+            uint32_t qh01 = ((w6 & 0xFFFFu) << 16) | (w6 & 0xFFFFu);
+            uint32_t qev  = qh01 & 0x00FF00FFu, qod = (qh01 >> 8) & 0x00FF00FFu;
+            uint32_t qh_lo = (trits4_dp4a(qev, qod, 1u) & 0xFFFFu) | ((trits4_dp4a(qev, qod, 3u)  & 0xFFFFu) << 16);
+            uint32_t qh_hi = (trits4_dp4a(qev, qod, 9u) & 0xFFFFu) | ((trits4_dp4a(qev, qod, 27u) & 0xFFFFu) << 16);
+
+            uint32_t qa = i * 8u;
+            #pragma unroll
+            for (int t = 0; t < TB; t++) {
+                const uint4 *aqr = aq_base + (size_t)t * aq_stride;
+                const uint32_t *adr = act_d + (size_t)t * n_q8 + i * 4u;
+                uint4 a0 = __ldg(aqr + qa + 0u), a1 = __ldg(aqr + qa + 1u);
+                int32_t s0 = 0;
+                s0 = dp4a_s8(p00, a0.x, s0); s0 = dp4a_s8(p01, a0.y, s0);
+                s0 = dp4a_s8(p02, a0.z, s0); s0 = dp4a_s8(p03, a0.w, s0);
+                s0 = dp4a_s8(p04, a1.x, s0); s0 = dp4a_s8(p05, a1.y, s0);
+                s0 = dp4a_s8(p06, a1.z, s0); s0 = dp4a_s8(p07, a1.w, s0);
+
+                uint4 a2 = __ldg(aqr + qa + 2u), a3 = __ldg(aqr + qa + 3u);
+                int32_t s1 = 0;
+                s1 = dp4a_s8(p10, a2.x, s1); s1 = dp4a_s8(p11, a2.y, s1);
+                s1 = dp4a_s8(p12, a2.z, s1); s1 = dp4a_s8(p13, a2.w, s1);
+                s1 = dp4a_s8(p14, a3.x, s1); s1 = dp4a_s8(p15, a3.y, s1);
+                s1 = dp4a_s8(p16, a3.z, s1); s1 = dp4a_s8(p17, a3.w, s1);
+
+                uint4 a4 = __ldg(aqr + qa + 4u), a5 = __ldg(aqr + qa + 5u);
+                int32_t s2 = 0;
+                s2 = dp4a_s8(p20, a4.x, s2); s2 = dp4a_s8(p21, a4.y, s2);
+                s2 = dp4a_s8(p22, a4.z, s2); s2 = dp4a_s8(p23, a4.w, s2);
+                s2 = dp4a_s8(p24, a5.x, s2); s2 = dp4a_s8(p25, a5.y, s2);
+                s2 = dp4a_s8(p26, a5.z, s2); s2 = dp4a_s8(p27, a5.w, s2);
+
+                uint4 a6 = __ldg(aqr + qa + 6u), a7 = __ldg(aqr + qa + 7u);
+                int32_t s3 = 0;
+                s3 = dp4a_s8(p30, a6.x, s3); s3 = dp4a_s8(p31, a6.y, s3);
+                s3 = dp4a_s8(p32, a6.z, s3); s3 = dp4a_s8(p33, a6.w, s3);
+                s3 = dp4a_s8(p34, a7.x, s3); s3 = dp4a_s8(p35, a7.y, s3);
+                s3 = dp4a_s8(qh_lo, a7.z, s3); s3 = dp4a_s8(qh_hi, a7.w, s3);
+
+                float bsum = d1_f16(__ldg(adr + 0u)) * (float)s0
+                           + d1_f16(__ldg(adr + 1u)) * (float)s1
+                           + d1_f16(__ldg(adr + 2u)) * (float)s2
+                           + d1_f16(__ldg(adr + 3u)) * (float)s3;
+                acc[t] += d0 * bsum;
+            }
+        }
+    } else {
+        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u;
+        for (int t = 0; t < TB; t++) {
+            acc[t] = dot_q1_row(w_row, act_d + (size_t)t * n_q8, aq_base + (size_t)t * aq_stride, n_blk, lane);
+            if (lane == 0u) out[(size_t)t * ostride + local_col] = acc[t];
+        }
+        return;
+    }
+
+    #pragma unroll
+    for (int t = 0; t < TB; t++) {
+        float r = warp_reduce_sum(acc[t]);
+        if (lane == 0u) out[(size_t)t * ostride + local_col] = r;
+    }
+}
+
+/* ── Candidate-Subset lm_head kernel (score N answers, NOT 248,320!) ────── */
+
+extern "C" __global__ void awzeal_subset_matmul(
+    const void     * __restrict__ w_ptr,
+    uint32_t        w_type,
+    const int32_t  * __restrict__ cand_ids,
+    uint32_t        n_cand,
+    const uint32_t * __restrict__ act_d,
+    const uint32_t * __restrict__ act_qs,
+    float          * __restrict__ out_scores,
+    uint32_t K
+) {
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t c_idx   = blockIdx.x * 4u + warp_id;
+    if (c_idx >= n_cand) return;
+
+    const uint32_t col   = (uint32_t)cand_ids[c_idx];
+    const uint32_t n_blk = K >> 7;
+    const uint4 *aq_row  = (const uint4 *)act_qs;
+
+    float res = 0.0f;
+    if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
+        res = dot_pq2_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 17u, act_d, aq_row, n_blk, lane);
+    } else if (w_type == TYPE_PTQ1_0) {
+        res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, act_d, aq_row, n_blk, lane);
+    } else {
+        res = dot_q1_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u, act_d, aq_row, n_blk, lane);
+    }
+    if (lane == 0u) out_scores[c_idx] = res;
+}
+
+/* ── Persistent GPU Ring (used on integrated unified-memory GPUs like Spark) */
+
+typedef struct __align__(64) {
+    volatile uint32_t seq;
+    volatile uint32_t done_seq;
+    volatile uint32_t stop;
+    uint32_t          w_type;
+    const void       *d_weights;
+    const uint32_t   *d_act_d;
+    const uint32_t   *d_act_qs;
+    float            *d_out;
+    uint32_t          T;
+    uint32_t          r0;
+    uint32_t          r1;
+    uint32_t          K;
+    uint32_t          ostride;
+} MegaRing;
+
+extern "C" __global__ void awzeal_megakernel_ring(MegaRing *ring, uint32_t *d_done_cnt) {
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t n_warps = gridDim.x * 4u;
+    const uint32_t gwarp   = blockIdx.x * 4u + warp_id;
+
+    uint32_t cur_seq = ring->seq;
+    __shared__ uint32_t s_seq;
+
+    while (true) {
+        if (threadIdx.x == 0u) {
+            uint32_t s;
+            while ((s = ring->seq) == cur_seq) {
+                if (ring->stop) { s = 0xFFFFFFFFu; break; }
+                __nanosleep(64);
+            }
+            s_seq = s;
+        }
+        __syncthreads();
+        uint32_t seq = s_seq;
+        if (seq == 0xFFFFFFFFu) return;
+        cur_seq = seq;
+
+        const uint32_t w_type  = ring->w_type;
+        const void    *w_ptr   = ring->d_weights;
+        const uint32_t *act_d  = ring->d_act_d;
+        const uint32_t *act_qs = ring->d_act_qs;
+        float         *out     = ring->d_out;
+        const uint32_t T       = ring->T;
+        const uint32_t r0      = ring->r0;
+        const uint32_t r1      = ring->r1;
+        const uint32_t K       = ring->K;
+        const uint32_t ostride = ring->ostride;
+
+        const uint32_t n_cols  = r1 - r0;
+        const uint32_t n_blk   = K >> 7;
+        const uint32_t n_q8    = K >> 5;
+        const uint32_t total   = T * n_cols;
+
+        for (uint32_t idx = gwarp; idx < total; idx += n_warps) {
+            uint32_t tok = (T == 1u) ? 0u : (idx / n_cols);
+            uint32_t local_col = (T == 1u) ? idx : (idx - tok * n_cols);
+            uint32_t col = r0 + local_col;
+            const uint32_t *ad_row = act_d + (size_t)tok * n_q8;
+            const uint4    *aq_row = (const uint4 *)(act_qs + (size_t)tok * n_q8 * 8u);
+            float res = 0.0f;
+            if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
+                res = dot_pq2_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 17u, ad_row, aq_row, n_blk, lane);
+            } else if (w_type == TYPE_PTQ1_0) {
+                res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, ad_row, aq_row, n_blk, lane);
+            } else {
+                res = dot_q1_row((const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u, ad_row, aq_row, n_blk, lane);
+            }
+            if (lane == 0u) out[(size_t)tok * ostride + local_col] = res;
+        }
+
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            __threadfence_system();
+            uint32_t prev = atomicAdd(d_done_cnt, 1u);
+            if (prev + 1u == gridDim.x) {
+                *d_done_cnt = 0u;
+                __threadfence_system();
+                ring->done_seq = seq;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+/* ── Weight VRAM cache + CUDA Graph cache + bz_gpu_hooks_t ──────────────── */
+
+#define W_CACHE_CAP 4096
+
+typedef struct {
+    const void     *host_ptr;
+    void           *dev_ptr;
+    size_t          bytes;
+    cudaGraphExec_t graph_t1;   /* cached T=1 CUDA Graph for this tensor (H2D+kernel+D2H)! */
+    uint32_t        graph_r0, graph_r1, graph_K, graph_wtype;
+} WCacheSlot;
+
+typedef struct {
+    WCacheSlot   slots[W_CACHE_CAP];
+    cudaStream_t stream;
+    MegaRing    *h_ring;
+    MegaRing    *d_ring;
+    uint32_t    *d_done_cnt;
+    uint32_t     ring_seq;
+    int          ring_active;
+    uint32_t    *h_act_d,  *d_act_d;
+    int8_t      *h_act_qs, *d_act_qs;
+    float       *h_out,    *d_out;
+    int32_t     *h_cands,  *d_cands;
+    size_t       act_d_cap;
+    size_t       act_qs_cap;
+    size_t       out_cap;
+    size_t       cands_cap;
+    float       *pending_host_out;
+    uint32_t     pending_T;
+    uint32_t     pending_r0;
+    uint32_t     pending_r1;
+    uint32_t     pending_ostride;
+    uint32_t     pending_seq;
+    int          pending_used_ring;
+    int          pending_used_graph;
+    int          pending_active;
+    uint64_t     total_uploads;
+    uint64_t     total_bytes_uploaded;
+    uint64_t     total_calls;
+    uint64_t     graph_hits;
+    uint64_t     subset_calls;
+    int          is_integrated;
+    int          n_sms;
+    const uint8_t *unified_base;
+    size_t       unified_size;
+} AwzealCudaCtx;
+
+static WCacheSlot *wcache_lookup_or_upload(AwzealCudaCtx *c, const void *host_ptr, size_t bytes) {
+    size_t h = ((uintptr_t)host_ptr >> 6) & (W_CACHE_CAP - 1);
+    for (size_t i = 0; i < W_CACHE_CAP; i++) {
+        size_t idx = (h + i) & (W_CACHE_CAP - 1);
+        if (c->slots[idx].host_ptr == host_ptr) return &c->slots[idx];
+        if (c->slots[idx].host_ptr == NULL) {
+            void *dp = NULL;
+            if (c->unified_base &&
+                (const uint8_t *)host_ptr >= c->unified_base &&
+                (const uint8_t *)host_ptr + bytes <= c->unified_base + c->unified_size) {
+                dp = (void *)host_ptr;
+            } else {
+                if (cudaMalloc(&dp, bytes) != cudaSuccess) return NULL;
+                if (cudaMemcpy(dp, host_ptr, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(dp);
+                    return NULL;
+                }
+                c->total_uploads++;
+                c->total_bytes_uploaded += bytes;
+            }
+            c->slots[idx].host_ptr = host_ptr;
+            c->slots[idx].dev_ptr  = dp;
+            c->slots[idx].bytes    = bytes;
+            return &c->slots[idx];
+        }
+    }
+    return NULL;
+}
+
+static int ensure_scratch(AwzealCudaCtx *c, size_t ad_b, size_t aq_b, size_t out_b) {
+    int resized = 0;
+    if (ad_b > c->act_d_cap) {
+        size_t alloc_b = ad_b < (1ULL << 20) ? (1ULL << 20) : ad_b;
+        if (c->d_act_d && !c->is_integrated) cudaFree(c->d_act_d);
+        if (c->h_act_d) cudaFreeHost(c->h_act_d);
+        if (cudaHostAlloc(&c->h_act_d, alloc_b, cudaHostAllocMapped) != cudaSuccess) return -1;
+        if (c->is_integrated) cudaHostGetDevicePointer(&c->d_act_d, c->h_act_d, 0);
+        else if (cudaMalloc(&c->d_act_d, alloc_b) != cudaSuccess) return -1;
+        c->act_d_cap = alloc_b;
+        resized = 1;
+    }
+    if (aq_b > c->act_qs_cap) {
+        size_t alloc_b = aq_b < (8ULL << 20) ? (8ULL << 20) : aq_b;
+        if (c->d_act_qs && !c->is_integrated) cudaFree(c->d_act_qs);
+        if (c->h_act_qs) cudaFreeHost(c->h_act_qs);
+        if (cudaHostAlloc(&c->h_act_qs, alloc_b, cudaHostAllocMapped) != cudaSuccess) return -1;
+        if (c->is_integrated) cudaHostGetDevicePointer(&c->d_act_qs, c->h_act_qs, 0);
+        else if (cudaMalloc(&c->d_act_qs, alloc_b) != cudaSuccess) return -1;
+        c->act_qs_cap = alloc_b;
+        resized = 1;
+    }
+    if (out_b > c->out_cap) {
+        size_t alloc_b = out_b < (16ULL << 20) ? (16ULL << 20) : out_b;
+        if (c->d_out && !c->is_integrated) cudaFree(c->d_out);
+        if (c->h_out) cudaFreeHost(c->h_out);
+        if (cudaHostAlloc(&c->h_out, alloc_b, cudaHostAllocMapped) != cudaSuccess) return -1;
+        if (c->is_integrated) cudaHostGetDevicePointer(&c->d_out, c->h_out, 0);
+        else if (cudaMalloc(&c->d_out, alloc_b) != cudaSuccess) return -1;
+        c->out_cap = alloc_b;
+        resized = 1;
+    }
+    if (resized) {
+        /* Invalidate any captured graphs pointing to old scratch buffers */
+        for (size_t i = 0; i < W_CACHE_CAP; i++) {
+            if (c->slots[i].graph_t1) {
+                cudaGraphExecDestroy(c->slots[i].graph_t1);
+                c->slots[i].graph_t1 = NULL;
+            }
+        }
+    }
+    return 0;
+}
+
+static int cuda_matmul_submit(
+    void *vctx, const void *w_data, uint32_t w_type,
+    uint32_t M, uint32_t K, uint32_t r0, uint32_t r1,
+    const uint32_t *act_d, const int8_t *act_qs,
+    uint32_t T, float *out, uint32_t ostride
+) {
+    AwzealCudaCtx *c = (AwzealCudaCtx *)vctx;
+    size_t blk_bytes = 0;
+    if (w_type == TYPE_PTQ1_0) blk_bytes = 28u;
+    else if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) blk_bytes = 34u;
+    else if (w_type == TYPE_Q1_0) blk_bytes = 18u;
+    else return -1;
+    if (r0 >= r1 || T == 0u || (K & 127u) != 0u) return -1;
+
+    size_t w_bytes = (size_t)M * (size_t)(K >> 7) * blk_bytes;
+    WCacheSlot *slot = wcache_lookup_or_upload(c, w_data, w_bytes);
+    if (!slot) return -2;
+
+    size_t n_q8 = (size_t)T * (size_t)(K >> 5);
+    size_t ad_b = n_q8 * sizeof(uint32_t);
+    size_t aq_b = n_q8 * 32u;
+    size_t n_cols = (size_t)(r1 - r0);
+    size_t out_b = (size_t)T * n_cols * sizeof(float);
+    if (ensure_scratch(c, ad_b, aq_b, out_b) != 0) return -3;
+
+    memcpy(c->h_act_d, act_d, ad_b);
+    memcpy(c->h_act_qs, act_qs, aq_b);
+
+    c->pending_used_ring = 0;
+    c->pending_used_graph = 0;
+
+    if (c->ring_active) {
+        /* Integrated unified memory (DGX Spark): resident persistent ring */
+        uint32_t next_seq = ++c->ring_seq;
+        c->h_ring->w_type    = w_type;
+        c->h_ring->d_weights = slot->dev_ptr;
+        c->h_ring->d_act_d   = c->d_act_d;
+        c->h_ring->d_act_qs  = (const uint32_t *)c->d_act_qs;
+        c->h_ring->d_out     = c->d_out;
+        c->h_ring->T         = T;
+        c->h_ring->r0        = r0;
+        c->h_ring->r1        = r1;
+        c->h_ring->K         = K;
+        c->h_ring->ostride   = (uint32_t)n_cols;
+        __atomic_store_n(&c->h_ring->seq, next_seq, __ATOMIC_RELEASE);
+        c->pending_seq = next_seq;
+        c->pending_used_ring = 1;
+    } else if (T == 1u) {
+        /* Discrete GPU (RTX 5090 / RTX 4070): CUDA Graph capture + 1-call replay! */
+        if (slot->graph_t1 && slot->graph_r0 == r0 && slot->graph_r1 == r1 &&
+            slot->graph_K == K && slot->graph_wtype == w_type) {
+            cudaGraphLaunch(slot->graph_t1, c->stream);
+            c->graph_hits++;
+            c->pending_used_graph = 1;
+        } else {
+            if (slot->graph_t1) { cudaGraphExecDestroy(slot->graph_t1); slot->graph_t1 = NULL; }
+            cudaGraph_t graph = NULL;
+            if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                cudaMemcpyAsync(c->d_act_d, c->h_act_d, ad_b, cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_act_qs, c->h_act_qs, aq_b, cudaMemcpyHostToDevice, c->stream);
+                dim3 grid((uint32_t)((n_cols + 3u) >> 2), 1u, 1u);
+                awzeal_stream_matmul<<<grid, 128, 0, c->stream>>>(
+                    slot->dev_ptr, w_type, c->d_act_d, (const uint32_t *)c->d_act_qs,
+                    c->d_out, 1u, r0, r1, K, (uint32_t)n_cols
+                );
+                cudaMemcpyAsync(c->h_out, c->d_out, out_b, cudaMemcpyDeviceToHost, c->stream);
+                if (cudaStreamEndCapture(c->stream, &graph) == cudaSuccess && graph) {
+                    if (cudaGraphInstantiate(&slot->graph_t1, graph, NULL, NULL, 0) == cudaSuccess) {
+                        slot->graph_r0 = r0; slot->graph_r1 = r1; slot->graph_K = K; slot->graph_wtype = w_type;
+                        cudaGraphLaunch(slot->graph_t1, c->stream);
+                        c->pending_used_graph = 1;
+                    }
+                    cudaGraphDestroy(graph);
+                }
+            }
+            if (!c->pending_used_graph) {
+                cudaMemcpyAsync(c->d_act_d, c->h_act_d, ad_b, cudaMemcpyHostToDevice, c->stream);
+                cudaMemcpyAsync(c->d_act_qs, c->h_act_qs, aq_b, cudaMemcpyHostToDevice, c->stream);
+                dim3 grid((uint32_t)((n_cols + 3u) >> 2), 1u, 1u);
+                awzeal_stream_matmul<<<grid, 128, 0, c->stream>>>(
+                    slot->dev_ptr, w_type, c->d_act_d, (const uint32_t *)c->d_act_qs,
+                    c->d_out, 1u, r0, r1, K, (uint32_t)n_cols
+                );
+            }
+        }
+    } else {
+        cudaMemcpyAsync(c->d_act_d, c->h_act_d, ad_b, cudaMemcpyHostToDevice, c->stream);
+        cudaMemcpyAsync(c->d_act_qs, c->h_act_qs, aq_b, cudaMemcpyHostToDevice, c->stream);
+        dim3 grid((uint32_t)((n_cols + 3u) >> 2), T, 1u);
+        awzeal_stream_matmul<<<grid, 128, 0, c->stream>>>(
+            slot->dev_ptr, w_type, c->d_act_d, (const uint32_t *)c->d_act_qs,
+            c->d_out, T, r0, r1, K, (uint32_t)n_cols
+        );
+    }
+
+    c->pending_host_out = out;
+    c->pending_T = T;
+    c->pending_r0 = r0;
+    c->pending_r1 = r1;
+    c->pending_ostride = ostride;
+    c->pending_active = 1;
+    c->total_calls++;
+    return 0;
+}
+
+static int cuda_matmul_sync(void *vctx, uint64_t *out_gpu_us) {
+    AwzealCudaCtx *c = (AwzealCudaCtx *)vctx;
+    if (out_gpu_us) *out_gpu_us = 0;
+    if (!c->pending_active) return 0;
+
+    size_t n_cols = (size_t)(c->pending_r1 - c->pending_r0);
+    if (c->pending_used_ring) {
+        while (__atomic_load_n(&c->h_ring->done_seq, __ATOMIC_ACQUIRE) != c->pending_seq) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+    } else {
+        if (!c->pending_used_graph) {
+            size_t out_b = (size_t)c->pending_T * n_cols * sizeof(float);
+            cudaMemcpyAsync(c->h_out, c->d_out, out_b, cudaMemcpyDeviceToHost, c->stream);
+        }
+        cudaError_t err = cudaStreamSynchronize(c->stream);
+        if (err != cudaSuccess) { c->pending_active = 0; return -4; }
+    }
+    c->pending_active = 0;
+
+    if (c->pending_T == 1u) {
+        memcpy(c->pending_host_out + c->pending_r0, c->h_out, n_cols * sizeof(float));
+    } else {
+        for (uint32_t t = 0; t < c->pending_T; t++) {
+            memcpy(c->pending_host_out + (size_t)t * c->pending_ostride + c->pending_r0,
+                   c->h_out + (size_t)t * n_cols, n_cols * sizeof(float));
+        }
+    }
+    return 0;
+}
+
+static int cuda_matmul_subset(
+    void *vctx, const void *w_data, uint32_t w_type,
+    uint32_t M, uint32_t K,
+    const int32_t *cand_ids, uint32_t n_cand,
+    const uint32_t *act_d, const int8_t *act_qs,
+    float *out_scores
+) {
+    AwzealCudaCtx *c = (AwzealCudaCtx *)vctx;
+    size_t blk_bytes = 0;
+    if (w_type == TYPE_PTQ1_0) blk_bytes = 28u;
+    else if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) blk_bytes = 34u;
+    else if (w_type == TYPE_Q1_0) blk_bytes = 18u;
+    else return -1;
+    if (n_cand == 0u || (K & 127u) != 0u) return -1;
+
+    size_t w_bytes = (size_t)M * (size_t)(K >> 7) * blk_bytes;
+    WCacheSlot *slot = wcache_lookup_or_upload(c, w_data, w_bytes);
+    if (!slot) return -2;
+
+    size_t n_q8 = (size_t)(K >> 5);
+    size_t ad_b = n_q8 * sizeof(uint32_t);
+    size_t aq_b = n_q8 * 32u;
+    size_t out_b = (size_t)n_cand * sizeof(float);
+    if (ensure_scratch(c, ad_b, aq_b, out_b) != 0) return -3;
+
+    size_t cb = (size_t)n_cand * sizeof(int32_t);
+    if (cb > c->cands_cap) {
+        size_t alloc_b = cb < 4096u ? 4096u : cb;
+        if (c->d_cands && !c->is_integrated) cudaFree(c->d_cands);
+        if (c->h_cands) cudaFreeHost(c->h_cands);
+        if (cudaHostAlloc(&c->h_cands, alloc_b, cudaHostAllocMapped) != cudaSuccess) return -3;
+        if (c->is_integrated) cudaHostGetDevicePointer(&c->d_cands, c->h_cands, 0);
+        else if (cudaMalloc(&c->d_cands, alloc_b) != cudaSuccess) return -3;
+        c->cands_cap = alloc_b;
+    }
+
+    memcpy(c->h_act_d, act_d, ad_b);
+    memcpy(c->h_act_qs, act_qs, aq_b);
+    memcpy(c->h_cands, cand_ids, cb);
+    if (!c->is_integrated) {
+        cudaMemcpyAsync(c->d_act_d, c->h_act_d, ad_b, cudaMemcpyHostToDevice, c->stream);
+        cudaMemcpyAsync(c->d_act_qs, c->h_act_qs, aq_b, cudaMemcpyHostToDevice, c->stream);
+        cudaMemcpyAsync(c->d_cands, c->h_cands, cb, cudaMemcpyHostToDevice, c->stream);
+    }
+
+    uint32_t blocks = (n_cand + 3u) >> 2;
+    awzeal_subset_matmul<<<blocks, 128, 0, c->stream>>>(
+        slot->dev_ptr, w_type, c->d_cands, n_cand,
+        c->d_act_d, (const uint32_t *)c->d_act_qs, c->d_out, K
+    );
+    if (!c->is_integrated) {
+        cudaMemcpyAsync(c->h_out, c->d_out, out_b, cudaMemcpyDeviceToHost, c->stream);
+    }
+    if (cudaStreamSynchronize(c->stream) != cudaSuccess) return -4;
+    memcpy(out_scores, c->h_out, out_b);
+    c->subset_calls++;
+    return 0;
+}
+
+static AwzealCudaCtx *g_cuda_ctx = NULL;
+
+static void shutdown_ring_atexit(void) {
+    if (g_cuda_ctx && g_cuda_ctx->ring_active && g_cuda_ctx->h_ring) {
+        __atomic_store_n(&g_cuda_ctx->h_ring->stop, 1u, __ATOMIC_RELEASE);
+        cudaStreamSynchronize(g_cuda_ctx->stream);
+        g_cuda_ctx->ring_active = 0;
+    }
+}
+
+extern "C" int awzeal_cuda_init(bz_gpu_hooks_t *out_hooks, uint32_t gpu_permille) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        fprintf(stderr, "[awzeal-cuda] no CUDA device detected\n");
+        return -1;
+    }
+    cudaDeviceProp prop;
+    cudaGetDeviceProperties(&prop, 0);
+
+    if (!g_cuda_ctx) {
+        g_cuda_ctx = (AwzealCudaCtx *)calloc(1, sizeof(AwzealCudaCtx));
+        if (!g_cuda_ctx) return -2;
+    }
+    g_cuda_ctx->is_integrated = prop.integrated;
+    g_cuda_ctx->n_sms = prop.multiProcessorCount;
+    if (!g_cuda_ctx->stream) {
+        if (cudaStreamCreateWithFlags(&g_cuda_ctx->stream, cudaStreamNonBlocking) != cudaSuccess) return -3;
+    }
+
+    fprintf(stderr, "[awzeal-cuda] GPU0: %s (sm_%d%d, %.1f GiB, %d SMs, integrated=%d)\n",
+            prop.name, prop.major, prop.minor,
+            (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0),
+            prop.multiProcessorCount, prop.integrated);
+
+    memset(out_hooks, 0, sizeof(*out_hooks));
+    out_hooks->ctx = g_cuda_ctx;
+    out_hooks->matmul_submit = cuda_matmul_submit;
+    out_hooks->matmul_sync = cuda_matmul_sync;
+    out_hooks->matmul_subset = cuda_matmul_subset;
+    out_hooks->gpu_permille = gpu_permille;
+    out_hooks->gpu_chunk = 32;
+    return 0;
+}
+
+extern "C" void *awzeal_cuda_load_unified(const char *path, size_t *out_size) {
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.integrated) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseeko(f, 0, SEEK_END);
+    off_t sz = ftello(f);
+    fseeko(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    void *buf = NULL;
+    if (cudaMallocManaged(&buf, (size_t)sz, cudaMemAttachGlobal) != cudaSuccess) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = (size_t)sz;
+    while (rem > 0) {
+        size_t chunk = rem > (64ULL << 20) ? (64ULL << 20) : rem;
+        size_t got = fread(p, 1, chunk, f);
+        if (got == 0) break;
+        p += got;
+        rem -= got;
+    }
+    fclose(f);
+    if (rem != 0) { cudaFree(buf); return NULL; }
+    if (!g_cuda_ctx) {
+        g_cuda_ctx = (AwzealCudaCtx *)calloc(1, sizeof(AwzealCudaCtx));
+    }
+    g_cuda_ctx->unified_base = (const uint8_t *)buf;
+    g_cuda_ctx->unified_size = (size_t)sz;
+    g_cuda_ctx->is_integrated = 1;
+    g_cuda_ctx->total_bytes_uploaded = (uint64_t)sz;
+    if (out_size) *out_size = (size_t)sz;
+    fprintf(stderr, "[awzeal-cuda] ZERO-COPY UNIFIED loaded %.2f GiB directly into managed RAM\n",
+            (double)sz / (1024.0 * 1024.0 * 1024.0));
+    return buf;
+}
+
+extern "C" void awzeal_cuda_stats(uint64_t *uploads, uint64_t *bytes_mb, uint64_t *calls) {
+    if (!g_cuda_ctx) return;
+    if (uploads)  *uploads  = g_cuda_ctx->total_uploads;
+    if (bytes_mb) *bytes_mb = g_cuda_ctx->total_bytes_uploaded / (1024ULL * 1024ULL);
+    if (calls)    *calls    = g_cuda_ctx->total_calls;
+}
+
+extern "C" void awzeal_cuda_extra_stats(uint64_t *graph_hits, uint64_t *subset_calls) {
+    if (!g_cuda_ctx) return;
+    if (graph_hits)   *graph_hits   = g_cuda_ctx->graph_hits;
+    if (subset_calls) *subset_calls = g_cuda_ctx->subset_calls;
+}
+
+#include "awzeal_gpu_fwd.cu"

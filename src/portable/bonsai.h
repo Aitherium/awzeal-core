@@ -1,0 +1,124 @@
+/* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard) and qwen3
+ * dense (Bonsai 1.7B / 4B); PQ2_0/Q2_0/PTQ1_0/Q1_0 weights.
+ *
+ * One process-wide engine instance. Every entry point is SysV x86-64; the
+ * ZealOS glue (glue2.asm) wraps them in the HolyC ABI. No libc: the engine
+ * only touches the model bytes and the arena the caller hands to bz_init.
+ *
+ * Model memory: either a contiguous GGUF image (starts with "GGUF") or a
+ * part table (starts with "BZPARTS1"), which lets a loader keep a GGUF split
+ * at tensor boundaries in separately allocated chunks:
+ *   u8 magic[8] = "BZPARTS1"; u64 n; struct { u64 ptr; u64 len; } part[n];
+ * Part i holds file bytes [sum(len[0..i-1]), +len[i]); part 0 holds the
+ * whole GGUF header; no tensor may straddle two parts (split_gguf.py).
+ */
+#ifndef BONSAI_H
+#define BONSAI_H
+#include <stdint.h>
+
+#define BZ_TMAX 32               /* tokens per batched forward pass (prefill chunk) */
+
+int64_t bz_init(const uint8_t *model, uint64_t size, uint8_t *arena, uint64_t arena_size, int64_t ctx);
+void    bz_set_gpu_only_kv(int on);                       /* skip CPU FP16 KV alloc when GPU-resident TurboQuant KV is used */
+int64_t bz_begin(const uint8_t *prompt, int64_t think);   /* chat turn + prefill -> n_prompt (<0 error) */
+int64_t bz_next(uint8_t *buf, int64_t cap);               /* pending token bytes, then one decode step; -1 = done */
+int64_t bz_end(void);                                     /* close the turn (<|im_end|>\n) -> ctx pos */
+int64_t bz_reset(void);                                   /* forget the conversation */
+int64_t bz_stat(int64_t which);                           /* 0 pos 1 ctx 2 arena used 3 vocab 4 n_gen 5 last token 6 arena needed; 100+n max tokens */
+int64_t bz_threads(int64_t n);                            /* cores per matmul (caller + n-1 workers) */
+int64_t bz_worker(int64_t tid);                           /* worker loop for CPU tid; returns after ~20 ms idle */
+
+/* lower-level entry points (parity harness) */
+int64_t bz_tokenize(const uint8_t *text, int64_t len, int32_t *out, int64_t cap);  /* raw text, no specials */
+int64_t bz_chat_ids(const uint8_t *prompt, int64_t think, int32_t *out, int64_t cap);
+float  *bz_eval(const int32_t *ids, int64_t n, int64_t pos, int64_t want_logits);   /* logits of the last id */
+int64_t bz_eval_batch_argmax(const int32_t *ids, int64_t n, int64_t pos, int32_t *out_ids); /* speculative verify: argmax per token */
+int64_t bz_embed_ids(const int32_t *ids, int64_t n, float *out_x); /* embed n token IDs into out_x[n * n_embd], returns n_embd */
+int64_t bz_eval_subset(const int32_t *ids, int64_t n, int64_t pos,
+                       const int32_t *cand_ids, int64_t n_cand, float *out_scores); /* score N candidate tokens only */
+int64_t bz_argmax(const float *logits);
+int64_t bz_piece(int64_t id, uint8_t *buf, int64_t cap);
+int64_t bz_token_id(const char *text);                    /* exact vocab lookup, -1 if absent */
+
+/* cooperative CPU+GPU row-split & RAM-to-SSD tiering hooks (decoupled from nvcore) */
+typedef int (*bz_gpu_matmul_fn)(void *ctx, const void *w_data, uint32_t w_type,
+                                uint32_t M, uint32_t K, uint32_t r0, uint32_t r1,
+                                const uint32_t *act_d, const int8_t *act_qs,
+                                uint32_t T, float *out, uint32_t ostride);
+
+typedef struct {
+    const uint8_t *data;
+    int64_t ne0, ne1;
+    uint32_t type;
+    int folded;
+} bz_wt_desc_t;
+
+typedef struct {
+    int rec, slot;
+    const float *attn_norm, *post_norm;
+    bz_wt_desc_t wq, wk, wv, wo;
+    const float *q_norm, *k_norm;
+    bz_wt_desc_t wqkv, wgate, wout;
+    const float *alpha, *beta, *conv, *dt, *ssm_a, *ssm_norm;
+    bz_wt_desc_t fgate, fup, fdown;
+} bz_layer_desc_t;
+
+typedef struct {
+    int64_t n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, n_rot;
+    int64_t conv_k, d_state, n_group, dt_rank, d_inner;
+    int64_t n_attn, n_rec, key_dim, conv_ch, v_dim, n_vocab, ctx;
+    float rope_base, eps;
+    int gdn_grouped, dense, yarn;
+    int64_t had_block, n_sign;
+    const float *sign[8];
+    int64_t sign_w[8];
+    float y_fs, y_ext, y_attn, y_corr0, y_corr1, y_mscale;
+    bz_wt_desc_t output;
+    const float *out_norm;
+    bz_layer_desc_t L[64];
+    int32_t rope_sections[4];
+} bz_model_desc_t;
+
+int bz_fill_model_desc(bz_model_desc_t *out);
+
+typedef int (*bz_gpu_matmul_subset_fn)(void *ctx, const void *w_data, uint32_t w_type,
+                                       uint32_t M, uint32_t K,
+                                       const int32_t *cand_ids, uint32_t n_cand,
+                                       const uint32_t *act_d, const int8_t *act_qs,
+                                       float *out_scores);
+
+typedef int (*bz_gpu_forward_fn)(void *ctx, const float *x_in, int64_t T, int64_t pos,
+                                 int want_logits, float *logits_out,
+                                 const int32_t *cand_ids, int64_t n_cand, float *cand_scores);
+
+typedef void (*bz_gpu_reset_fn)(void *ctx);
+
+typedef int32_t (*bz_gpu_forward_argmax_fn)(void *ctx, const float *x_in, int64_t T, int64_t pos);
+
+typedef struct {
+    void *ctx;
+    uint32_t (*split_rows)(void *ctx, uint32_t total_rows);
+    bz_gpu_matmul_fn matmul_submit;
+    int  (*matmul_sync)(void *ctx, uint64_t *out_gpu_us);
+    void (*report_timing)(void *ctx, uint64_t gpu_us, uint64_t cpu_us);
+    uint32_t gpu_permille;
+    uint32_t gpu_chunk;
+    bz_gpu_matmul_subset_fn matmul_subset;
+    bz_gpu_forward_fn gpu_forward;
+    bz_gpu_reset_fn gpu_reset;
+    bz_gpu_forward_argmax_fn gpu_forward_argmax;
+} bz_gpu_hooks_t;
+
+void bonsai_set_gpu_hooks(const bz_gpu_hooks_t *hooks);
+void bz_set_gpu_hooks(const bz_gpu_hooks_t *hooks);
+
+typedef struct {
+    void *ctx;
+    int (*acquire_layer)(void *ctx, uint32_t layer_id, const void **out_data);
+    int (*release_layer)(void *ctx, uint32_t layer_id);
+    int (*prefetch_layer)(void *ctx, uint32_t layer_id);
+} bz_tier_hooks_t;
+
+void bonsai_set_tier_hooks(const bz_tier_hooks_t *hooks);
+
+#endif

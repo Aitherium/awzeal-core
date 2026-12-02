@@ -1,0 +1,7 @@
+build/
+*.o
+*.so
+*.bak
+*.gguf
+*.kv
+.DS_Store
