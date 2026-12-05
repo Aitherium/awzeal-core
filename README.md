@@ -134,6 +134,8 @@ The per-step curve is in [`qat_metrics.jsonl`](docs/benchmarks/raw/aitherbits-4b
 
 [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md) describes 18 techniques (D1–D18). Each one comes with enabling detail, the exact source files and functions, and the earlier public disclosures. [`docs/BUILD_PROOF.md`](docs/BUILD_PROOF.md) records the clean build of this tree.
 
+> **GPU users: use `v1.1.0` or later.** The `libawzeal_cuda.so` in `v1.0.0` can produce wrong tokens for PQ2_0, PTQ1_0 and Q8_0 models in two cases: batched decode (B≥2), and prefill chunks of 2–15 tokens. The cause was the batched (TB) quantized matmul, which nvcc 12.9 (sm_120) and nvcc 13.5 (sm_121) miscompiled. `v1.1.0` uses one convergent kernel per weight type, so batched decode is bit-identical to B=1, and adds the regression gate [`tests/cuda/tb_matmul_parity.cu`](tests/cuda/tb_matmul_parity.cu). For GPU use, `v1.1.0`'s CUDA libraries supersede the `v1.0.0` artifacts listed in `docs/BUILD_PROOF.md` and the benchmark logs. The CPU path is unaffected.
+
 ## License
 
 SPDX-License-Identifier: `AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial`

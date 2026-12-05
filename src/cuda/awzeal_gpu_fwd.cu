@@ -921,13 +921,13 @@ static void gpu_matmul(GpuModelCtx *gm, const void *d_w, uint32_t w_type, uint32
     if (n4 > 0u) {
         /* Tiled register-resident TB=4 across ALL SMs (4x weight reuse + concurrent L2 sharing for prefill & B=8!) */
         dim3 g4(gx, n4, 1u);
-        awzeal_stream_matmul_tb<4><<<g4, 128, 0, gm->stream>>>(
+        awzeal_launch_matmul_tb<4>(g4, gm->stream,
             d_w, w_type, gm->d_act_d, (const uint32_t *)gm->d_act_qs, d_out, 0u, M, K, M);
     }
     uint32_t t_rem = T & 3u;
     uint32_t t_off = n4 << 2;
     if (t_rem >= 2u) {
-        awzeal_stream_matmul_tb<2><<<gx, 128, 0, gm->stream>>>(
+        awzeal_launch_matmul_tb<2>(dim3(gx, 1u, 1u), gm->stream,
             d_w, w_type,
             gm->d_act_d + (size_t)t_off * n_q8,
             (const uint32_t *)(gm->d_act_qs + (size_t)t_off * (size_t)K),

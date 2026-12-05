@@ -302,11 +302,23 @@ extern "C" __global__ void awzeal_stream_matmul(
     if (lane == 0u) out[(size_t)tok * ostride + local_col] = res;
 }
 
-/* Weight-reusing batched ternary GEMM: loads & unpacks each weight block ONCE for all TB tokens! */
-template<int TB>
-__global__ void awzeal_stream_matmul_tb(
+/* Weight-reusing batched GEMM: loads & unpacks each weight block ONCE for all TB tokens.
+ *
+ * Codegen-robust form (v1.0.1 B>=2 fix). The previous single kernel switched on w_type at run time and
+ * looped `for (i = lane; i < n; i += 32)`, so lanes left the loop at different trip counts. nvcc 12.9
+ * (sm_120) and nvcc 13.5 (sm_121, and compute_90 PTX JIT) miscompiled it at -O1 and above: whenever
+ * n % 32 != 0 and some lane ran >= 2 trips, every TB row got a wrong sum. That gave garbage decode at
+ * B>=2 and corrupted 2..15-token prefill chunks. Which weight type broke depended on the compiler version
+ * and on which other type branches were compiled into the same kernel. Now:
+ *   1. one kernel instantiation per weight type (WT is a template parameter, so there is no cross-type
+ *      code in a kernel and no run-time type switch);
+ *   2. a warp-CONVERGENT loop: every lane runs the same trip count, out-of-range lanes clamp their block
+ *      index to a valid block and contribute exactly 0.0f (d0 = 0), and no lane exits early.
+ * Per-lane accumulation order is unchanged, so TB rows stay bit-identical to awzeal_stream_matmul (T=1).
+ * Launch only through awzeal_launch_matmul_tb<TB>(). */
+template<int TB, uint32_t WT>
+__global__ void __launch_bounds__(128) awzeal_stream_matmul_tb_k(
     const void     * __restrict__ w_ptr,
-    uint32_t        w_type,
     const uint32_t * __restrict__ act_d,
     const uint32_t * __restrict__ act_qs,
     float          * __restrict__ out,
@@ -316,27 +328,41 @@ __global__ void awzeal_stream_matmul_tb(
     const uint32_t warp_id   = threadIdx.x >> 5;
     const uint32_t local_col = blockIdx.x * 4u + warp_id;
     const uint32_t n_cols    = r1 - r0;
-    if (local_col >= n_cols) return;
+    if (local_col >= n_cols) return;   /* warp-uniform: the whole warp shares local_col */
 
     const uint32_t col   = r0 + local_col;
     const uint32_t n_blk = K >> 7;
     const uint32_t n_q8  = K >> 5;
     const uint32_t t_off = blockIdx.y * (uint32_t)TB;
-    act_d  += (size_t)t_off * n_q8;
-    act_qs += (size_t)t_off * n_q8 * 8u;
-    out    += (size_t)t_off * ostride;
+    const uint32_t *ad_base = act_d + (size_t)t_off * n_q8;
+    const uint4    *aq_base = (const uint4 *)(act_qs + (size_t)t_off * n_q8 * 8u);
+    float          *o_base  = out + (size_t)t_off * ostride;
     const size_t aq_stride = (size_t)n_q8 * 2u; /* in uint4s */
-    const uint4 *aq_base = (const uint4 *)act_qs;
+
+    if (WT == TYPE_Q1_0) {
+        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u;
+        #pragma unroll
+        for (int t = 0; t < TB; t++) {
+            float r = dot_q1_row(w_row, ad_base + (size_t)t * n_q8, aq_base + (size_t)t * aq_stride, n_blk, lane);
+            if (lane == 0u) o_base[(size_t)t * ostride + local_col] = r;
+        }
+        return;
+    }
 
     float acc[TB];
     #pragma unroll
     for (int t = 0; t < TB; t++) acc[t] = 0.0f;
 
-    if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
-        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_blk) * 17u;
-        for (uint32_t i = lane; i < n_blk; i += 32u) {
-            const uint16_t *wb = w_row + (size_t)i * 17u;
-            float d0 = d1_f16(__ldg(wb));
+    const uint32_t n_units = (WT == TYPE_Q8_0) ? n_q8 : n_blk;
+    const uint32_t n_iter  = (n_units + 31u) >> 5;
+    for (uint32_t it = 0u; it < n_iter; it++) {
+        const uint32_t u_raw = (it << 5) + lane;
+        const bool     ok    = (u_raw < n_units);
+        const uint32_t i     = ok ? u_raw : (n_units - 1u);   /* clamped: always a valid block */
+
+        if (WT == TYPE_PQ2_0) {
+            const uint16_t *wb = (const uint16_t *)w_ptr + ((size_t)col * n_blk + i) * 17u;
+            const float d0 = ok ? d1_f16(__ldg(wb)) : 0.0f;
             const uint16_t *qs = wb + 1;
             float bsum[TB];
             #pragma unroll
@@ -363,21 +389,18 @@ __global__ void awzeal_stream_matmul_tb(
                     s = dp4a_s8(p2, a0.z, s); s = dp4a_s8(p3, a0.w, s);
                     s = dp4a_s8(p4, a1.x, s); s = dp4a_s8(p5, a1.y, s);
                     s = dp4a_s8(p6, a1.z, s); s = dp4a_s8(p7, a1.w, s);
-                    bsum[t] += d1_f16(__ldg(act_d + (size_t)t * n_q8 + i * 4u + k)) * (float)s;
+                    bsum[t] += d1_f16(__ldg(ad_base + (size_t)t * n_q8 + i * 4u + k)) * (float)s;
                 }
             }
             #pragma unroll
             for (int t = 0; t < TB; t++) acc[t] += d0 * bsum[t];
-        }
-    } else if (w_type == TYPE_PTQ1_0) {
-        const uint32_t *w_row = (const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u;
-        for (uint32_t i = lane; i < n_blk; i += 32u) {
-            const uint32_t *wb = w_row + (size_t)i * 7u;
+        } else if (WT == TYPE_PTQ1_0) {
+            const uint32_t *wb = (const uint32_t *)w_ptr + ((size_t)col * n_blk + i) * 7u;
             uint32_t w0 = __ldg(wb + 0u), w1 = __ldg(wb + 1u);
             uint32_t w2 = __ldg(wb + 2u), w3 = __ldg(wb + 3u);
             uint32_t w4 = __ldg(wb + 4u), w5 = __ldg(wb + 5u);
             uint32_t w6 = __ldg(wb + 6u);
-            float d0 = d1_f16(w6 >> 16);
+            const float d0 = ok ? d1_f16(w6 >> 16) : 0.0f;
 
             uint32_t ev0 = w0 & 0x00FF00FFu, od0 = (w0 >> 8) & 0x00FF00FFu;
             uint32_t ev1 = w1 & 0x00FF00FFu, od1 = (w1 >> 8) & 0x00FF00FFu;
@@ -407,11 +430,11 @@ __global__ void awzeal_stream_matmul_tb(
             uint32_t qh_lo = (trits4_dp4a(qev, qod, 1u) & 0xFFFFu) | ((trits4_dp4a(qev, qod, 3u)  & 0xFFFFu) << 16);
             uint32_t qh_hi = (trits4_dp4a(qev, qod, 9u) & 0xFFFFu) | ((trits4_dp4a(qev, qod, 27u) & 0xFFFFu) << 16);
 
-            uint32_t qa = i * 8u;
+            const uint32_t qa = i * 8u;
             #pragma unroll
             for (int t = 0; t < TB; t++) {
                 const uint4 *aqr = aq_base + (size_t)t * aq_stride;
-                const uint32_t *adr = act_d + (size_t)t * n_q8 + i * 4u;
+                const uint32_t *adr = ad_base + (size_t)t * n_q8 + i * 4u;
                 uint4 a0 = __ldg(aqr + qa + 0u), a1 = __ldg(aqr + qa + 1u);
                 int32_t s0 = 0;
                 s0 = dp4a_s8(p00, a0.x, s0); s0 = dp4a_s8(p01, a0.y, s0);
@@ -446,41 +469,48 @@ __global__ void awzeal_stream_matmul_tb(
                            + d1_f16(__ldg(adr + 3u)) * (float)s3;
                 acc[t] += d0 * bsum;
             }
-        }
-    } else if (w_type == TYPE_Q8_0) {
-        /* each Q8_0 sub-block is loaded once and dotted against all TB tokens */
-        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_q8) * 17u;
-        for (uint32_t s = lane; s < n_q8; s += 32u) {
-            const uint16_t *sb = w_row + (size_t)s * 17u;
-            const float d0 = d1_f16(__ldg(sb));
+        } else { /* TYPE_Q8_0: each 34-byte sub-block is loaded once and dotted against all TB tokens */
+            const uint16_t *sb = (const uint16_t *)w_ptr + ((size_t)col * n_q8 + i) * 17u;
+            const float d0 = ok ? d1_f16(__ldg(sb)) : 0.0f;
             uint32_t q[8];
             #pragma unroll
             for (int j = 0; j < 8; j++) q[j] = ld_u32_align2(sb + 1u + 2u * (uint32_t)j);
             #pragma unroll
             for (int t = 0; t < TB; t++) {
                 const uint4 *aqr = aq_base + (size_t)t * aq_stride;
-                uint4 a0 = __ldg(aqr + s * 2u), a1 = __ldg(aqr + s * 2u + 1u);
+                uint4 a0 = __ldg(aqr + i * 2u), a1 = __ldg(aqr + i * 2u + 1u);
                 int32_t v = 0;
                 v = dp4a_s8(q[0], a0.x, v); v = dp4a_s8(q[1], a0.y, v);
                 v = dp4a_s8(q[2], a0.z, v); v = dp4a_s8(q[3], a0.w, v);
                 v = dp4a_s8(q[4], a1.x, v); v = dp4a_s8(q[5], a1.y, v);
                 v = dp4a_s8(q[6], a1.z, v); v = dp4a_s8(q[7], a1.w, v);
-                acc[t] += d0 * d1_f16(__ldg(act_d + (size_t)t * n_q8 + s)) * (float)v;
+                acc[t] += d0 * d1_f16(__ldg(ad_base + (size_t)t * n_q8 + i)) * (float)v;
             }
         }
-    } else {
-        const uint16_t *w_row = (const uint16_t *)w_ptr + ((size_t)col * n_blk) * 9u;
-        for (int t = 0; t < TB; t++) {
-            acc[t] = dot_q1_row(w_row, act_d + (size_t)t * n_q8, aq_base + (size_t)t * aq_stride, n_blk, lane);
-            if (lane == 0u) out[(size_t)t * ostride + local_col] = acc[t];
-        }
-        return;
     }
 
     #pragma unroll
     for (int t = 0; t < TB; t++) {
         float r = warp_reduce_sum(acc[t]);
-        if (lane == 0u) out[(size_t)t * ostride + local_col] = r;
+        if (lane == 0u) o_base[(size_t)t * ostride + local_col] = r;
+    }
+}
+
+/* Host dispatcher: picks the per-weight-type TB kernel (grid.y = number of TB-token groups). */
+template<int TB>
+static inline void awzeal_launch_matmul_tb(
+    dim3 grid, cudaStream_t stream,
+    const void *w_ptr, uint32_t w_type, const uint32_t *act_d, const uint32_t *act_qs,
+    float *out, uint32_t r0, uint32_t r1, uint32_t K, uint32_t ostride
+) {
+    if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) {
+        awzeal_stream_matmul_tb_k<TB, TYPE_PQ2_0><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
+    } else if (w_type == TYPE_PTQ1_0) {
+        awzeal_stream_matmul_tb_k<TB, TYPE_PTQ1_0><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
+    } else if (w_type == TYPE_Q8_0) {
+        awzeal_stream_matmul_tb_k<TB, TYPE_Q8_0><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
+    } else {
+        awzeal_stream_matmul_tb_k<TB, TYPE_Q1_0><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
     }
 }
 
