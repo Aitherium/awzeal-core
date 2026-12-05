@@ -15,10 +15,10 @@
  *   (All dimensions are read dynamically from the loaded model header so
  *    smaller synthetic test models run with <2 MB VRAM.)
  *
- * Build (inside aither-awzeal):
+ * Build (inside a CUDA 12.9 devel image):
  *   nvcc -O3 -shared -Xcompiler -fPIC \
  *     -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 \
- *     /opt/awzeal/awzeal_whisper.cu -lcublas -o /opt/awzeal/out-bonsai/libawzeal_whisper.so
+ *     src/cuda/awzeal_whisper.cu -lcublas -o build/libawzeal_whisper.so
  */
 
 #include <cuda_runtime.h>

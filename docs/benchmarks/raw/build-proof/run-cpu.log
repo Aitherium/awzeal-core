@@ -1,0 +1,9 @@
+model       : /srv/aither-models/bonsai2-4b/Ternary-Bonsai-2-4B-PTQ1_0.gguf (905.56 MiB)
+backend     : CPU (zero-libc C) | layers=32 embd=2560 vocab=248320 ctx=4096
+cold_init   : 136.33 ms | host_arena_used=202.13 MiB
+output      : The capital of France is Paris.
+
+--- batch=1 metrics ---
+prefill     : 25 tok in 1640.95 ms (15.24 tok/s)
+ttft        : 1752.38 ms
+decode_b1   : 7 tok in 676.41 ms (10.35 tok/s)

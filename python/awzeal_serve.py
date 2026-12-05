@@ -1,0 +1,7942 @@
+#!/usr/bin/env python3
+"""awzeal-serve — OpenAI-compatible shadow HTTP server over libawzeal_bonsai.so.
+
+Serves Ternary Bonsai 2 (4B PTQ1_0) and Bonsai 2.5 (27B PQ2_0) directly from our
+freestanding C/SIMD engine (`bonsai.c`, zero llama.cpp runtime, 241/241 kernel
+parity PASS) with OpenAI /v1/models, /v1/chat/completions (blocking + SSE),
+/health, and /props endpoints for MicroScheduler shadow-lane soak testing.
+
+Usage:
+    python3.11 /opt/awzeal/awzeal_serve.py \
+        --model /models/Ternary-Bonsai-2-4B-PTQ1_0.gguf \
+        --alias bonsai-2-4b-awzeal --port 8093 --ctx 4096 --threads 8
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import base64
+import codecs
+import collections
+import contextlib
+import ctypes
+import errno
+import hashlib
+import inspect
+import io
+import ipaddress
+import json
+import math
+import mmap
+import os
+import queue
+import random
+import re
+import select
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+_PYDEPS_DIR = str(Path(__file__).resolve().parent / "pydeps")
+if os.path.isdir(_PYDEPS_DIR) and _PYDEPS_DIR not in sys.path:
+    sys.path.insert(0, _PYDEPS_DIR)
+
+from awzeal_plane import (
+    AUDIO_LANE_NAMES,
+    AwzealControlPlane,
+    EMBED_LANE_NAMES,
+    EMBED_LANE_P0,
+    EMBED_LANE_P1,
+    PrioritySpec,
+    parse_request_priority,
+    resolve_audio_lane,
+    resolve_embed_lane,
+)
+from awzeal_embed_engine import (
+    DEFAULT_CLARIFY_MAX_DISTANCE,
+    DEFAULT_SLAB_DIR,
+    EMBED_COMPAT_ALIASES,
+    EMBED_PRIMARY_MODEL,
+    OmniEmbedEngine,
+)
+
+
+class GpuLeaseRefusedError(RuntimeError):
+    """Raised when MicroScheduler /gpu/lease/acquire refuses VRAM (HTTP 409)."""
+
+
+@contextlib.contextmanager
+def _plane1_gpu_lease(vram_mb: int, job_ref: str, job_kind: str = "image"):
+    """Acquire a real RTX 5090 VRAM lease from MicroScheduler (/gpu/lease/acquire)
+    before loading heavy Plane-1 TRT engines (Gemma-2-2B 8.8 GiB, SANA 3.4 GiB,
+    ACE-Step 8.7 GiB) so idle GPU units are displaced instead of spilling over PCIe."""
+    if vram_mb <= 0 or os.environ.get("AWZEAL_DISABLE_GPU_LEASE", "0") == "1":
+        yield None
+        return
+    base_urls = []
+    env_url = os.environ.get("AWZEAL_GPU_LEASE_URL", "").strip()
+    if env_url:
+        base_urls.append(env_url.rstrip("/"))
+    # Optional external GPU-lease broker: only used when AWZEAL_GPU_LEASE_URL is set.
+    if not base_urls:
+        yield None
+        return
+    ctx = ssl._create_unverified_context()
+    payload = json.dumps({
+        "class": "interactive_media",
+        "vram_mb": int(vram_mb),
+        "host_pref": "local-5090",
+        "ttl_s": 180,
+        "job_ref": str(job_ref),
+        "job_kind": str(job_kind),
+        "wait_s": 12.0,
+        "give_up_s": 18.0,
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json", "X-Caller-Type": "platform"}
+    internal_key = os.environ.get("AWZEAL_GPU_LEASE_KEY", "").strip()
+    if internal_key:
+        headers["X-Internal-Key"] = internal_key
+    token = None
+    active_base = None
+    for base in base_urls:
+        try:
+            req = urllib.request.Request(
+                f"{base}/gpu/lease/acquire",
+                data=payload,
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, context=ctx, timeout=22.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                token = data.get("token")
+                active_base = base
+                print(
+                    f"[awzeal-lease] GRANTED token={token} job={job_ref} vram_mb={vram_mb} "
+                    f"actions={len(data.get('actions_taken') or [])}",
+                    flush=True,
+                )
+                break
+        except urllib.error.HTTPError as http_err:
+            body = ""
+            try:
+                body = http_err.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            if http_err.code == 409:
+                print(f"[awzeal-lease] REFUSED 409 job={job_ref} vram_mb={vram_mb}: {body}", flush=True)
+                raise GpuLeaseRefusedError(f"GPU VRAM arbitration refused ({job_ref}, need {vram_mb} MiB): {body}")
+            print(f"[awzeal-lease] HTTP {http_err.code} from {base}: {body}", flush=True)
+            continue
+        except Exception as exc:
+            print(f"[awzeal-lease] unreachable {base}: {exc}", flush=True)
+            continue
+    outcome = "done"
+    try:
+        yield token
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        if token and active_base:
+            try:
+                rel_req = urllib.request.Request(
+                    f"{active_base}/gpu/lease/release",
+                    data=json.dumps({"token": token, "outcome": outcome}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(rel_req, context=ctx, timeout=8.0) as r:
+                    r.read()
+                print(f"[awzeal-lease] RELEASED token={token} job={job_ref} outcome={outcome}", flush=True)
+            except Exception as rel_exc:
+                print(f"[awzeal-lease] release failed token={token}: {rel_exc}", flush=True)
+
+
+# --- CUDA device-fault watchdog (2026-12-02) -------------------------------
+# A kernel fault inside a captured graph (seen: batch_step rc=-2 on the B=4
+# bucket) poisons the CUDA context: every later stream sync fails, so every
+# request returns slot_prefill rc=-4 forever while /health still says ok.
+# CUDA cannot recover a sticky context in-process, so after N consecutive
+# device faults with no success in between, exit and let systemd
+# (Restart=always) relaunch on a fresh context. rc=-1 is an argument check,
+# not a device fault, and is ignored.
+_CUDA_FAULT_LIMIT = max(1, int(os.environ.get("AWZEAL_CUDA_FAULT_LIMIT", "1")))
+_cuda_fault_lock = threading.Lock()
+_cuda_fault_streak = 0
+_cuda_poisoned_reason: str | None = None
+_AUDIO_CUDA_FAULT_RE = re.compile(
+    r"\b(awzeal_(?:t3|s3gen|kokoro|phoneme|whisper)_[a-z0-9_]+)\s+failed\s+rc=(-?\d+)"
+)
+
+
+def _cuda_health_state() -> tuple[int, str | None]:
+    with _cuda_fault_lock:
+        return _cuda_fault_streak, _cuda_poisoned_reason
+
+
+def _note_cuda_rc(
+    where: str,
+    rc: int,
+    *,
+    sticky: bool = False,
+    allow_minus1: bool = False,
+) -> None:
+    global _cuda_fault_streak, _cuda_poisoned_reason
+    with _cuda_fault_lock:
+        if rc == 0:
+            if _cuda_poisoned_reason is None:
+                _cuda_fault_streak = 0
+            return
+        if rc == -1 and not allow_minus1:
+            return
+        _cuda_fault_streak += 1
+        if _cuda_poisoned_reason is None:
+            _cuda_poisoned_reason = f"{where} rc={rc}"
+        streak = _cuda_fault_streak
+        should_exit = bool(sticky or streak >= _CUDA_FAULT_LIMIT)
+    sys.stderr.write(
+        f"[awzeal-serve] CUDA device fault {where} rc={rc} "
+        f"streak={streak}/{_CUDA_FAULT_LIMIT} sticky={sticky}\n"
+    )
+    sys.stderr.flush()
+    if should_exit:
+        sys.stderr.write(
+            "[awzeal-serve] FATAL: CUDA context poisoned; exiting so systemd "
+            "restarts on a fresh context\n"
+        )
+        sys.stderr.flush()
+        os._exit(75)
+
+
+def _maybe_note_audio_cuda_fault(where: str, exc: Exception) -> None:
+    if type(exc).__name__ == "ChatterboxInsufficientVRAMError":
+        return
+    msg = str(exc)
+    m = _AUDIO_CUDA_FAULT_RE.search(msg)
+    if not m:
+        return
+    fn = m.group(1)
+    rc = int(m.group(2))
+    is_load = fn.endswith("_load")
+    sticky = False
+    if is_load and rc <= -1:
+        sticky = True
+    elif fn in ("awzeal_t3_generate", "awzeal_t3_prefill_logits") and rc <= -5:
+        sticky = True
+    elif fn == "awzeal_s3gen_infer_dev" and rc <= -4 and rc != -10:
+        sticky = True
+    elif fn in ("awzeal_s3gen_copy_pcm24k", "awzeal_kokoro_copy_24k") and rc <= -3:
+        sticky = True
+    elif fn == "awzeal_kokoro_synth_dev" and rc <= -4:
+        sticky = True
+    elif fn in ("awzeal_phoneme_infer_ids", "awzeal_phoneme_infer_ids_dev") and rc <= -3:
+        sticky = True
+    elif fn in ("awzeal_whisper_encode", "awzeal_whisper_decode_step") and rc <= -2:
+        sticky = True
+    if sticky:
+        _note_cuda_rc(f"{where}:{fn}", rc, sticky=True, allow_minus1=is_load)
+
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_IMAGE_HTTP_TIMEOUT_S = 10.0
+_MAX_AUDIO_BYTES = 50 * 1024 * 1024
+
+WHISPER_PRIMARY_MODEL = "whisper-large-v3-turbo"
+WHISPER_COMPAT_ALIASES = (
+    "whisper-large-v3-turbo",
+    "whisper-1",
+    "aither-whisper-v3-turbo",
+    "aither-stt",
+)
+PHONEME_PRIMARY_MODEL = "wav2vec2-lv-60-espeak-cv-ft"
+KOKORO_PRIMARY_MODEL = "kokoro-82m"
+KOKORO_COMPAT_ALIASES = (
+    "kokoro",
+    "kokoro-82m",
+    "kokoro-v1.0",
+    "aither-kokoro-tts",
+)
+CHATTERBOX_PRIMARY_MODEL = "chatterbox-turbo"
+CHATTERBOX_COMPAT_ALIASES = (
+    "chatterbox-turbo",
+    "chatterbox",
+    "aither-chatterbox-turbo",
+)
+TTS_GENERIC_ALIASES = (
+    "",
+    "tts-1",
+    "tts-1-hd",
+    "aither-tts",
+)
+DEFAULT_WHISPER_LIB = "/opt/awzeal/out-bonsai/libawzeal_whisper.so"
+DEFAULT_PHONEME_LIB = "/opt/awzeal/out-bonsai/libawzeal_phoneme.so"
+DEFAULT_KOKORO_LIB = "/opt/awzeal/out-bonsai/libawzeal_kokoro.so"
+DEFAULT_CHATTERBOX_T3_LIB = "/opt/awzeal/out-bonsai/libawzeal_chatterbox_t3.so"
+DEFAULT_CHATTERBOX_S3GEN_LIB = "/opt/awzeal/out-bonsai/libawzeal_chatterbox_s3gen.so"
+DEFAULT_SANA_LIB = "/opt/awzeal/out-bonsai/libawzeal_sana.so"
+SANA_PRIMARY_MODEL = "sana-sprint-0.6b"
+DEFAULT_ACESTEP_LIB = "/opt/awzeal/out-bonsai/libawzeal_acestep.so"
+ACESTEP_PRIMARY_MODEL = "acestep-v15-turbo"
+_KOKORO_VOICE_PREFIX_RE = re.compile(r"^[abefhijpz][fm]_[a-z0-9_.*+-]+$", re.IGNORECASE)
+_KNOWN_CHATTERBOX_VOICES = frozenset({
+    "aither",
+    "iris",
+    "demiurge",
+    "atlas",
+    "lyra",
+    "hera",
+    "vera",
+    "saga",
+    "athena",
+    "alexander",
+    "david",
+    "ren",
+})
+_VALID_EAR_QA_MODES = frozenset({"off", "async_audit", "gate_reroll"})
+
+
+def _parse_multipart_form_data(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Parse HTTP multipart/form-data (delegates to awzeal_audio_engine when available, pure-stdlib fallback)."""
+    try:
+        from awzeal_audio_engine import parse_multipart_form_data as _mod_parse
+        return _mod_parse(content_type, body)
+    except ImportError:
+        pass
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or "", re.IGNORECASE)
+    if not m:
+        raise ValueError("Missing multipart/form-data boundary")
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    delim = b"--" + boundary
+    fields: dict[str, str] = {}
+    files: dict[str, bytes] = {}
+    for part in body.split(delim)[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        sep = part.find(b"\r\n\r\n")
+        if sep < 0:
+            continue
+        hdr_raw = part[:sep].decode("latin-1", errors="replace")
+        payload = part[sep + 4 :]
+        nm = re.search(r'name="([^"]+)"', hdr_raw)
+        if not nm:
+            continue
+        name = nm.group(1)
+        if 'filename="' in hdr_raw:
+            files[name] = payload
+        else:
+            fields[name] = payload.decode("utf-8", errors="replace").strip()
+    return fields, files
+
+
+class _AwzealBatchSampleCtrl(ctypes.Structure):
+    """Exact ABI match for C AwzealBatchSampleCtrl in awzeal_gpu_fwd.cu (8,512 bytes, zero padding)."""
+    _fields_ = [
+        ("seed", ctypes.c_uint64 * 8),
+        ("temperature", ctypes.c_float * 8),
+        ("top_k", ctypes.c_int32 * 8),
+        ("top_p", ctypes.c_float * 8),
+        ("min_p", ctypes.c_float * 8),
+        ("repeat_penalty", ctypes.c_float * 8),
+        ("presence_penalty", ctypes.c_float * 8),
+        ("n_recent", ctypes.c_uint32 * 8),
+        ("do_sample", ctypes.c_uint32 * 8),
+        ("recent_ids", (ctypes.c_int32 * 256) * 8),
+    ]
+
+
+def _decode_audio_base64(raw_b64: Any) -> bytes:
+    """Decode base64 audio payload (supports optional data: URI prefix)."""
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        raise ValueError("audio_base64 is required and must be a non-empty base64 string")
+    s = raw_b64.strip()
+    if s.startswith("data:"):
+        if "," not in s:
+            raise ValueError("malformed data: audio URL")
+        s = s.split(",", 1)[1].strip()
+    try:
+        data = base64.b64decode(s, validate=True)
+    except Exception as exc:
+        raise ValueError(f"audio_base64 is not valid base64: {exc}") from exc
+    if not data:
+        raise ValueError("decoded audio payload is empty")
+    if len(data) > _MAX_AUDIO_BYTES:
+        raise ValueError(f"audio payload exceeds {_MAX_AUDIO_BYTES // (1024 * 1024)} MiB limit")
+    return data
+
+
+def _whisper_engine_available(w_eng: Any) -> bool:
+    if w_eng is None:
+        return False
+    if bool(getattr(w_eng, "ready", False)) or bool(getattr(w_eng, "configured", False)):
+        return True
+    if hasattr(w_eng, "status"):
+        try:
+            st = w_eng.status() or {}
+            return bool(st.get("ready") or st.get("configured"))
+        except Exception:
+            return False
+    return False
+
+
+def _phoneme_engine_available(p_eng: Any) -> bool:
+    if p_eng is None:
+        return False
+    if bool(getattr(p_eng, "ready", False)) or bool(getattr(p_eng, "loaded", False)) or bool(getattr(p_eng, "configured", False)):
+        return True
+    if hasattr(p_eng, "status"):
+        try:
+            st = p_eng.status() or {}
+            return bool(st.get("ready") or st.get("loaded") or st.get("configured"))
+        except Exception:
+            return False
+    return False
+
+
+def _kokoro_engine_available(k_eng: Any) -> bool:
+    return _phoneme_engine_available(k_eng)
+
+
+def _chatterbox_engine_available(c_eng: Any) -> bool:
+    return _phoneme_engine_available(c_eng)
+
+
+def _list_tts_voices(tts_eng: Any) -> list[str]:
+    if tts_eng is None:
+        return []
+    if hasattr(tts_eng, "list_voices"):
+        try:
+            res = tts_eng.list_voices()
+            if isinstance(res, (list, tuple)):
+                return [str(v) for v in res if str(v).strip()]
+        except Exception:
+            return []
+    return []
+
+
+def _resolve_tts_route(
+    model_str: str,
+    voice_str: str,
+    k_eng: Any,
+    c_eng: Any,
+) -> tuple[str, str]:
+    """Resolve (backend_key, bare_voice_id) -> ('kokoro'|'chatterbox', voice_id)."""
+    v_raw = (voice_str or "").strip()
+    v_low = v_raw.lower()
+    m_low = (model_str or "").strip().lower()
+
+    # 1. Explicit voice prefix always wins
+    if v_low.startswith("kokoro:"):
+        vid = v_raw[len("kokoro:"):].strip() or "af_heart"
+        return "kokoro", vid
+    if v_low.startswith("chatterbox:"):
+        vid = v_raw[len("chatterbox:"):].strip() or "aither"
+        return "chatterbox", vid
+
+    # 2. Explicit model identifier
+    if m_low in KOKORO_COMPAT_ALIASES or m_low.startswith("kokoro"):
+        return "kokoro", v_raw or "af_heart"
+    if m_low in CHATTERBOX_COMPAT_ALIASES or m_low.startswith("chatterbox"):
+        return "chatterbox", v_raw or "aither"
+
+    if m_low and m_low not in TTS_GENERIC_ALIASES:
+        raise ValueError(
+            f"Unsupported TTS model {model_str!r}; expected one of "
+            f"{list(KOKORO_COMPAT_ALIASES + CHATTERBOX_COMPAT_ALIASES + ('tts-1',))}"
+        )
+
+    # 3. Infer from unprefixed voice name
+    if v_raw:
+        if _KOKORO_VOICE_PREFIX_RE.match(v_low):
+            return "kokoro", v_raw
+        k_voices = {x.lower(): x for x in _list_tts_voices(k_eng)}
+        c_voices = {x.lower(): x for x in _list_tts_voices(c_eng)}
+        if v_low in c_voices:
+            return "chatterbox", c_voices[v_low]
+        if v_low in k_voices:
+            return "kokoro", k_voices[v_low]
+        if v_low in _KNOWN_CHATTERBOX_VOICES or v_low.startswith("bg3:") or re.fullmatch(r"[0-9a-f]{16}", v_low):
+            return "chatterbox", v_raw if v_low.startswith("bg3:") else v_low
+
+    # 4. Fallback default when voice is empty or unrecognized
+    if _kokoro_engine_available(k_eng):
+        return "kokoro", v_raw or "af_heart"
+    if _chatterbox_engine_available(c_eng):
+        return "chatterbox", v_raw or "aither"
+    return "kokoro", v_raw or "af_heart"
+
+
+def _call_tts_synthesize(
+    tts_eng: Any,
+    text: str,
+    *,
+    voice: str,
+    speed: float = 1.0,
+    phonemes: str | None = None,
+    seed: int | None = None,
+    phoneme_engine: Any = None,
+    ear_qa: str = "off",
+    max_rerolls: int = 2,
+    return_phonemes: bool = False,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    repetition_penalty: float | None = None,
+) -> dict[str, Any]:
+    """Invoke KokoroEngine.synthesize or ChatterboxEngine.synthesize cleanly."""
+    fn = tts_eng.synthesize
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
+    candidate_kwargs: dict[str, Any] = {
+        "voice": voice,
+        "speed": speed,
+        "phoneme_engine": phoneme_engine,
+        "ear_qa": ear_qa,
+        "max_rerolls": max_rerolls,
+        "return_phonemes": return_phonemes,
+    }
+    if phonemes is not None:
+        candidate_kwargs["phonemes"] = phonemes
+    if seed is not None:
+        candidate_kwargs["seed"] = seed
+    if temperature is not None:
+        candidate_kwargs["temperature"] = temperature
+    if top_p is not None:
+        candidate_kwargs["top_p"] = top_p
+    if top_k is not None:
+        candidate_kwargs["top_k"] = top_k
+    if repetition_penalty is not None:
+        candidate_kwargs["repetition_penalty"] = repetition_penalty
+
+    kwargs = {
+        k: v for k, v in candidate_kwargs.items()
+        if has_var_kw or k in params
+    }
+    out = fn(text, **kwargs)
+    return dict(out) if isinstance(out, dict) else {"ok": False, "error": "TTS engine returned non-dict result"}
+
+
+def _compact_ear_verdict_header(verdict: dict[str, Any] | None, max_len: int = 3800) -> str:
+    """Serialize ear_verdict as pure-ASCII compact JSON safe for HTTP response headers."""
+    if not isinstance(verdict, dict):
+        return "{}"
+    raw = json.dumps(verdict, separators=(",", ":"), ensure_ascii=True)
+    if len(raw) <= max_len:
+        return raw
+    slim = {
+        k: v for k, v in verdict.items()
+        if k not in ("heard_phones", "phones")
+    }
+    raw_slim = json.dumps(slim, separators=(",", ":"), ensure_ascii=True)
+    if len(raw_slim) <= max_len:
+        return raw_slim
+    minimal = {
+        "passed": bool(verdict.get("passed", False)),
+        "measured": bool(verdict.get("measured", False)),
+        "mode": str(verdict.get("mode") or ""),
+        "attempts": int(verdict.get("attempts") or 1),
+        "failed_count": len(verdict.get("failed_tokens") or []),
+    }
+    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
+
+
+def _call_whisper_transcribe(
+    w_eng: Any,
+    audio_bytes: bytes,
+    *,
+    language: str = "en",
+    max_tokens: int = 224,
+    model: str = WHISPER_PRIMARY_MODEL,
+    prompt: str | None = None,
+    scheduler: Any = None,
+    lane: int = 0,
+) -> dict[str, Any]:
+    """Invoke w_eng.transcribe cleanly, passing only supported kwargs and honoring scheduler."""
+    fn = w_eng.transcribe
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
+    kwargs: dict[str, Any] = {}
+    if has_var_kw or "language" in params:
+        kwargs["language"] = language
+    if has_var_kw or "max_tokens" in params:
+        kwargs["max_tokens"] = max_tokens
+    if has_var_kw or "model" in params:
+        kwargs["model"] = model
+    if prompt is not None and (has_var_kw or "prompt" in params):
+        kwargs["prompt"] = prompt
+
+    if scheduler is not None and (has_var_kw or "scheduler" in params):
+        kwargs["scheduler"] = scheduler
+        if has_var_kw or "lane" in params:
+            kwargs["lane"] = lane
+        return fn(audio_bytes, **kwargs)
+
+    if scheduler is not None:
+        ok, _ = scheduler.acquire(lane)
+        if not ok:
+            raise TimeoutError("audio microscheduler queue timeout")
+        try:
+            return fn(audio_bytes, **kwargs)
+        finally:
+            scheduler.release()
+
+    if has_var_kw or "scheduler" in params:
+        kwargs["scheduler"] = None
+    if has_var_kw or "lane" in params:
+        kwargs["lane"] = lane
+    return fn(audio_bytes, **kwargs)
+
+
+def _is_socket_disconnected(sock: Any) -> bool:
+    """Non-blocking check whether a peer TCP socket has sent FIN/RST or closed."""
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        rlist, _, xlist = select.select([fd], [], [fd], 0.0)
+        if xlist:
+            return True
+        if not rlist:
+            return False
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        data = sock.recv(1, flags)
+        return len(data) == 0
+    except BlockingIOError:
+        return False
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ValueError):
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _messages_have_images(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                pt = str(part.get("type") or "")
+                if pt in ("image_url", "image", "input_image") or "image_url" in part or "image_base64" in part:
+                    return True
+    return False
+
+
+def _validate_image_http_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"unsupported image URL scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("image URL missing hostname")
+    allow_local = os.environ.get("AWZEAL_ALLOW_LOCAL_IMAGE_URLS", "0") == "1"
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise ValueError(f"failed to resolve image host {host!r}: {exc}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"blocked image URL address: {ip}")
+        if not allow_local and (ip.is_private or ip.is_loopback or ip.is_reserved):
+            raise ValueError(f"blocked private/local image URL address: {ip}")
+
+
+def _decode_image_part(part: dict[str, Any]) -> bytes:
+    if "image_base64" in part and isinstance(part["image_base64"], str):
+        raw = base64.b64decode(part["image_base64"])
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("image exceeds 20 MiB limit")
+        return raw
+    url_field = part.get("image_url")
+    if isinstance(url_field, dict):
+        url = str(url_field.get("url") or "")
+    elif isinstance(url_field, str):
+        url = url_field
+    else:
+        url = str(part.get("url") or "")
+    url = url.strip()
+    if not url:
+        raise ValueError("empty image_url")
+    if url.startswith("data:"):
+        if "," not in url:
+            raise ValueError("malformed data: image URL")
+        header, b64_data = url.split(",", 1)
+        if ";base64" in header.lower():
+            raw = base64.b64decode(b64_data)
+        else:
+            raw = urllib.parse.unquote_to_bytes(b64_data)
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("image exceeds 20 MiB limit")
+        return raw
+    if url.startswith("http://") or url.startswith("https://"):
+        _validate_image_http_url(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "awzeal-vision/1.0"})
+        with urllib.request.urlopen(req, timeout=_IMAGE_HTTP_TIMEOUT_S) as resp:
+            raw = resp.read(_MAX_IMAGE_BYTES + 1)
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("downloaded image exceeds 20 MiB limit")
+        return raw
+    # Fallback: raw base64 string without data: prefix
+    try:
+        raw = base64.b64decode(url, validate=True)
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("image exceeds 20 MiB limit")
+        return raw
+    except Exception as exc:
+        raise ValueError(f"unsupported image_url format: {exc}") from exc
+
+
+def _smart_resize(height: int, width: int, factor: int = 32, min_pixels: int = 8192, max_pixels: int = 4194304) -> tuple[int, int]:
+    if height <= 0 or width <= 0:
+        raise ValueError(f"invalid image dimensions {width}x{height}")
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / float(max_pixels))
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(float(min_pixels) / float(height * width))
+        h_bar = max(factor, math.ceil(height * beta / factor) * factor)
+        w_bar = max(factor, math.ceil(width * beta / factor) * factor)
+    return int(h_bar), int(w_bar)
+
+
+def _preprocess_image_qwen3vl(
+    raw_bytes: bytes,
+    patch: int = 16,
+    merge: int = 2,
+    mean: tuple[float, float, float] = (0.5, 0.5, 0.5),
+    std: tuple[float, float, float] = (0.5, 0.5, 0.5),
+    min_pixels: int = 8192,
+    max_pixels: int = 1048576,
+):
+    import numpy as np
+    from PIL import Image, ImageFile, ImageOps
+
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    im = Image.open(io.BytesIO(raw_bytes))
+    try:
+        im = ImageOps.exif_transpose(im)
+    except Exception:
+        pass
+    im = im.convert("RGB")
+    w, h = im.size
+    factor = patch * merge
+    h_bar, w_bar = _smart_resize(h, w, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels)
+    if (w, h) != (w_bar, h_bar):
+        im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+    arr = np.asarray(im, dtype=np.float32) * (1.0 / 255.0)  # (H, W, 3)
+    m = np.asarray(mean, dtype=np.float32).reshape(1, 1, 3)
+    s = np.asarray(std, dtype=np.float32).reshape(1, 1, 3)
+    arr = (arr - m) / s
+    chw = np.ascontiguousarray(np.transpose(arr, (2, 0, 1)), dtype=np.float32)  # (3, H, W)
+    return chw, w_bar, h_bar
+
+
+class EditBank:
+    """Training-free hidden-state Edit Layer (wtable-lm style): O(64) subject lookup + cos(h_t, k_i) >= threshold."""
+
+    def __init__(self, persist_dir: str | None = None) -> None:
+        self._lock = threading.RLock()
+        self._dir = Path(persist_dir) if persist_dir else None
+        self.records: list[dict[str, Any]] = []
+        self._keys = None  # numpy float32 [N, E], L2-normalized
+        self._first_tok_index: dict[int, list[int]] = {}
+        self._load()
+
+    def _rebuild_index(self) -> None:
+        idx: dict[int, list[int]] = {}
+        for i, rec in enumerate(self.records):
+            seen: set[int] = set()
+            for var in rec.get("subject_variants") or []:
+                if var and var[0] not in seen:
+                    seen.add(var[0])
+                    idx.setdefault(int(var[0]), []).append(i)
+        self._first_tok_index = idx
+
+    def _load(self) -> None:
+        if not self._dir:
+            return
+        meta_p = self._dir / "edits.json"
+        keys_p = self._dir / "edits_keys.npy"
+        if not meta_p.exists() or not keys_p.exists():
+            return
+        try:
+            import numpy as np
+            recs = json.loads(meta_p.read_text(encoding="utf-8"))
+            keys = np.load(str(keys_p))
+            if isinstance(recs, list) and len(recs) == int(keys.shape[0]):
+                self.records = recs
+                self._keys = np.ascontiguousarray(keys, dtype=np.float32)
+                self._rebuild_index()
+        except Exception as exc:
+            print(f"[awzeal-edits] WARN failed loading persisted edits: {exc}", flush=True)
+
+    def _save(self) -> None:
+        if not self._dir:
+            return
+        import numpy as np
+        self._dir.mkdir(parents=True, exist_ok=True)
+        meta_tmp = self._dir / "edits.json.tmp"
+        meta_tmp.write_text(json.dumps(self.records, indent=2), encoding="utf-8")
+        meta_tmp.replace(self._dir / "edits.json")
+        keys_arr = self._keys if self._keys is not None else np.zeros((0, 0), dtype=np.float32)
+        np.save(str(self._dir / "edits_keys.npy"), keys_arr)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self.records)
+
+    def list_public(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "id": r["id"],
+                    "subject": r["subject"],
+                    "relation": r.get("relation", ""),
+                    "prompt": r["prompt"],
+                    "answer": r["answer"],
+                    "threshold": r["threshold"],
+                    "stop_after": r.get("stop_after", True),
+                    "hits": r.get("hits", 0),
+                    "created_at": r.get("created_at", 0),
+                }
+                for r in self.records
+            ]
+
+    def add(self, rec: dict[str, Any], key_vec) -> dict[str, Any]:
+        import numpy as np
+        k = np.asarray(key_vec, dtype=np.float32).reshape(1, -1)
+        norm = float(np.linalg.norm(k))
+        if norm > 0.0:
+            k = k / norm
+        with self._lock:
+            rel = str(rec.get("relation") or "").strip().lower()
+            subj_l = str(rec["subject"]).strip().lower()
+            replace_idx = -1
+            if rel:
+                for i, old in enumerate(self.records):
+                    if old["subject"].strip().lower() == subj_l and str(old.get("relation") or "").strip().lower() == rel:
+                        replace_idx = i
+                        break
+            if replace_idx >= 0:
+                rec["id"] = self.records[replace_idx]["id"]
+                self.records[replace_idx] = rec
+                self._keys[replace_idx] = k[0]
+            else:
+                self.records.append(rec)
+                if self._keys is None or self._keys.size == 0:
+                    self._keys = np.ascontiguousarray(k, dtype=np.float32)
+                else:
+                    self._keys = np.ascontiguousarray(np.vstack([self._keys, k]), dtype=np.float32)
+            self._rebuild_index()
+            self._save()
+            return rec
+
+    def delete(self, edit_id: str | None = None) -> int:
+        import numpy as np
+        with self._lock:
+            if edit_id is None:
+                n = len(self.records)
+                self.records = []
+                self._keys = None
+                self._first_tok_index = {}
+                self._save()
+                return n
+            for i, r in enumerate(self.records):
+                if r["id"] == edit_id:
+                    self.records.pop(i)
+                    if self._keys is not None and len(self.records) > 0:
+                        self._keys = np.ascontiguousarray(np.delete(self._keys, i, axis=0), dtype=np.float32)
+                    else:
+                        self._keys = None
+                    self._rebuild_index()
+                    self._save()
+                    return 1
+            return 0
+
+    def match_candidates(self, recent_ids: list[int], piece_fn, already_fired: set[str]) -> list[int]:
+        """Return indices of records whose subject appears verbatim (word-boundary safe) in recent_ids[-64:]."""
+        with self._lock:
+            if not self.records or not recent_ids:
+                return []
+            win = recent_ids[-64:]
+            n_win = len(win)
+            cand_set: set[int] = set()
+            for pos, tok in enumerate(win):
+                ridxs = self._first_tok_index.get(tok)
+                if not ridxs:
+                    continue
+                for ridx in ridxs:
+                    if ridx in cand_set:
+                        continue
+                    rec = self.records[ridx]
+                    if rec["id"] in already_fired:
+                        continue
+                    for var in rec["subject_variants"]:
+                        m = len(var)
+                        if m == 0 or pos + m > n_win:
+                            continue
+                        if win[pos : pos + m] == var:
+                            # Word-boundary guard: next token must not continue an alphanumeric word
+                            if pos + m < n_win:
+                                nxt_str = piece_fn(win[pos + m])
+                                if nxt_str and nxt_str[0].isalnum():
+                                    continue
+                            cand_set.add(ridx)
+                            break
+            return sorted(cand_set)
+
+    def best_match(self, cand_indices: list[int], hidden_vec) -> tuple[dict[str, Any] | None, float]:
+        import numpy as np
+        with self._lock:
+            if not cand_indices or self._keys is None:
+                return None, 0.0
+            h = np.asarray(hidden_vec, dtype=np.float32).reshape(-1)
+            hn = float(np.linalg.norm(h))
+            if hn <= 0.0:
+                return None, 0.0
+            h = h / hn
+            sub = self._keys[cand_indices]
+            sims = sub @ h
+            best_i = int(np.argmax(sims))
+            best_sim = float(sims[best_i])
+            rec = self.records[cand_indices[best_i]]
+            if best_sim >= float(rec.get("threshold", 0.93)):
+                rec["hits"] = int(rec.get("hits", 0)) + 1
+                return rec, best_sim
+            return None, best_sim
+
+
+class WorldModelEngine:
+    """Hybrid Engram Transition Table + Native CUDA AgentConditionedDynamics World Model."""
+
+    def __init__(self, persist_dir: str | None = None) -> None:
+        self._lock = threading.RLock()
+        self._dir = Path(persist_dir) if persist_dir else None
+        self.residual_loaded = False
+        self.state_dim = 0
+        self.action_index: dict[str, int] = {}
+        self.agent_index: dict[str, int] = {}
+        self.a_emb = 16
+        self.g_emb = 8
+        self.hidden = 128
+
+        # Frozen + hot-updated Engram transition table indexed by (action, agent_id)
+        self._engram_meta: list[dict[str, Any]] = []
+        self._engram_before = None  # float32 [N, D] L2-normalized
+        self._engram_after = None   # float32 [N, D]
+        self._bucket_idx: dict[tuple[str, str], list[int]] = {}
+        self.hits_engram = 0
+        self.hits_residual = 0
+
+    def _rebuild_buckets(self) -> None:
+        b: dict[tuple[str, str], list[int]] = {}
+        for i, m in enumerate(self._engram_meta):
+            key = (str(m["action"]), str(m["agent_id"]))
+            b.setdefault(key, []).append(i)
+        self._bucket_idx = b
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "residual_loaded": self.residual_loaded,
+                "state_dim": self.state_dim,
+                "n_actions": len(self.action_index),
+                "n_agents": len(self.agent_index),
+                "engram_transitions": len(self._engram_meta),
+                "engram_buckets": len(self._bucket_idx),
+                "hits_engram": self.hits_engram,
+                "hits_residual": self.hits_residual,
+            }
+
+    def _save_engrams(self) -> None:
+        if not self._dir:
+            return
+        import numpy as np
+        self._dir.mkdir(parents=True, exist_ok=True)
+        tmp = self._dir / "engrams.json.tmp"
+        tmp.write_text(json.dumps(self._engram_meta), encoding="utf-8")
+        tmp.replace(self._dir / "engrams.json")
+        if self._engram_before is not None and self._engram_after is not None:
+            np.save(str(self._dir / "engrams_before.npy"), self._engram_before)
+            np.save(str(self._dir / "engrams_after.npy"), self._engram_after)
+
+    def load_from_dir(self, cuda_lib, gpu_lock: threading.Lock) -> bool:
+        if not self._dir or not self._dir.exists():
+            return False
+        import numpy as np
+        loaded_any = False
+        meta_p = self._dir / "worldmodel_meta.json"
+        wt_p = self._dir / "worldmodel_weights.npz"
+        if meta_p.exists() and wt_p.exists():
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            npz = np.load(str(wt_p))
+            self.load_weights(
+                cuda_lib, gpu_lock,
+                action_index=meta["action_index"],
+                agent_index=meta["agent_index"],
+                weights={k: npz[k] for k in npz.files},
+                persist=False,
+            )
+            loaded_any = True
+        em_p = self._dir / "engrams.json"
+        eb_p = self._dir / "engrams_before.npy"
+        ea_p = self._dir / "engrams_after.npy"
+        if em_p.exists() and eb_p.exists() and ea_p.exists():
+            with self._lock:
+                self._engram_meta = json.loads(em_p.read_text(encoding="utf-8"))
+                self._engram_before = np.ascontiguousarray(np.load(str(eb_p)), dtype=np.float32)
+                self._engram_after = np.ascontiguousarray(np.load(str(ea_p)), dtype=np.float32)
+                if self.state_dim == 0 and self._engram_before.ndim == 2:
+                    self.state_dim = int(self._engram_before.shape[1])
+                self._rebuild_buckets()
+            loaded_any = True
+        return loaded_any
+
+    def load_weights(
+        self,
+        cuda_lib,
+        gpu_lock: threading.Lock,
+        action_index: dict[str, int],
+        agent_index: dict[str, int],
+        weights: dict[str, Any],
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        import numpy as np
+        if not (cuda_lib and hasattr(cuda_lib, "awzeal_wm_load")):
+            raise RuntimeError("CUDA library missing awzeal_wm_load")
+        a_emb = np.ascontiguousarray(weights["action_emb"], dtype=np.float32)
+        g_emb = np.ascontiguousarray(weights["agent_emb"], dtype=np.float32)
+        w1 = np.ascontiguousarray(weights["w1"], dtype=np.float32)
+        b1 = np.ascontiguousarray(weights["b1"], dtype=np.float32)
+        w2 = np.ascontiguousarray(weights["w2"], dtype=np.float32)
+        b2 = np.ascontiguousarray(weights["b2"], dtype=np.float32)
+        w3 = np.ascontiguousarray(weights["w3"], dtype=np.float32)
+        b3 = np.ascontiguousarray(weights["b3"], dtype=np.float32)
+
+        n_actions, a_dim = int(a_emb.shape[0]), int(a_emb.shape[1])
+        n_agents, g_dim = int(g_emb.shape[0]), int(g_emb.shape[1])
+        hidden = int(w1.shape[0])
+        state_dim = int(w3.shape[0])
+        if int(w1.shape[1]) != state_dim + a_dim + g_dim:
+            raise ValueError(f"w1 shape {w1.shape} mismatch with D={state_dim}+a={a_dim}+g={g_dim}")
+
+        with gpu_lock:
+            rc = int(cuda_lib.awzeal_wm_load(
+                state_dim, n_actions, n_agents, a_dim, g_dim, hidden,
+                a_emb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                g_emb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                w1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                b1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                w2.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                b2.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                w3.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                b3.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ))
+        if rc != 0:
+            raise RuntimeError(f"awzeal_wm_load failed rc={rc}")
+
+        with self._lock:
+            self.residual_loaded = True
+            self.state_dim = state_dim
+            self.action_index = {str(k): int(v) for k, v in action_index.items()}
+            self.agent_index = {str(k): int(v) for k, v in agent_index.items()}
+            self.a_emb = a_dim
+            self.g_emb = g_dim
+            self.hidden = hidden
+            if persist and self._dir:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                (self._dir / "worldmodel_meta.json").write_text(
+                    json.dumps({"action_index": self.action_index, "agent_index": self.agent_index}),
+                    encoding="utf-8",
+                )
+                np.savez(
+                    str(self._dir / "worldmodel_weights.npz"),
+                    action_emb=a_emb, agent_emb=g_emb,
+                    w1=w1, b1=b1, w2=w2, b2=b2, w3=w3, b3=b3,
+                )
+        return self.status()
+
+    def observe(self, transitions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Hot-insert verified transitions into the Engram lookup table (microseconds, zero retraining)."""
+        import numpy as np
+        if not transitions:
+            return {"added": 0, "engram_transitions": len(self._engram_meta)}
+        bef_rows = []
+        aft_rows = []
+        metas = []
+        for tr in transitions:
+            if not isinstance(tr, dict):
+                raise ValueError("each transition must be a JSON object")
+            if "state_before" in tr:
+                raw_before = tr["state_before"]
+            elif "state" in tr:
+                raw_before = tr["state"]
+            else:
+                raise ValueError("transition missing required field: state_before (or state)")
+            if "state_after" in tr:
+                raw_after = tr["state_after"]
+            elif "next_state" in tr:
+                raw_after = tr["next_state"]
+            else:
+                raise ValueError("transition missing required field: state_after (or next_state)")
+            if raw_before is None or raw_after is None:
+                raise ValueError("state_before/state and state_after/next_state must not be null")
+            if "action" not in tr or tr["action"] is None:
+                raise ValueError("transition missing required field: action")
+            sb = np.asarray(raw_before, dtype=np.float32).reshape(-1)
+            sa = np.asarray(raw_after, dtype=np.float32).reshape(-1)
+            if sb.shape != sa.shape or sb.size == 0:
+                raise ValueError("state_before and state_after must be non-empty same-length vectors")
+            nrm = float(np.linalg.norm(sb))
+            sb_norm = sb / nrm if nrm > 0.0 else sb
+            bef_rows.append(sb_norm)
+            aft_rows.append(sa)
+            metas.append({
+                "action": str(tr["action"]),
+                "agent_id": str(tr.get("agent_id") or "agent.unknown"),
+                "reward": float(tr.get("reward", 0.0)),
+                "confidence": float(tr.get("confidence", 1.0)),
+                "ts": int(time.time()),
+            })
+        b_arr = np.ascontiguousarray(np.stack(bef_rows, axis=0), dtype=np.float32)
+        a_arr = np.ascontiguousarray(np.stack(aft_rows, axis=0), dtype=np.float32)
+        with self._lock:
+            if self.state_dim == 0:
+                self.state_dim = int(b_arr.shape[1])
+            elif int(b_arr.shape[1]) != self.state_dim:
+                raise ValueError(f"transition dim {b_arr.shape[1]} != world model dim {self.state_dim}")
+            if self._engram_before is None or self._engram_before.size == 0:
+                self._engram_before = b_arr
+                self._engram_after = a_arr
+            else:
+                self._engram_before = np.ascontiguousarray(np.vstack([self._engram_before, b_arr]), dtype=np.float32)
+                self._engram_after = np.ascontiguousarray(np.vstack([self._engram_after, a_arr]), dtype=np.float32)
+            self._engram_meta.extend(metas)
+            self._rebuild_buckets()
+            self._save_engrams()
+            return {"added": len(metas), "engram_transitions": len(self._engram_meta)}
+
+    def _lookup_engram(self, state_vec, action: str, agent_id: str, threshold: float = 0.96):
+        import numpy as np
+        with self._lock:
+            idxs = self._bucket_idx.get((str(action), str(agent_id)))
+            if not idxs or self._engram_before is None:
+                return None
+            nrm = float(np.linalg.norm(state_vec))
+            if nrm <= 0.0:
+                return None
+            q = state_vec / nrm
+            sims = self._engram_before[idxs] @ q
+            bi = int(np.argmax(sims))
+            best_sim = float(sims[bi])
+            if best_sim >= threshold:
+                real_idx = idxs[bi]
+                meta = self._engram_meta[real_idx]
+                self.hits_engram += 1
+                return {
+                    "next_state": self._engram_after[real_idx].tolist(),
+                    "source": "engram",
+                    "similarity": round(best_sim, 5),
+                    "reward": meta["reward"],
+                    "confidence": meta["confidence"],
+                }
+            return None
+
+    def predict(self, cuda_lib, gpu_lock: threading.Lock, state: list[float], action: str, agent_id: str, engram_threshold: float = 0.96) -> dict[str, Any]:
+        import numpy as np
+        t0 = time.perf_counter()
+        sv = np.asarray(state, dtype=np.float32).reshape(-1)
+        hit = self._lookup_engram(sv, action, agent_id, threshold=engram_threshold)
+        if hit is not None:
+            hit["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+            return hit
+        if not self.residual_loaded:
+            raise ValueError("no Engram match and residual AgentConditionedDynamics not loaded")
+        if sv.size != self.state_dim:
+            raise ValueError(f"state dim {sv.size} != {self.state_dim}")
+        ai = self.action_index.get(str(action), 0)
+        gi = self.agent_index.get(str(agent_id), 0)
+        x_in = np.ascontiguousarray(sv.reshape(1, self.state_dim), dtype=np.float32)
+        x_out = np.empty_like(x_in)
+        a_arr = np.array([ai], dtype=np.int32)
+        g_arr = np.array([gi], dtype=np.int32)
+        with gpu_lock:
+            rc = int(cuda_lib.awzeal_wm_rollout(
+                x_in.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                a_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                g_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1, 1,
+                x_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ))
+        if rc != 0:
+            raise RuntimeError(f"awzeal_wm_rollout failed rc={rc}")
+        with self._lock:
+            self.hits_residual += 1
+        return {
+            "next_state": x_out[0].tolist(),
+            "source": "residual_cuda",
+            "similarity": None,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    def rollout(self, cuda_lib, gpu_lock: threading.Lock, state: list[float], branches: list[dict[str, Any]]) -> dict[str, Any]:
+        """Evaluate K MCTS branches x H steps in ONE CUDA kernel launch."""
+        import numpy as np
+        t0 = time.perf_counter()
+        if not self.residual_loaded:
+            raise ValueError("residual AgentConditionedDynamics not loaded")
+        if not branches:
+            return {"branches": [], "latency_ms": 0.0}
+        sv = np.asarray(state, dtype=np.float32).reshape(-1)
+        if sv.size != self.state_dim:
+            raise ValueError(f"state dim {sv.size} != {self.state_dim}")
+        B = len(branches)
+        steps = max(len(br.get("actions") or []) for br in branches)
+        if steps <= 0:
+            raise ValueError("branches must specify non-empty actions list")
+        x_in = np.ascontiguousarray(np.tile(sv, (B, 1)), dtype=np.float32)
+        a_seq = np.zeros((B, steps), dtype=np.int32)
+        g_ids = np.zeros((B,), dtype=np.int32)
+        for i, br in enumerate(branches):
+            g_ids[i] = self.agent_index.get(str(br.get("agent_id") or "agent.unknown"), 0)
+            acts = br.get("actions") or []
+            for s in range(steps):
+                act_name = str(acts[s] if s < len(acts) else acts[-1])
+                a_seq[i, s] = self.action_index.get(act_name, 0)
+        x_out = np.empty_like(x_in)
+        with gpu_lock:
+            rc = int(cuda_lib.awzeal_wm_rollout(
+                x_in.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                a_seq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                g_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                B, steps,
+                x_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ))
+        if rc != 0:
+            raise RuntimeError(f"awzeal_wm_rollout failed rc={rc}")
+        with self._lock:
+            self.hits_residual += B
+        return {
+            "num_branches": B,
+            "horizon": steps,
+            "terminal_states": x_out.tolist(),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_TOOL_CALL_UNCLOSED_RE = re.compile(r"<tool_call>(.*)$", re.DOTALL)
+_FUNC_BLOCK_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)</function>", re.DOTALL)
+_FUNC_UNCLOSED_RE = re.compile(r"<function=([^>\s]+)\s*>(.*)$", re.DOTALL)
+_PARAM_SAFE_RE = re.compile(
+    r"<parameter=([^>\s]+)\s*>(.*?)</parameter>(?=\s*(?:<parameter=|</function>|</tool_call>|\Z))",
+    re.DOTALL,
+)
+_PARAM_FALLBACK_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.DOTALL)
+
+
+def _extract_text_content(content: Any) -> str:
+    """Flatten OpenAI string / multipart content into plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item.get("text") or ""))
+        return "".join(parts)
+    return str(content)
+
+
+def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize chat messages for Qwen3.5 / Bonsai 2.5 templates.
+
+    - Treats 'developer' as 'system'.
+    - Merges consecutive leading 'system' messages into a single index-0 system message.
+    - Demotes any non-leading 'system' message to 'user' so multi-turn agent loops never
+      trigger template rejections or emit invalid mid-conversation <|im_start|>system turns.
+    """
+    out: list[dict[str, Any]] = []
+    started = False
+    for raw in messages or []:
+        if not isinstance(raw, dict):
+            continue
+        m = dict(raw)
+        role = str(m.get("role") or "user").strip().lower()
+        if role == "developer":
+            role = "system"
+        if role == "system":
+            text = _extract_text_content(m.get("content"))
+            if not started:
+                if out and out[-1].get("role") == "system":
+                    prev = _extract_text_content(out[-1].get("content"))
+                    merged = f"{prev}\n\n{text}".strip() if (prev and text) else (prev or text)
+                    out[-1] = {**out[-1], "role": "system", "content": merged}
+                else:
+                    out.append({**m, "role": "system", "content": text})
+            else:
+                out.append({**m, "role": "user", "content": text})
+            continue
+        started = True
+        if role not in ("user", "assistant", "tool"):
+            role = "user"
+        m["role"] = role
+        out.append(m)
+    return out
+
+
+def _normalize_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    """Ensure tool dict uses canonical OpenAI function schema shape."""
+    if isinstance(tool.get("function"), dict):
+        fn = tool["function"]
+        out_fn: dict[str, Any] = {
+            "name": str(fn.get("name") or ""),
+            "description": str(fn.get("description") or ""),
+            "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+        }
+        return {"type": str(tool.get("type") or "function"), "function": out_fn}
+    return {
+        "type": "function",
+        "function": {
+            "name": str(tool.get("name") or ""),
+            "description": str(tool.get("description") or ""),
+            "parameters": tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {"type": "object", "properties": {}},
+        },
+    }
+
+
+def _resolve_tool_choice(
+    tools: list[dict[str, Any]] | None,
+    tool_choice: Any = None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Resolve OpenAI `tools` + `tool_choice` into (active_tools, system_directive)."""
+    valid_tools = [_normalize_tool_schema(t) for t in (tools or []) if isinstance(t, dict)]
+    if not valid_tools:
+        return None, None
+    if isinstance(tool_choice, str):
+        tc = tool_choice.strip().lower()
+        if tc == "none":
+            return None, None
+        if tc == "required":
+            return valid_tools, "You MUST call at least one of the provided functions in this turn."
+        return valid_tools, None
+    if isinstance(tool_choice, dict):
+        fn_obj = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else tool_choice
+        target = str(fn_obj.get("name") or "").strip()
+        if target:
+            matched = [t for t in valid_tools if t["function"]["name"] == target]
+            chosen = matched if matched else valid_tools
+            directive = (
+                f'You MUST call the function "{target}" in this turn using the '
+                f"<tool_call><function={target}>...</function></tool_call> format."
+            )
+            return chosen, directive
+    return valid_tools, None
+
+
+def _build_tool_param_schemas(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Map function_name -> {param_name: param_schema} from OpenAI tool definitions."""
+    out: dict[str, dict[str, Any]] = {}
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        out[name] = props if isinstance(props, dict) else {}
+    return out
+
+
+def _strip_single_boundary_newlines(raw: str) -> str:
+    """Strip at most one leading and one trailing newline added by XML tag formatting."""
+    s = raw
+    if s.startswith("\r\n"):
+        s = s[2:]
+    elif s.startswith("\n"):
+        s = s[1:]
+    if s.endswith("\r\n"):
+        s = s[:-2]
+    elif s.endswith("\n"):
+        s = s[:-1]
+    return s
+
+
+def _schema_types(param_schema: dict[str, Any] | None) -> set[str]:
+    if not isinstance(param_schema, dict):
+        return set()
+    types: set[str] = set()
+    t = param_schema.get("type")
+    if isinstance(t, str):
+        types.add(t.lower())
+    elif isinstance(t, list):
+        types.update(str(x).lower() for x in t if isinstance(x, str))
+    for key in ("anyOf", "oneOf"):
+        alts = param_schema.get(key)
+        if isinstance(alts, list):
+            for alt in alts:
+                if isinstance(alt, dict) and isinstance(alt.get("type"), str):
+                    types.add(alt["type"].lower())
+    return types
+
+
+def _coerce_xml_param_value(raw_val: str, param_schema: dict[str, Any] | None = None) -> Any:
+    """Coerce Qwen3.5 XML <parameter=...> value using JSON schema types when available."""
+    val = _strip_single_boundary_newlines(raw_val)
+    types = _schema_types(param_schema)
+    stripped = val.strip()
+
+    if types:
+        if "null" in types and stripped.lower() in ("null", "none"):
+            return None
+        if "string" in types and not (types & {"integer", "number", "boolean", "array", "object"}):
+            return val
+        if "boolean" in types:
+            low = stripped.lower()
+            if low == "true":
+                return True
+            if low == "false":
+                return False
+        if "integer" in types:
+            try:
+                return int(stripped)
+            except ValueError:
+                pass
+        if "number" in types:
+            try:
+                f = float(stripped)
+                return int(f) if f.is_integer() and "." not in stripped and "e" not in stripped.lower() else f
+            except ValueError:
+                pass
+        if "array" in types or "object" in types:
+            for strict in (True, False):
+                try:
+                    parsed = json.loads(stripped, strict=strict)
+                    if ("array" in types and isinstance(parsed, list)) or ("object" in types and isinstance(parsed, dict)):
+                        return parsed
+                except Exception:
+                    pass
+        if "string" in types:
+            return val
+        return val
+
+    # No schema: conservatively parse clear JSON literals / objects / arrays
+    if stripped in ("true", "false", "null") or (
+        len(stripped) >= 2 and ((stripped[0] == "{" and stripped[-1] == "}") or (stripped[0] == "[" and stripped[-1] == "]"))
+    ):
+        for strict in (True, False):
+            try:
+                return json.loads(stripped, strict=strict)
+            except Exception:
+                pass
+    if stripped and re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", stripped):
+        try:
+            return json.loads(stripped)
+        except Exception:
+            pass
+    return val
+
+
+def _split_thinking(text: str, started_in_think: bool = False) -> tuple[str, str]:
+    """Split optional <think>...</think> reasoning from visible assistant output."""
+    if not text:
+        return "", ""
+    if started_in_think:
+        if "</think>" in text:
+            reasoning, rest = text.split("</think>", 1)
+            return reasoning.strip(), rest.lstrip("\r\n")
+        return text.strip(), ""
+    m = _THINK_BLOCK_RE.match(text)
+    if m:
+        return m.group(1).strip(), text[m.end():]
+    return "", text
+
+
+def _reasoning_effort_instruction(think: bool, reasoning_effort: str | None) -> str:
+    """Return GGUF-native Qwen3.5 / Bonsai 2.5 reasoning effort instruction when enabled."""
+    if not think or not reasoning_effort:
+        return ""
+    eff = str(reasoning_effort).strip().lower()
+    if eff == "xhigh":
+        return (
+            "Reasoning effort is set to xhigh. Please think carefully through the task, "
+            "validate key assumptions, consider plausible alternatives, and prioritize "
+            "correctness, consistency, and clarity in the final answer."
+        )
+    if eff == "low":
+        return (
+            "Reasoning effort is set to low. Keep your thinking brief and focused, "
+            "moving directly to the conclusion without unnecessary elaboration."
+        )
+    return ""
+
+
+def _build_tool_system_segments(
+    active_tools: list[dict[str, Any]],
+    tool_directive: str | None = None,
+    sys_content: str = "",
+    reasoning_instructions: str = "",
+) -> list[tuple[str, str]]:
+    """Build native Bonsai 2.5 / Qwen3.5 system-prompt segments with real special tokens."""
+    ri_prefix = f"{reasoning_instructions}\n\n" if reasoning_instructions else ""
+    segs: list[tuple[str, str]] = [
+        ("special", "<|im_start|>"),
+        ("text", f"system\n{ri_prefix}# Tools\n\nYou have access to the following functions:\n\n<tools>\n"),
+    ]
+    for t in active_tools:
+        segs.append(("text", json.dumps(t, ensure_ascii=False) + "\n"))
+    segs.extend([
+        ("text", "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"),
+        ("special", "<tool_call>"),
+        ("text", (
+            "\n<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "This is the value for the second parameter\n"
+            "that can span\n"
+            "multiple lines\n"
+            "</parameter>\n"
+            "</function>\n"
+        )),
+        ("special", "</tool_call>"),
+        ("text", (
+            "\n\n<IMPORTANT>\nReminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+        )),
+        ("special", "<tool_call>"),
+        ("special", "</tool_call>"),
+        ("text", (
+            " XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT>"
+        )),
+    ])
+    if tool_directive:
+        segs.append(("text", "\n\n" + tool_directive))
+    if sys_content:
+        segs.append(("text", "\n\n" + sys_content))
+    segs.extend([
+        ("special", "<|im_end|>"),
+        ("text", "\n"),
+    ])
+    return segs
+
+
+def _parse_assistant_tc_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        for strict in (True, False):
+            try:
+                parsed = json.loads(s, strict=strict)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return {"input": raw_args}
+    return {}
+
+
+def _append_assistant_tool_call_segments(
+    segs: list[tuple[str, str]],
+    tool_calls: list[Any],
+    has_prefix_content: bool,
+) -> None:
+    emitted = 0
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        fn_name = str(fn.get("name") or "").strip()
+        if not fn_name:
+            continue
+        args = _parse_assistant_tc_args(fn.get("arguments"))
+        if emitted == 0:
+            if has_prefix_content:
+                segs.append(("text", "\n\n"))
+        else:
+            segs.append(("text", "\n"))
+        segs.append(("special", "<tool_call>"))
+        segs.append(("text", f"\n<function={fn_name}>\n"))
+        for k, v in args.items():
+            v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            segs.append(("text", f"<parameter={k}>\n{v_str}\n</parameter>\n"))
+        segs.append(("text", "</function>\n"))
+        segs.append(("special", "</tool_call>"))
+        emitted += 1
+
+
+def _hash_token_ids(ids: list[int]) -> bytes:
+    """Fast deterministic SHA-256 digest of a token-ID prefix for fail-closed turn replay."""
+    h = hashlib.sha256()
+    if ids:
+        arr = (ctypes.c_int32 * len(ids))(*ids)
+        h.update(memoryview(arr))
+    return h.digest()
+
+
+def _canonical_assistant_sig(
+    content: Any,
+    tool_calls: list[Any] | None = None,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Order-invariant canonical signature of an assistant message (content + sorted-key tool calls)."""
+    norm_content = _extract_text_content(content).strip()
+    norm_tcs: list[tuple[str, str]] = []
+    for tc in tool_calls or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args_obj = _parse_assistant_tc_args(fn.get("arguments"))
+        canon_args = json.dumps(args_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        norm_tcs.append((name, canon_args))
+    return norm_content, tuple(norm_tcs)
+
+
+class _AssistantTurnReplayCache:
+    """Bounded LRU cache mapping (preceding_prefix_sha256, canonical_assistant_sig) -> raw token IDs.
+
+    Preserves 100% bit-exact KV+DeltaNet prefix continuation across multi-turn OpenAI loops even
+    when clients strip `reasoning_content`, reorder JSON argument keys, or normalize whitespace.
+    Strictly fail-closed: only matches when 100% of preceding token IDs and canonical assistant
+    output match identically.
+    """
+
+    def __init__(self, max_entries: int = 128) -> None:
+        self._lock = threading.Lock()
+        self._max = max(1, int(max_entries))
+        self._entries: collections.OrderedDict[tuple[bytes, tuple[str, tuple[tuple[str, str], ...]]], tuple[str, list[int]]] = collections.OrderedDict()
+
+    def record(
+        self,
+        prefix_ids: list[int],
+        content: Any,
+        tool_calls: list[Any] | None,
+        reasoning: str,
+        raw_turn_ids: list[int],
+    ) -> None:
+        if not raw_turn_ids:
+            return
+        key = (_hash_token_ids(prefix_ids), _canonical_assistant_sig(content, tool_calls))
+        val = (str(reasoning or "").strip(), list(raw_turn_ids))
+        with self._lock:
+            self._entries[key] = val
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+
+    def lookup(
+        self,
+        prefix_ids: list[int],
+        content: Any,
+        tool_calls: list[Any] | None,
+        client_reasoning: str = "",
+    ) -> list[int] | None:
+        key = (_hash_token_ids(prefix_ids), _canonical_assistant_sig(content, tool_calls))
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                return None
+            orig_reasoning, raw_turn_ids = hit
+            cr = str(client_reasoning or "").strip()
+            # Accept if client stripped reasoning_content OR passed back identical reasoning;
+            # fail closed if client explicitly edited reasoning_content to something different.
+            if cr and cr != orig_reasoning:
+                return None
+            self._entries.move_to_end(key)
+            return list(raw_turn_ids)
+
+
+def _tokenize_chat_with_replay(
+    messages: list[dict[str, Any]],
+    *,
+    think: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    reasoning_effort: str | None = None,
+    get_special_id,
+    tokenize_raw,
+    replay_cache: _AssistantTurnReplayCache | None = None,
+) -> tuple[list[int], int]:
+    """Tokenize multi-turn chat + tools into (prompt_ids, gen_header_start_idx).
+
+    When `replay_cache` is provided, any prior `role: "assistant"` turn whose exact
+    preceding token-ID prefix and canonical (content, tool_calls) signature match a
+    previously emitted turn replays the EXACT raw token IDs already sitting in KV+DeltaNet
+    state — preserving 100% bit-exact prefix reuse even if the client stripped
+    `reasoning_content`, reordered JSON argument keys, or normalized whitespace.
+    """
+    norm = _normalize_messages(messages)
+    active_tools, tool_directive = _resolve_tool_choice(tools, tool_choice)
+    ids: list[int] = []
+    text_buf: list[str] = []
+
+    def _flush_text() -> None:
+        if text_buf:
+            merged = "".join(text_buf)
+            text_buf.clear()
+            if merged:
+                ids.extend(tokenize_raw(merged))
+
+    def _emit_segments(segs: list[tuple[str, str]]) -> None:
+        for kind, val in segs:
+            if kind == "special":
+                tid = int(get_special_id(val))
+                if tid >= 0:
+                    _flush_text()
+                    ids.append(tid)
+                elif val:
+                    text_buf.append(val)
+            elif val:
+                text_buf.append(val)
+
+    sys_content = ""
+    start_idx = 0
+    if norm and norm[0]["role"] == "system":
+        sys_content = _extract_text_content(norm[0].get("content")).strip()
+        start_idx = 1
+
+    ri_text = _reasoning_effort_instruction(think, reasoning_effort)
+    if active_tools:
+        _emit_segments(_build_tool_system_segments(
+            active_tools,
+            tool_directive=tool_directive,
+            sys_content=sys_content,
+            reasoning_instructions=ri_text,
+        ))
+    elif sys_content or ri_text:
+        merged_sys = f"{ri_text}\n\n{sys_content}" if (ri_text and sys_content) else (ri_text or sys_content)
+        _emit_segments([
+            ("special", "<|im_start|>"),
+            ("text", f"system\n{merged_sys}"),
+            ("special", "<|im_end|>"),
+            ("text", "\n"),
+        ])
+
+    body_msgs = norm[start_idx:]
+    for i, m in enumerate(body_msgs):
+        role = m["role"]
+        content = _extract_text_content(m.get("content")).strip()
+        if role == "user":
+            _emit_segments([
+                ("special", "<|im_start|>"),
+                ("text", f"user\n{content}"),
+                ("special", "<|im_end|>"),
+                ("text", "\n"),
+            ])
+        elif role == "assistant":
+            _flush_text()
+            tcs = m.get("tool_calls") if isinstance(m.get("tool_calls"), list) else None
+            reasoning = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+            replayed = (
+                replay_cache.lookup(ids, content, tcs, client_reasoning=reasoning)
+                if replay_cache is not None
+                else None
+            )
+            if replayed is not None:
+                ids.extend(replayed)
+                _emit_segments([
+                    ("special", "<|im_end|>"),
+                    ("text", "\n"),
+                ])
+            else:
+                asst_segs: list[tuple[str, str]] = [
+                    ("special", "<|im_start|>"),
+                    ("text", "assistant\n"),
+                    ("special", "<think>"),
+                    ("text", f"\n{reasoning}\n"),
+                    ("special", "</think>"),
+                    ("text", "\n\n"),
+                ]
+                if content:
+                    asst_segs.append(("text", content))
+                if tcs:
+                    _append_assistant_tool_call_segments(asst_segs, tcs, has_prefix_content=bool(content))
+                asst_segs.extend([
+                    ("special", "<|im_end|>"),
+                    ("text", "\n"),
+                ])
+                _emit_segments(asst_segs)
+        elif role == "tool":
+            prev_is_tool = i > 0 and body_msgs[i - 1]["role"] == "tool"
+            next_is_tool = (i + 1) < len(body_msgs) and body_msgs[i + 1]["role"] == "tool"
+            tool_segs: list[tuple[str, str]] = []
+            if not prev_is_tool:
+                tool_segs.append(("special", "<|im_start|>"))
+                tool_segs.append(("text", "user"))
+            tool_segs.append(("text", "\n"))
+            tool_segs.append(("special", "<tool_response>"))
+            tool_segs.append(("text", f"\n{content}\n"))
+            tool_segs.append(("special", "</tool_response>"))
+            if not next_is_tool:
+                tool_segs.append(("special", "<|im_end|>"))
+                tool_segs.append(("text", "\n"))
+            _emit_segments(tool_segs)
+
+    _flush_text()
+    gen_start_idx = len(ids)
+
+    gen_segs: list[tuple[str, str]] = [
+        ("special", "<|im_start|>"),
+        ("text", "assistant\n"),
+    ]
+    if think:
+        gen_segs.extend([("special", "<think>"), ("text", "\n")])
+    else:
+        gen_segs.extend([("special", "<think>"), ("text", "\n\n"), ("special", "</think>"), ("text", "\n\n")])
+    _emit_segments(gen_segs)
+    _flush_text()
+    return ids, gen_start_idx
+
+
+def _build_chat_segments(
+    messages: list[dict[str, Any]],
+    think: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+) -> list[tuple[str, str]]:
+    """Render OpenAI chat messages + tools into native Bonsai 2.5 / Qwen3.5 segments.
+
+    Returns a list of ("special", token_str) and ("text", raw_str) pairs so structural
+    chat/tool tokens (<|im_start|>, <|im_end|>, <tool_call>, <tool_response>, <think>)
+    are encoded as real special token IDs while user/tool content stays safely raw.
+    """
+    norm = _normalize_messages(messages)
+    active_tools, tool_directive = _resolve_tool_choice(tools, tool_choice)
+    segs: list[tuple[str, str]] = []
+
+    sys_content = ""
+    start_idx = 0
+    if norm and norm[0]["role"] == "system":
+        sys_content = _extract_text_content(norm[0].get("content")).strip()
+        start_idx = 1
+
+    if active_tools:
+        segs.extend(_build_tool_system_segments(active_tools, tool_directive=tool_directive, sys_content=sys_content))
+    elif sys_content:
+        segs.extend([
+            ("special", "<|im_start|>"),
+            ("text", f"system\n{sys_content}"),
+            ("special", "<|im_end|>"),
+            ("text", "\n"),
+        ])
+
+    body_msgs = norm[start_idx:]
+    # Track last real user query index (for Qwen3.5 preserve_thinking alignment)
+    last_query_idx = len(body_msgs) - 1
+    for i in range(len(body_msgs) - 1, -1, -1):
+        if body_msgs[i]["role"] == "user":
+            c = _extract_text_content(body_msgs[i].get("content")).strip()
+            if not (c.startswith("<tool_response>") and c.endswith("</tool_response>")):
+                last_query_idx = i
+                break
+
+    for i, m in enumerate(body_msgs):
+        role = m["role"]
+        content = _extract_text_content(m.get("content")).strip()
+        if role == "user":
+            segs.extend([
+                ("special", "<|im_start|>"),
+                ("text", f"user\n{content}"),
+                ("special", "<|im_end|>"),
+                ("text", "\n"),
+            ])
+        elif role == "assistant":
+            segs.append(("special", "<|im_start|>"))
+            segs.append(("text", "assistant\n"))
+            reasoning = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+            # Always preserve <think>...</think> block (matches GGUF preserve_thinking=true default
+            # and keeps multi-turn prompt prefixes strictly append-only for KV+DeltaNet reuse)
+            segs.append(("special", "<think>"))
+            segs.append(("text", f"\n{reasoning}\n"))
+            segs.append(("special", "</think>"))
+            segs.append(("text", "\n\n"))
+            if content:
+                segs.append(("text", content))
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                _append_assistant_tool_call_segments(segs, tcs, has_prefix_content=bool(content))
+            segs.extend([
+                ("special", "<|im_end|>"),
+                ("text", "\n"),
+            ])
+        elif role == "tool":
+            prev_is_tool = i > 0 and body_msgs[i - 1]["role"] == "tool"
+            next_is_tool = (i + 1) < len(body_msgs) and body_msgs[i + 1]["role"] == "tool"
+            if not prev_is_tool:
+                segs.append(("special", "<|im_start|>"))
+                segs.append(("text", "user"))
+            segs.append(("text", "\n"))
+            segs.append(("special", "<tool_response>"))
+            segs.append(("text", f"\n{content}\n"))
+            segs.append(("special", "</tool_response>"))
+            if not next_is_tool:
+                segs.append(("special", "<|im_end|>"))
+                segs.append(("text", "\n"))
+
+    # Assistant generation prompt
+    segs.append(("special", "<|im_start|>"))
+    segs.append(("text", "assistant\n"))
+    if think:
+        segs.append(("special", "<think>"))
+        segs.append(("text", "\n"))
+    else:
+        segs.append(("special", "<think>"))
+        segs.append(("text", "\n\n"))
+        segs.append(("special", "</think>"))
+        segs.append(("text", "\n\n"))
+    return segs
+
+
+def _format_tool_call_item(name: str, args_obj: Any) -> dict[str, Any]:
+    if isinstance(args_obj, str):
+        s = args_obj.strip()
+        if not s:
+            args_str = "{}"
+        else:
+            parsed = None
+            for strict in (True, False):
+                try:
+                    parsed = json.loads(s, strict=strict)
+                    break
+                except Exception:
+                    pass
+            if parsed is not None:
+                args_str = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            else:
+                args_str = json.dumps({"raw": args_obj}, ensure_ascii=False, separators=(",", ":"))
+    else:
+        args_str = json.dumps(args_obj if args_obj is not None else {}, ensure_ascii=False, separators=(",", ":"))
+    return {
+        "id": f"call_{uuid.uuid4().hex[:12]}",
+        "type": "function",
+        "function": {"name": str(name), "arguments": args_str},
+    }
+
+
+def _parse_xml_function_calls(
+    body: str,
+    param_schemas: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Parse one or more Qwen3.5 <function=NAME><parameter=K>V</parameter></function> blocks."""
+    matches = list(_FUNC_BLOCK_RE.finditer(body))
+    if not matches:
+        # Handle truncated closing </function> if a complete parameter or empty call exists
+        m_unclosed = _FUNC_UNCLOSED_RE.search(body)
+        if m_unclosed:
+            matches = [m_unclosed]
+    calls: list[dict[str, Any]] = []
+    for fm in matches:
+        fn_name = fm.group(1).strip()
+        if not fn_name:
+            continue
+        fn_body = fm.group(2)
+        p_schemas = param_schemas.get(fn_name, {})
+        args: dict[str, Any] = {}
+        p_matches = list(_PARAM_SAFE_RE.finditer(fn_body))
+        if not p_matches and "<parameter=" in fn_body:
+            p_matches = list(_PARAM_FALLBACK_RE.finditer(fn_body))
+        for pm in p_matches:
+            pname = pm.group(1).strip()
+            if not pname:
+                continue
+            args[pname] = _coerce_xml_param_value(pm.group(2), p_schemas.get(pname))
+        calls.append(_format_tool_call_item(fn_name, args))
+    return calls
+
+
+def _parse_json_tool_objects(raw_body: str) -> list[dict[str, Any]]:
+    """Parse one or more JSON tool call objects (handling fences and raw multiline strings)."""
+    body = raw_body.strip()
+    if body.startswith("```"):
+        body = re.sub(r"^```(?:json)?\s*", "", body)
+        body = re.sub(r"\s*```$", "", body).strip()
+    objs: list[Any] = []
+    parsed_whole = False
+    for strict in (True, False):
+        try:
+            val = json.loads(body, strict=strict)
+            objs = val if isinstance(val, list) else [val]
+            parsed_whole = True
+            break
+        except Exception:
+            pass
+    if not parsed_whole:
+        decoder = json.JSONDecoder(strict=False)
+        pos = 0
+        n = len(body)
+        while pos < n:
+            while pos < n and body[pos] not in "{[":
+                pos += 1
+            if pos >= n:
+                break
+            try:
+                val, end = decoder.raw_decode(body, pos)
+            except Exception:
+                pos += 1
+                continue
+            if isinstance(val, list):
+                objs.extend(val)
+            else:
+                objs.append(val)
+            pos = end
+    calls: list[dict[str, Any]] = []
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args = fn.get("arguments", fn.get("parameters", {}))
+        calls.append(_format_tool_call_item(name, args))
+    return calls
+
+
+def _parse_tool_calls(
+    text: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract Bonsai 2.5 / Qwen3.5 XML and JSON <tool_call> blocks into OpenAI tool_calls."""
+    if not text:
+        return "", []
+    param_schemas = _build_tool_param_schemas(tools)
+    offered_names = set(param_schemas.keys())
+    calls: list[dict[str, Any]] = []
+    remove_spans: list[tuple[int, int]] = []
+
+    # 1. Closed <tool_call>...</tool_call> blocks
+    last_end = 0
+    for m in _TOOL_CALL_BLOCK_RE.finditer(text):
+        body = m.group(1)
+        block_calls: list[dict[str, Any]] = []
+        if "<function=" in body:
+            block_calls = _parse_xml_function_calls(body, param_schemas)
+        if not block_calls and "{" in body:
+            block_calls = _parse_json_tool_objects(body)
+        if block_calls:
+            calls.extend(block_calls)
+            remove_spans.append((m.start(), m.end()))
+        last_end = m.end()
+
+    # 2. Trailing unclosed <tool_call>... at EOF (e.g. truncated right before </tool_call>)
+    tail = text[last_end:]
+    if "<tool_call>" in tail:
+        m_un = _TOOL_CALL_UNCLOSED_RE.search(tail)
+        if m_un:
+            body = m_un.group(1)
+            block_calls = []
+            if "<function=" in body and ("</function>" in body or "</parameter>" in body):
+                block_calls = _parse_xml_function_calls(body, param_schemas)
+            elif "{" in body and "}" in body:
+                block_calls = _parse_json_tool_objects(body)
+            if block_calls:
+                calls.extend(block_calls)
+                remove_spans.append((last_end + m_un.start(), len(text)))
+
+    # 3. Bare <function=NAME>...</function> outside <tool_call> tags
+    if not calls and "<function=" in text:
+        for fm in _FUNC_BLOCK_RE.finditer(text):
+            fn_name = fm.group(1).strip()
+            if offered_names and fn_name not in offered_names:
+                continue
+            block_calls = _parse_xml_function_calls(fm.group(0), param_schemas)
+            if block_calls:
+                calls.extend(block_calls)
+                remove_spans.append((fm.start(), fm.end()))
+
+    if not calls:
+        return text, []
+
+    # Remove only matched spans so unmatched text is preserved intact
+    out_parts: list[str] = []
+    cur = 0
+    for s, e in sorted(remove_spans):
+        if s > cur:
+            out_parts.append(text[cur:s])
+        cur = max(cur, e)
+    if cur < len(text):
+        out_parts.append(text[cur:])
+    cleaned = "".join(out_parts).strip()
+    return cleaned, calls
+
+
+class _StreamToolParser:
+    """Incremental SSE parser separating reasoning_content, content, and tool_calls.
+
+    Never leaks partial <tool_call>, <function=, or </think> tags into delta.content,
+    and emits each parsed OpenAI tool_call immediately when its </tool_call> completes.
+    """
+
+    _OPEN_GUARD = 11  # max(len("<tool_call>"), len("<function="))
+
+    def __init__(self, tools: list[dict[str, Any]] | None = None, started_in_think: bool = False) -> None:
+        self.tools = tools
+        self.in_think = bool(started_in_think)
+        self.in_tool_call = False
+        self._tc_end_tag = "</tool_call>"
+        self._buf = ""
+        self.emitted_content = False
+        self.emitted_tool_calls = 0
+
+    def feed(self, chunk: str) -> list[tuple[str, Any]]:
+        if not chunk:
+            return []
+        events: list[tuple[str, Any]] = []
+        self._buf += chunk
+
+        if self.in_think:
+            end_idx = self._buf.find("</think>")
+            if end_idx >= 0:
+                before = self._buf[:end_idx]
+                if before:
+                    events.append(("reasoning", before))
+                self._buf = self._buf[end_idx + len("</think>"):].lstrip("\r\n")
+                self.in_think = False
+            else:
+                keep = len("</think>") - 1
+                if len(self._buf) > keep:
+                    events.append(("reasoning", self._buf[:-keep]))
+                    self._buf = self._buf[-keep:]
+                return events
+
+        if not self.tools:
+            if self._buf:
+                events.append(("content", self._buf))
+                self.emitted_content = True
+                self._buf = ""
+            return events
+
+        while self._buf:
+            if not self.in_tool_call:
+                idx_tc = self._buf.find("<tool_call>")
+                idx_fn = self._buf.find("<function=")
+                starts = [i for i in (idx_tc, idx_fn) if i >= 0]
+                if starts:
+                    pos = min(starts)
+                    prefix = self._buf[:pos]
+                    if prefix and (self.emitted_content or prefix.strip()):
+                        events.append(("content", prefix))
+                        self.emitted_content = True
+                    self._buf = self._buf[pos:]
+                    self.in_tool_call = True
+                    self._tc_end_tag = "</tool_call>" if self._buf.startswith("<tool_call>") else "</function>"
+                    continue
+                # Hold back tail so a partial tag split across chunks cannot leak
+                if len(self._buf) > self._OPEN_GUARD:
+                    safe = self._buf[:-self._OPEN_GUARD]
+                    if self.emitted_content or safe.strip():
+                        events.append(("content", safe))
+                        self.emitted_content = True
+                        self._buf = self._buf[-self._OPEN_GUARD:]
+                    elif len(self._buf) > 32:
+                        # Long leading whitespace with no tag
+                        events.append(("content", safe))
+                        self.emitted_content = True
+                        self._buf = self._buf[-self._OPEN_GUARD:]
+                break
+            else:
+                end_pos = self._buf.find(self._tc_end_tag)
+                if end_pos < 0:
+                    break
+                block_end = end_pos + len(self._tc_end_tag)
+                block = self._buf[:block_end]
+                self._buf = self._buf[block_end:]
+                self.in_tool_call = False
+                cleaned, calls = _parse_tool_calls(block, tools=self.tools)
+                if cleaned:
+                    events.append(("content", cleaned))
+                    self.emitted_content = True
+                if calls:
+                    for tc in calls:
+                        events.append(("tool_call", tc))
+                        self.emitted_tool_calls += 1
+                else:
+                    events.append(("content", block))
+                    self.emitted_content = True
+        return events
+
+    def finalize(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        if not self._buf:
+            return events
+        rem = self._buf
+        self._buf = ""
+        if self.in_think:
+            events.append(("reasoning", rem))
+            return events
+        if self.tools:
+            cleaned, calls = _parse_tool_calls(rem, tools=self.tools)
+            if calls:
+                if cleaned:
+                    events.append(("content", cleaned))
+                    self.emitted_content = True
+                for tc in calls:
+                    events.append(("tool_call", tc))
+                    self.emitted_tool_calls += 1
+                return events
+            if self.emitted_tool_calls > 0 and not rem.strip():
+                return events
+        if rem:
+            events.append(("content", rem))
+            self.emitted_content = True
+        return events
+
+
+def _sample_top_p(logits_ptr, vocab: int, temperature: float, top_p: float, rng: random.Random) -> int:
+    """Fast top-k=64 -> top-p temperature sampler over ctypes float* logits (zero numpy dep)."""
+    arr = ctypes.cast(logits_ptr, ctypes.POINTER(ctypes.c_float))
+    # Find top-64 candidates in one pass using a small thresholded list
+    k = 64
+    top_vals = [-1e30] * k
+    top_ids = [0] * k
+    min_val = -1e30
+    min_idx = 0
+    for i in range(vocab):
+        v = arr[i]
+        if v > min_val:
+            top_vals[min_idx] = v
+            top_ids[min_idx] = i
+            mv = top_vals[0]
+            mi = 0
+            for j in range(1, k):
+                if top_vals[j] < mv:
+                    mv = top_vals[j]
+                    mi = j
+            min_val = mv
+            min_idx = mi
+    pairs = sorted(zip(top_vals, top_ids), reverse=True)
+    max_v = pairs[0][0]
+    inv_t = 1.0 / max(1e-5, temperature)
+    probs: list[tuple[float, int]] = []
+    s = 0.0
+    for v, tid in pairs:
+        p = math.exp((v - max_v) * inv_t)
+        probs.append((p, tid))
+        s += p
+    if s <= 0.0:
+        return pairs[0][1]
+    cum = 0.0
+    kept: list[tuple[float, int]] = []
+    for p, tid in probs:
+        pn = p / s
+        kept.append((pn, tid))
+        cum += pn
+        if cum >= top_p:
+            break
+    r = rng.random() * cum
+    acc = 0.0
+    for pn, tid in kept:
+        acc += pn
+        if r <= acc:
+            return tid
+    return kept[-1][1]
+
+
+class AwzealBonsaiEngine:
+    def __init__(
+        self,
+        lib_path: str,
+        model_path: str,
+        alias: str,
+        ctx: int = 4096,
+        arena_mb: int = 512,
+        threads: int = 8,
+        cuda_lib_path: str = "",
+    ) -> None:
+        self.lib_path = lib_path
+        self.model_path = model_path
+        self.alias = alias
+        self.ctx = ctx
+        self.threads = max(1, threads)
+        self._lock = threading.RLock()
+        self._stop = False
+        self._workers: list[threading.Thread] = []
+
+        self.lib = ctypes.CDLL(lib_path)
+        self.lib.bz_init.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
+        ]
+        self.lib.bz_init.restype = ctypes.c_int64
+        self.lib.bz_begin.argtypes = [ctypes.c_char_p, ctypes.c_int64]
+        self.lib.bz_begin.restype = ctypes.c_int64
+        self.lib.bz_next.argtypes = [ctypes.c_char_p, ctypes.c_int64]
+        self.lib.bz_next.restype = ctypes.c_int64
+        self.lib.bz_end.argtypes = []
+        self.lib.bz_end.restype = ctypes.c_int64
+        self.lib.bz_reset.argtypes = []
+        self.lib.bz_reset.restype = ctypes.c_int64
+        self.lib.bz_stat.argtypes = [ctypes.c_int64]
+        self.lib.bz_stat.restype = ctypes.c_int64
+        self.lib.bz_threads.argtypes = [ctypes.c_int64]
+        self.lib.bz_threads.restype = ctypes.c_int64
+        self.lib.bz_worker.argtypes = [ctypes.c_int64]
+        self.lib.bz_worker.restype = ctypes.c_int64
+        self.lib.bz_chat_ids.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64]
+        self.lib.bz_chat_ids.restype = ctypes.c_int64
+        self.lib.bz_eval.argtypes = [ctypes.POINTER(ctypes.c_int32), ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
+        self.lib.bz_eval.restype = ctypes.c_void_p
+        if hasattr(self.lib, "bz_eval_batch_argmax"):
+            self.lib.bz_eval_batch_argmax.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int32)
+            ]
+            self.lib.bz_eval_batch_argmax.restype = ctypes.c_int64
+        if hasattr(self.lib, "bz_embed_ids"):
+            self.lib.bz_embed_ids.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_int64, ctypes.POINTER(ctypes.c_float)
+            ]
+            self.lib.bz_embed_ids.restype = ctypes.c_int64
+        self.lib.bz_piece.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_int64]
+        self.lib.bz_piece.restype = ctypes.c_int64
+        self.lib.bz_token_id.argtypes = [ctypes.c_char_p]
+        self.lib.bz_token_id.restype = ctypes.c_int64
+        if hasattr(self.lib, "bz_tokenize"):
+            self.lib.bz_tokenize.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64]
+            self.lib.bz_tokenize.restype = ctypes.c_int64
+        self.lib.bonsai_set_gpu_hooks.argtypes = [ctypes.c_void_p]
+        self.lib.bonsai_set_gpu_hooks.restype = None
+        self._special_ids: dict[str, int] = {}
+        self._slot_cache_lock = threading.Lock()
+        self._slot_cached_ids: dict[int, list[int]] = {}
+        self._slot_last_reused: dict[int, int] = {}
+        self._turn_replay_cache = _AssistantTurnReplayCache(max_entries=128)
+        self.interactive_preempt: bool = True
+        self._on_bg_preempt = None
+
+        self.num_slots = 4
+        self._slot_meta: dict[int, dict[str, Any]] = {
+            i: {"id": i, "state": "idle", "filename": None, "bytes": 0}
+            for i in range(self.num_slots)
+        }
+        self._eos_ids: set[int] = set()
+        self._draft_pos = 0
+        self.draft_url = ""
+        self.draft_k = 4
+
+        self._cuda_lib = None
+        self._gpu_hooks_buf = None
+        self.gpu_permille = 0
+        self.mmproj_ready = False
+        self.mmproj_path: str | None = None
+        self.mm_patch = 16
+        self.mm_merge = 2
+        self.mm_proj_dim = 5120
+        self.mm_img_size = 768
+        self.mm_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
+        self.mm_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
+        self.extra_aliases: list[str] = []
+        self.compat_aliases: list[str] = []
+        self._edit_bank = EditBank(None)
+        self._world_model = WorldModelEngine(None)
+        self._whisper_engine: Any = None
+        self._phoneme_engine: Any = None
+        self._kokoro_engine: Any = None
+        self._chatterbox_engine: Any = None
+        self._sana_engine: Any = None
+        self._piece_cache: dict[int, str] = {}
+
+        self._fd = None
+        self._model_mm = None
+        model_ptr = 0
+        if cuda_lib_path:
+            clib = ctypes.CDLL(cuda_lib_path)
+            if hasattr(clib, "awzeal_cuda_load_unified"):
+                clib.awzeal_cuda_load_unified.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+                clib.awzeal_cuda_load_unified.restype = ctypes.c_void_p
+                sz = ctypes.c_size_t(0)
+                up = clib.awzeal_cuda_load_unified(model_path.encode(), ctypes.byref(sz))
+                if up:
+                    model_ptr = int(up)
+                    self._model_size = int(sz.value)
+                    self._cuda_lib = clib
+
+        if not model_ptr:
+            self._fd = os.open(model_path, os.O_RDONLY)
+            self._model_size = os.fstat(self._fd).st_size
+            self._model_mm = mmap.mmap(self._fd, self._model_size, access=mmap.ACCESS_COPY)
+            model_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self._model_mm))
+
+        self._arena_size = arena_mb << 20
+        self._arena_mm = mmap.mmap(-1, self._arena_size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        arena_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self._arena_mm))
+
+        t0 = time.monotonic()
+        if cuda_lib_path and hasattr(self.lib, "bz_set_gpu_only_kv"):
+            self.lib.bz_set_gpu_only_kv.argtypes = [ctypes.c_int]
+            self.lib.bz_set_gpu_only_kv(1)
+        rc = self.lib.bz_init(model_ptr, self._model_size, arena_ptr, self._arena_size, ctx)
+        if rc < 0:
+            needed = self.lib.bz_stat(6)
+            raise RuntimeError(f"bz_init failed rc={rc} (arena_mb={arena_mb}, needed_bytes={needed})")
+        self.load_ms = round((time.monotonic() - t0) * 1000, 1)
+        self.vocab_size = int(self.lib.bz_stat(3))
+        self.arena_used_mb = round(self.lib.bz_stat(2) / (1024 * 1024), 1)
+        for tok_s in (b"<|im_end|>", b"<|endoftext|>"):
+            tid = int(self.lib.bz_token_id(tok_s))
+            if tid >= 0:
+                self._eos_ids.add(tid)
+
+        if self.threads > 1:
+            self.lib.bz_threads(self.threads)
+            for tid in range(1, self.threads):
+                t = threading.Thread(target=self._worker_loop, args=(tid,), daemon=True)
+                t.start()
+                self._workers.append(t)
+
+    def attach_preemption_hooks(
+        self,
+        enabled: bool,
+        on_preempt=None,
+        max_slot_age_s: float | None = None,
+        on_reap=None,
+    ) -> None:
+        self.interactive_preempt = bool(enabled)
+        self._on_bg_preempt = on_preempt
+        if max_slot_age_s is not None:
+            self.max_slot_age_s = max(0.0, float(max_slot_age_s))
+        self._on_slot_reaped = on_reap
+
+    def attach_cuda(self, cuda_lib_path: str, gpu_permille: int = 1000) -> None:
+        self._cuda_lib = self._cuda_lib or ctypes.CDLL(cuda_lib_path)
+        self._cuda_lib.awzeal_cuda_init.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._cuda_lib.awzeal_cuda_init.restype = ctypes.c_int
+        self._cuda_lib.awzeal_cuda_stats.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)
+        ]
+        self._cuda_lib.awzeal_cuda_stats.restype = None
+        self._gpu_hooks_buf = ctypes.create_string_buffer(128)
+        rc = self._cuda_lib.awzeal_cuda_init(ctypes.byref(self._gpu_hooks_buf), gpu_permille)
+        if rc != 0:
+            raise RuntimeError(f"awzeal_cuda_init failed rc={rc}")
+        if hasattr(self.lib, "bz_fill_model_desc") and hasattr(self._cuda_lib, "awzeal_cuda_attach_model"):
+            self.lib.bz_fill_model_desc.argtypes = [ctypes.c_void_p]
+            self.lib.bz_fill_model_desc.restype = ctypes.c_int
+            self._cuda_lib.awzeal_cuda_attach_model.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._cuda_lib.awzeal_cuda_attach_model.restype = ctypes.c_int
+            desc_buf = ctypes.create_string_buffer(65536)
+            if self.lib.bz_fill_model_desc(ctypes.byref(desc_buf)) == 0:
+                arc = self._cuda_lib.awzeal_cuda_attach_model(ctypes.byref(desc_buf), ctypes.byref(self._gpu_hooks_buf))
+                if arc != 0:
+                    raise RuntimeError(f"awzeal_cuda_attach_model failed rc={arc}")
+        self.lib.bonsai_set_gpu_hooks(ctypes.byref(self._gpu_hooks_buf))
+        self.gpu_permille = gpu_permille
+        self._batch_ready = False
+        if (
+            hasattr(self._cuda_lib, "awzeal_cuda_batch_step")
+            and hasattr(self._cuda_lib, "awzeal_cuda_slot_prefill")
+            and hasattr(self._cuda_lib, "awzeal_cuda_num_slots")
+            and hasattr(self.lib, "bz_embed_ids")
+        ):
+            self._cuda_lib.awzeal_cuda_num_slots.restype = ctypes.c_int
+            self._cuda_lib.awzeal_cuda_slot_reset.argtypes = [ctypes.c_uint32]
+            self._cuda_lib.awzeal_cuda_slot_reset.restype = ctypes.c_int
+            self._cuda_lib.awzeal_cuda_slot_prefill.argtypes = [
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int32)
+            ]
+            self._cuda_lib.awzeal_cuda_slot_prefill.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_slot_prefill_ex"):
+                self._cuda_lib.awzeal_cuda_slot_prefill_ex.argtypes = [
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int, ctypes.POINTER(ctypes.c_int32)
+                ]
+                self._cuda_lib.awzeal_cuda_slot_prefill_ex.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_slot_set_rope_delta"):
+                self._cuda_lib.awzeal_cuda_slot_set_rope_delta.argtypes = [ctypes.c_uint32, ctypes.c_int32]
+                self._cuda_lib.awzeal_cuda_slot_set_rope_delta.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_read_hidden"):
+                self._cuda_lib.awzeal_cuda_read_hidden.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+                self._cuda_lib.awzeal_cuda_read_hidden.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_capture_hidden"):
+                self._cuda_lib.awzeal_cuda_capture_hidden.argtypes = [
+                    ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)
+                ]
+                self._cuda_lib.awzeal_cuda_capture_hidden.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_wm_load"):
+                self._cuda_lib.awzeal_wm_load.argtypes = [
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                ]
+                self._cuda_lib.awzeal_wm_load.restype = ctypes.c_int
+                self._cuda_lib.awzeal_wm_rollout.argtypes = [
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                self._cuda_lib.awzeal_wm_rollout.restype = ctypes.c_int
+            self._cuda_lib.awzeal_cuda_batch_step.argtypes = [
+                ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32)
+            ]
+            self._cuda_lib.awzeal_cuda_batch_step.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_sample_logits"):
+                self._cuda_lib.awzeal_cuda_sample_logits.argtypes = [
+                    ctypes.c_uint32, ctypes.c_float, ctypes.c_int32, ctypes.c_float, ctypes.c_float,
+                    ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32,
+                    ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32),
+                ]
+                self._cuda_lib.awzeal_cuda_sample_logits.restype = ctypes.c_int
+            if (
+                hasattr(self._cuda_lib, "awzeal_cuda_batch_step_sample_launch")
+                and hasattr(self._cuda_lib, "awzeal_cuda_batch_step_sample_sync")
+            ):
+                self._cuda_lib.awzeal_cuda_batch_step_sample_launch.argtypes = [
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32,
+                    ctypes.POINTER(_AwzealBatchSampleCtrl), ctypes.c_int,
+                ]
+                self._cuda_lib.awzeal_cuda_batch_step_sample_launch.restype = ctypes.c_int
+                self._cuda_lib.awzeal_cuda_batch_step_sample_sync.argtypes = [
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32),
+                ]
+                self._cuda_lib.awzeal_cuda_batch_step_sample_sync.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_batch_sample"):
+                self._cuda_lib.awzeal_cuda_batch_sample.argtypes = [
+                    ctypes.c_uint32, ctypes.POINTER(_AwzealBatchSampleCtrl),
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                self._cuda_lib.awzeal_cuda_batch_sample.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_slot_fork_slice"):
+                self._cuda_lib.awzeal_cuda_slot_fork_slice.argtypes = [
+                    ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_uint32, ctypes.c_int
+                ]
+                self._cuda_lib.awzeal_cuda_slot_fork_slice.restype = ctypes.c_int
+            ns = int(self._cuda_lib.awzeal_cuda_num_slots())
+            if ns >= 1:
+                self.num_slots = ns
+                self._slot_meta = {i: {"id": i, "state": "idle", "filename": None, "bytes": 0} for i in range(ns)}
+                self._mux_sessions: dict[int, dict[str, Any]] = {}
+                self._start_batch_scheduler()
+                self._batch_ready = True
+
+    def attach_mmproj(self, mmproj_path: str) -> None:
+        if not self._cuda_lib or not hasattr(self._cuda_lib, "awzeal_mmproj_load"):
+            raise RuntimeError("CUDA library missing awzeal_mmproj_load")
+        self._cuda_lib.awzeal_mmproj_load.argtypes = [ctypes.c_char_p]
+        self._cuda_lib.awzeal_mmproj_load.restype = ctypes.c_int
+        self._cuda_lib.awzeal_mmproj_dims.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ]
+        self._cuda_lib.awzeal_mmproj_dims.restype = ctypes.c_int
+        self._cuda_lib.awzeal_mmproj_encode_rgb.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
+        self._cuda_lib.awzeal_mmproj_encode_rgb.restype = ctypes.c_int
+        rc = int(self._cuda_lib.awzeal_mmproj_load(mmproj_path.encode("utf-8")))
+        if rc != 0:
+            raise RuntimeError(f"awzeal_mmproj_load failed rc={rc} for {mmproj_path}")
+        p = ctypes.c_int(16)
+        m = ctypes.c_int(2)
+        d = ctypes.c_int(5120)
+        sz = ctypes.c_int(768)
+        mean3 = (ctypes.c_float * 3)()
+        std3 = (ctypes.c_float * 3)()
+        if int(self._cuda_lib.awzeal_mmproj_dims(
+            ctypes.byref(p), ctypes.byref(m), ctypes.byref(d), ctypes.byref(sz), mean3, std3
+        )) == 0:
+            self.mm_patch = int(p.value)
+            self.mm_merge = int(m.value)
+            self.mm_proj_dim = int(d.value)
+            self.mm_img_size = int(sz.value)
+            self.mm_mean = (float(mean3[0]), float(mean3[1]), float(mean3[2]))
+            self.mm_std = (float(std3[0]), float(std3[1]), float(std3[2]))
+        self.mmproj_path = mmproj_path
+        self.mmproj_ready = True
+
+    def _build_multimodal_prefill(
+        self,
+        messages: list[dict[str, Any]],
+        think: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ):
+        """Build spliced FP32 embeddings [N, E], IMROPE pos_thw [N, 3], and rope_delta for multimodal chat."""
+        import numpy as np
+
+        if not self.mmproj_ready:
+            raise ValueError("vision input received but server was started without --mmproj")
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+        if E != self.mm_proj_dim:
+            raise RuntimeError(f"mmproj projection_dim {self.mm_proj_dim} != LLM n_embd {E}")
+
+        vis_s = self._get_special_id("<|vision_start|>")
+        vis_e = self._get_special_id("<|vision_end|>")
+
+        emb_chunks: list[np.ndarray] = []
+        thw_chunks: list[np.ndarray] = []
+        logical_pos = 0
+        total_kv = 0
+
+        def _append_token_ids(tids: list[int]) -> None:
+            nonlocal logical_pos, total_kv
+            if not tids:
+                return
+            n = len(tids)
+            arr = (ctypes.c_int32 * n)(*tids)
+            out = np.empty((n, E), dtype=np.float32)
+            with self._lock:
+                self.lib.bz_embed_ids(arr, n, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            pos_1d = np.arange(logical_pos, logical_pos + n, dtype=np.int32)
+            thw = np.stack([pos_1d, pos_1d, pos_1d], axis=1)
+            emb_chunks.append(out)
+            thw_chunks.append(thw)
+            logical_pos += n
+            total_kv += n
+
+        def _append_special(tok: str) -> None:
+            tid = self._get_special_id(tok)
+            if tid >= 0:
+                _append_token_ids([tid])
+            else:
+                _append_text(tok)
+
+        def _append_text(s: str) -> None:
+            if s:
+                _append_token_ids(self._tokenize_raw(s))
+
+        def _append_segments(segs: list[tuple[str, str]]) -> None:
+            for kind, val in segs:
+                if kind == "special":
+                    _append_special(val)
+                else:
+                    _append_text(val)
+
+        norm = _normalize_messages(messages)
+        active_tools, tool_directive = _resolve_tool_choice(tools, tool_choice)
+        sys_content = ""
+        start_idx = 0
+        if norm and norm[0]["role"] == "system":
+            sys_content = _extract_text_content(norm[0].get("content")).strip()
+            start_idx = 1
+
+        if active_tools:
+            _append_segments(_build_tool_system_segments(active_tools, tool_directive=tool_directive, sys_content=sys_content))
+        elif sys_content:
+            _append_special("<|im_start|>")
+            _append_text(f"system\n{sys_content}")
+            _append_special("<|im_end|>")
+            _append_text("\n")
+
+        body_msgs = norm[start_idx:]
+        for i, m in enumerate(body_msgs):
+            role = m["role"]
+            content = m.get("content", "")
+            if role == "tool":
+                prev_is_tool = i > 0 and body_msgs[i - 1]["role"] == "tool"
+                next_is_tool = (i + 1) < len(body_msgs) and body_msgs[i + 1]["role"] == "tool"
+                if not prev_is_tool:
+                    _append_special("<|im_start|>")
+                    _append_text("user")
+                _append_text("\n")
+                _append_special("<tool_response>")
+                _append_text(f"\n{_extract_text_content(content).strip()}\n")
+                _append_special("</tool_response>")
+                if not next_is_tool:
+                    _append_special("<|im_end|>")
+                    _append_text("\n")
+                continue
+
+            if role == "assistant":
+                _append_special("<|im_start|>")
+                _append_text("assistant\n")
+                reasoning = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+                if reasoning:
+                    _append_special("<think>")
+                    _append_text(f"\n{reasoning}\n")
+                    _append_special("</think>")
+                    _append_text("\n\n")
+                text_c = _extract_text_content(content).strip()
+                if text_c:
+                    _append_text(text_c)
+                tcs = m.get("tool_calls")
+                if isinstance(tcs, list) and tcs:
+                    tc_segs: list[tuple[str, str]] = []
+                    _append_assistant_tool_call_segments(tc_segs, tcs, has_prefix_content=bool(text_c))
+                    _append_segments(tc_segs)
+                _append_special("<|im_end|>")
+                _append_text("\n")
+                continue
+
+            # user turn (may contain images)
+            _append_special("<|im_start|>")
+            _append_text("user\n")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    pt = str(part.get("type") or "")
+                    if pt == "text" or ("text" in part and "image_url" not in part and "image_base64" not in part):
+                        _append_text(str(part.get("text") or ""))
+                    elif pt in ("image_url", "image", "input_image") or "image_url" in part or "image_base64" in part:
+                        raw_bytes = _decode_image_part(part)
+                        chw, w_bar, h_bar = _preprocess_image_qwen3vl(
+                            raw_bytes,
+                            patch=self.mm_patch,
+                            merge=self.mm_merge,
+                            mean=self.mm_mean,
+                            std=self.mm_std,
+                        )
+                        nx_exp = w_bar // (self.mm_patch * self.mm_merge)
+                        ny_exp = h_bar // (self.mm_patch * self.mm_merge)
+                        n_vis_exp = nx_exp * ny_exp
+                        if total_kv + n_vis_exp + 32 >= self.ctx:
+                            raise ValueError(f"Multimodal prompt exceeds context limit ({self.ctx} tokens)")
+                        vis_emb = np.empty((n_vis_exp, E), dtype=np.float32)
+                        c_nx, c_ny = ctypes.c_int(0), ctypes.c_int(0)
+                        with self._lock:
+                            n_vis = int(self._cuda_lib.awzeal_mmproj_encode_rgb(
+                                chw.ctypes.data, w_bar, h_bar,
+                                vis_emb.ctypes.data, ctypes.byref(c_nx), ctypes.byref(c_ny)
+                            ))
+                        if n_vis != n_vis_exp:
+                            if n_vis <= -3:
+                                _note_cuda_rc("mmproj_encode_rgb", n_vis, sticky=True)
+                            raise RuntimeError(f"awzeal_mmproj_encode_rgb failed rc={n_vis} (expected {n_vis_exp})")
+                        _note_cuda_rc("mmproj_encode_rgb", 0)
+                        nx, ny = int(c_nx.value), int(c_ny.value)
+                        if vis_s >= 0:
+                            _append_token_ids([vis_s])
+                        p0 = logical_pos
+                        yy, xx = np.meshgrid(np.arange(ny, dtype=np.int32), np.arange(nx, dtype=np.int32), indexing="ij")
+                        thw = np.stack([
+                            np.full(n_vis, p0, dtype=np.int32),
+                            p0 + yy.reshape(-1),
+                            p0 + xx.reshape(-1),
+                        ], axis=1)
+                        emb_chunks.append(vis_emb)
+                        thw_chunks.append(thw)
+                        logical_pos += max(nx, ny)
+                        total_kv += n_vis
+                        if vis_e >= 0:
+                            _append_token_ids([vis_e])
+            else:
+                _append_text(str(content or ""))
+            _append_special("<|im_end|>")
+            _append_text("\n")
+
+        # Assistant generation prefix
+        _append_special("<|im_start|>")
+        _append_text("assistant\n")
+        th_s = self._get_special_id("<think>")
+        th_e = self._get_special_id("</think>")
+        if th_s >= 0 and th_e >= 0:
+            if think:
+                _append_token_ids([th_s])
+                _append_text("\n")
+            else:
+                _append_token_ids([th_s])
+                _append_text("\n\n")
+                _append_token_ids([th_e])
+                _append_text("\n\n")
+
+        if total_kv >= self.ctx:
+            raise ValueError(f"Prompt ({total_kv} tokens) exceeds context limit ({self.ctx})")
+
+        all_emb = np.ascontiguousarray(np.concatenate(emb_chunks, axis=0), dtype=np.float32)
+        all_thw = np.ascontiguousarray(np.concatenate(thw_chunks, axis=0), dtype=np.int32)
+        rope_delta = int(total_kv - logical_pos)
+        return all_emb, all_thw, rope_delta, total_kv
+
+    def _piece_str(self, tid: int) -> str:
+        s = self._piece_cache.get(tid)
+        if s is None:
+            buf = ctypes.create_string_buffer(256)
+            n_b = int(self.lib.bz_piece(tid, buf, 256))
+            s = buf.raw[:n_b].decode("utf-8", errors="replace") if n_b > 0 else ""
+            if len(self._piece_cache) < 65536:
+                self._piece_cache[tid] = s
+        return s
+
+    def add_edit(
+        self,
+        subject: str,
+        prompt: str,
+        answer: str,
+        relation: str = "",
+        threshold: float = 0.93,
+        stop_after: bool = True,
+        think: bool = False,
+    ) -> dict[str, Any]:
+        """Capture hidden state k_i in 1 forward pass (~15-25 ms, zero gradient step) and store fact."""
+        import numpy as np
+        subject = subject.strip()
+        prompt = prompt.strip()
+        if not subject or not prompt or not answer:
+            raise ValueError("subject, prompt, and answer are required")
+        if not (self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_capture_hidden")):
+            raise RuntimeError("CUDA library missing awzeal_cuda_capture_hidden")
+
+        t0 = time.monotonic()
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+
+        # Format prompt identically to chat completions so k_i aligns with inference h_t
+        id_cap = min(self.ctx, 4096)
+        ids_buf = (ctypes.c_int32 * id_cap)()
+        with self._lock:
+            n_prompt = int(self.lib.bz_chat_ids(prompt.encode("utf-8"), 1 if think else 0, ids_buf, id_cap))
+            if n_prompt <= 0:
+                raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+            x_in = np.empty((n_prompt, E), dtype=np.float32)
+            self.lib.bz_embed_ids(ids_buf, n_prompt, x_in.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            h_out = np.empty((E,), dtype=np.float32)
+            rc = int(self._cuda_lib.awzeal_cuda_capture_hidden(
+                x_in.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                n_prompt,
+                h_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ))
+        if rc != 0:
+            if rc <= -2:
+                _note_cuda_rc("capture_hidden", rc, sticky=True)
+            raise RuntimeError(f"awzeal_cuda_capture_hidden failed rc={rc}")
+        _note_cuda_rc("capture_hidden", 0)
+        capture_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        # Subject variants: exact + leading-space + lowercase/titlecase variants
+        var_texts = {subject, f" {subject}", subject.lower(), f" {subject.lower()}"}
+        variants: list[list[int]] = []
+        seen_v: set[tuple[int, ...]] = set()
+        for vt in var_texts:
+            tids = self._tokenize_raw(vt)
+            if tids and tuple(tids) not in seen_v:
+                seen_v.add(tuple(tids))
+                variants.append(tids)
+        ans_ids = self._tokenize_raw(answer)
+        if not ans_ids:
+            raise ValueError("answer tokenized to 0 tokens")
+
+        rec = {
+            "id": f"ed_{uuid.uuid4().hex[:10]}",
+            "subject": subject,
+            "relation": relation.strip(),
+            "prompt": prompt,
+            "answer": answer,
+            "threshold": float(threshold),
+            "stop_after": bool(stop_after),
+            "subject_variants": variants,
+            "answer_ids": ans_ids,
+            "created_at": int(time.time()),
+            "hits": 0,
+        }
+        stored = self._edit_bank.add(rec, h_out)
+        return {
+            "id": stored["id"],
+            "subject": stored["subject"],
+            "relation": stored["relation"],
+            "answer": stored["answer"],
+            "threshold": stored["threshold"],
+            "stop_after": stored["stop_after"],
+            "capture_ms": capture_ms,
+            "total_edits": self._edit_bank.count(),
+        }
+
+    def _get_special_id(self, tok: str) -> int:
+        tid = self._special_ids.get(tok)
+        if tid is None:
+            tid = int(self.lib.bz_token_id(tok.encode("utf-8")))
+            self._special_ids[tok] = tid
+        return tid
+
+    def _tokenize_raw(self, text: str) -> list[int]:
+        if not text or not hasattr(self.lib, "bz_tokenize"):
+            return []
+        raw_bytes = text.encode("utf-8")
+        # bz_tokenize truncates at MAX_PROMPT_BYTES (262144); chunk safely at UTF-8 char boundaries
+        chunk_limit = 200_000
+        if len(raw_bytes) <= chunk_limit:
+            chunks = [raw_bytes]
+        else:
+            chunks = []
+            cur = 0
+            n_chars = len(text)
+            step = 65536
+            while cur < n_chars:
+                part = text[cur : cur + step].encode("utf-8")
+                chunks.append(part)
+                cur += step
+        out_ids: list[int] = []
+        with self._lock:
+            for b in chunks:
+                if not b:
+                    continue
+                cap = max(64, len(b) + 32)
+                arr = (ctypes.c_int32 * cap)()
+                n = int(self.lib.bz_tokenize(b, len(b), arr, cap))
+                if n > 0:
+                    out_ids.extend(int(arr[i]) for i in range(n))
+        return out_ids
+
+    def _build_chat_token_ids_ex(
+        self,
+        messages: list[dict[str, Any]],
+        think: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[list[int], int]:
+        """Build native Qwen3.5 / Bonsai 2.5 token IDs with fail-closed assistant turn replay."""
+        with self._lock:
+            return _tokenize_chat_with_replay(
+                messages,
+                think=think,
+                tools=tools,
+                tool_choice=tool_choice,
+                reasoning_effort=reasoning_effort,
+                get_special_id=self._get_special_id,
+                tokenize_raw=self._tokenize_raw,
+                replay_cache=self._turn_replay_cache,
+            )
+
+    def _build_chat_token_ids(
+        self,
+        messages: list[dict[str, Any]],
+        think: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        reasoning_effort: str | None = None,
+    ) -> list[int]:
+        ids, _ = self._build_chat_token_ids_ex(
+            messages, think=think, tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort
+        )
+        return ids
+
+    def record_assistant_turn_replay(
+        self,
+        prefix_ids: list[int],
+        content: Any,
+        tool_calls: list[Any] | None,
+        reasoning: str,
+        raw_turn_ids: list[int],
+    ) -> None:
+        self._turn_replay_cache.record(
+            prefix_ids=prefix_ids,
+            content=content,
+            tool_calls=tool_calls,
+            reasoning=reasoning,
+            raw_turn_ids=raw_turn_ids,
+        )
+
+    def slot_cached_tokens(self, slot_id: int) -> list[int]:
+        with self._slot_cache_lock:
+            return list(self._slot_cached_ids.get(slot_id) or ())
+
+    def slot_last_reused_tokens(self, slot_id: int) -> int:
+        with self._slot_cache_lock:
+            return int(self._slot_last_reused.get(slot_id, 0))
+
+    def _chat_turn_ids(self, user_text: str) -> list[int]:
+        """Encode a proper Qwen3.5 user+assistant turn using real special token IDs (not literal ASCII)."""
+        im_s = int(self.lib.bz_token_id(b"<|im_start|>"))
+        im_e = int(self.lib.bz_token_id(b"<|im_end|>"))
+        th_s = int(self.lib.bz_token_id(b"<think>"))
+        th_e = int(self.lib.bz_token_id(b"</think>"))
+        ids: list[int] = []
+        if im_s >= 0:
+            ids.append(im_s)
+        ids.extend(self._tokenize_raw(f"user\n{user_text}"))
+        if im_e >= 0:
+            ids.append(im_e)
+        ids.extend(self._tokenize_raw("\n"))
+        if im_s >= 0:
+            ids.append(im_s)
+        ids.extend(self._tokenize_raw("assistant\n"))
+        if th_s >= 0 and th_e >= 0:
+            ids.append(th_s)
+            ids.extend(self._tokenize_raw("\n\n"))
+            ids.append(th_e)
+            ids.extend(self._tokenize_raw("\n\n"))
+        return ids
+
+    def mux_seed(self, slot: int, segments: list[dict[str, str]]) -> dict[str, Any]:
+        """Seed main orchestrator slot with tagged context segments; returns exact token-span manifest."""
+        if not self._batch_ready or slot < 0 or slot >= self.num_slots:
+            raise RuntimeError(f"invalid mux slot {slot}")
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+        x_buf = (ctypes.c_float * (32 * E))()
+        dummy_out = (ctypes.c_int32 * 1)()
+
+        t0 = time.monotonic()
+        all_ids: list[int] = []
+        spans: dict[str, dict[str, int]] = {}
+        with self._lock:
+            self._cuda_lib.awzeal_cuda_slot_reset(slot)
+            for seg in segments:
+                tag = str(seg.get("tag") or f"seg_{len(spans)}")
+                txt = str(seg.get("text") or "")
+                toks = self._tokenize_raw(txt + "\n")
+                spans[tag] = {"start": len(all_ids), "len": len(toks)}
+                all_ids.extend(toks)
+            pos = 0
+            n_tot = len(all_ids)
+            while pos < n_tot:
+                cn = min(32, n_tot - pos)
+                cids = (ctypes.c_int32 * cn)(*all_ids[pos : pos + cn])
+                self.lib.bz_embed_ids(cids, cn, x_buf)
+                rc = self._cuda_lib.awzeal_cuda_slot_prefill(slot, x_buf, cn, pos, 0, dummy_out)
+                if rc <= -4:
+                    _note_cuda_rc("mux_seed.slot_prefill", rc, sticky=True)
+                if rc != 0:
+                    raise RuntimeError(f"mux_seed prefill failed rc={rc}")
+                _note_cuda_rc("mux_seed.slot_prefill", 0)
+                pos += cn
+        dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        sess = {"slot": slot, "pos": n_tot, "spans": spans, "branches": []}
+        self._mux_sessions[slot] = sess
+        return {"slot": slot, "global_tokens": n_tot, "spans": spans, "prefill_ms": dt_ms}
+
+    def mux_fork_slice_run(
+        self, src_slot: int, branches: list[dict[str, Any]], max_tokens: int = 64, copy_rec: bool = False
+    ) -> dict[str, Any]:
+        """Fork & slice ONLY relevant TurboQuant KV spans from src_slot into subagent slots, run ALL concurrently in Zeal Batch!"""
+        sess = self._mux_sessions.get(src_slot)
+        if not sess:
+            raise RuntimeError(f"slot {src_slot} not seeded (call /v1/mux/seed first)")
+        if not hasattr(self._cuda_lib, "awzeal_cuda_slot_fork_slice"):
+            raise RuntimeError("awzeal_cuda_slot_fork_slice unavailable")
+        avail = [s for s in range(self.num_slots) if s != src_slot]
+        if len(branches) > len(avail):
+            raise RuntimeError(f"requested {len(branches)} branches, only {len(avail)} subagent slots available")
+
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+        x_prefill = (ctypes.c_float * (128 * E))()
+        x_batch = (ctypes.c_float * (8 * E))()
+        ids_batch = (ctypes.c_int32 * 8)()
+        slots_u32 = (ctypes.c_uint32 * 8)()
+        pos_u32 = (ctypes.c_uint32 * 8)()
+        out_ids = (ctypes.c_int32 * 8)()
+        first_id = (ctypes.c_int32 * 1)()
+        piece_buf = ctypes.create_string_buffer(256)
+        h_buf = (ctypes.c_float * E)()
+        im_end_id = int(self.lib.bz_token_id(b"<|im_end|>"))
+        has_read_h = hasattr(self._cuda_lib, "awzeal_cuda_read_hidden")
+
+        def _maybe_fire_edit(req_d: dict[str, Any], row_idx: int, cur_tid: int) -> int:
+            if not has_read_h or self._edit_bank.count() == 0:
+                return cur_tid
+            cands = self._edit_bank.match_candidates(req_d["recent_ids"], self._piece_str, req_d["fired_edits"])
+            if not cands:
+                return cur_tid
+            with self._lock:
+                rc_h = int(self._cuda_lib.awzeal_cuda_read_hidden(row_idx, h_buf))
+            if rc_h <= -2:
+                _note_cuda_rc("mux_fork.read_hidden", rc_h, sticky=True)
+            if rc_h != 0:
+                return cur_tid
+            rec, _sim = self._edit_bank.best_match(cands, h_buf)
+            if rec is None:
+                return cur_tid
+            req_d["fired_edits"].add(rec["id"])
+            q_toks = list(rec["answer_ids"])
+            if rec.get("stop_after", True) and im_end_id >= 0:
+                q_toks.append(im_end_id)
+            if q_toks:
+                new_tid = int(q_toks.pop(0))
+                req_d["forced_queue"].extend(q_toks)
+                return new_tid
+            return cur_tid
+
+        t0 = time.monotonic()
+        active: list[dict[str, Any]] = []
+        with self._lock:
+            for idx, br in enumerate(branches):
+                dst_slot = avail[idx]
+                tags = list(br.get("tags") or [])
+                starts_l: list[int] = []
+                lens_l: list[int] = []
+                for tg in tags:
+                    sp = sess["spans"].get(tg)
+                    if sp and sp["len"] > 0:
+                        starts_l.append(sp["start"])
+                        lens_l.append(sp["len"])
+                ns = len(starts_l)
+                s_arr = (ctypes.c_uint32 * max(1, ns))(*starts_l) if ns else (ctypes.c_uint32 * 1)(0)
+                l_arr = (ctypes.c_uint32 * max(1, ns))(*lens_l) if ns else (ctypes.c_uint32 * 1)(0)
+                sliced_len = int(self._cuda_lib.awzeal_cuda_slot_fork_slice(
+                    src_slot, dst_slot, s_arr, l_arr, ns, 1 if copy_rec else 0
+                ))
+                if sliced_len <= -4:
+                    _note_cuda_rc("mux_fork.fork_slice", sliced_len, sticky=True)
+                if sliced_len < 0:
+                    raise RuntimeError(f"fork_slice failed rc={sliced_len}")
+                # Append ONLY the tiny subagent prompt onto the sliced KV using real special token IDs!
+                p_ids = self._chat_turn_ids(str(br.get("prompt", "")))
+                pos = sliced_len
+                i = 0
+                while i < len(p_ids):
+                    cn = min(32, len(p_ids) - i)
+                    cids = (ctypes.c_int32 * cn)(*p_ids[i : i + cn])
+                    self.lib.bz_embed_ids(cids, cn, x_prefill)
+                    want = 1 if (i + cn == len(p_ids)) else 0
+                    rc = self._cuda_lib.awzeal_cuda_slot_prefill(dst_slot, x_prefill, cn, pos, want, first_id)
+                    if rc <= -4:
+                        _note_cuda_rc("mux_fork.slot_prefill", rc, sticky=True)
+                    if rc != 0:
+                        raise RuntimeError(f"branch prefill failed rc={rc}")
+                    _note_cuda_rc("mux_fork.slot_prefill", 0)
+                    pos += cn
+                    i += cn
+                tid = int(first_id[0])
+                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                ch = piece_buf.raw[:n_b].decode("utf-8", errors="replace") if n_b > 0 else ""
+                active.append({
+                    "id": str(br.get("id") or f"agent_{idx}"),
+                    "slot": dst_slot,
+                    "tags": tags,
+                    "sliced_tokens": sliced_len,
+                    "prompt_tokens": len(p_ids),
+                    "pos": pos,
+                    "last_tok": tid,
+                    "chunks": [ch] if ch and tid not in self._eos_ids else [],
+                    "n_gen": 1 if tid not in self._eos_ids else 0,
+                    "done": tid in self._eos_ids,
+                })
+
+            t_dec0 = time.monotonic()
+            # Run ALL subagents concurrently in ONE Zeal Batch CUDA Graph per step!
+            for _ in range(max(0, max_tokens - 1)):
+                live = [a for a in active if not a["done"] and a["n_gen"] < max_tokens and a["pos"] < self.ctx]
+                if not live:
+                    break
+                B = len(live)
+                for b, a in enumerate(live):
+                    ids_batch[b] = a["last_tok"]
+                    slots_u32[b] = a["slot"]
+                    pos_u32[b] = a["pos"]
+                self.lib.bz_embed_ids(ids_batch, B, x_batch)
+                rc = self._cuda_lib.awzeal_cuda_batch_step(x_batch, slots_u32, pos_u32, B, out_ids)
+                if rc <= -2:
+                    _note_cuda_rc("mux_fork.batch_step", rc, sticky=True)
+                if rc != 0:
+                    raise RuntimeError(f"mux batch_step failed rc={rc}")
+                _note_cuda_rc("mux_fork.batch_step", 0)
+                for b, a in enumerate(live):
+                    tid = int(out_ids[b])
+                    a["pos"] += 1
+                    if tid in self._eos_ids:
+                        a["done"] = True
+                        continue
+                    n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                    ch = piece_buf.raw[:n_b].decode("utf-8", errors="replace") if n_b > 0 else ""
+                    a["chunks"].append(ch)
+                    a["last_tok"] = tid
+                    a["n_gen"] += 1
+            t_dec = max(1e-6, time.monotonic() - t_dec0)
+
+        tot_gen = sum(a["n_gen"] for a in active)
+        results = [
+            {
+                "id": a["id"],
+                "slot": a["slot"],
+                "tags": a["tags"],
+                "sliced_tokens": a["sliced_tokens"],
+                "global_tokens": sess["pos"],
+                "context_reduction_x": round(sess["pos"] / max(1, a["sliced_tokens"]), 2),
+                "output": "".join(a["chunks"]).strip(),
+                "completion_tokens": a["n_gen"],
+            }
+            for a in active
+        ]
+        sess["branches"] = results
+        return {
+            "src_slot": src_slot,
+            "global_tokens": sess["pos"],
+            "branches": results,
+            "agg_decode_tps": round(tot_gen / t_dec, 2),
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    def mux_join(self, src_slot: int, synthesis_prompt: str, max_tokens: int = 128) -> dict[str, Any]:
+        """Append all tracked subagent outputs onto src_slot's ALREADY-WARM KV cache (zero re-prefill!) and synthesize."""
+        sess = self._mux_sessions.get(src_slot)
+        if not sess:
+            raise RuntimeError(f"slot {src_slot} not seeded")
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+        x_prefill = (ctypes.c_float * (128 * E))()
+        x_one = (ctypes.c_float * E)()
+        id_one = (ctypes.c_int32 * 1)()
+        slot_one = (ctypes.c_uint32 * 1)(src_slot)
+        pos_one = (ctypes.c_uint32 * 1)(0)
+        out_one = (ctypes.c_int32 * 1)()
+        piece_buf = ctypes.create_string_buffer(256)
+
+        join_parts = [
+            f"<agent_result id=\"{b['id']}\" tags=\"{','.join(b['tags'])}\">{b['output']}</agent_result>"
+            for b in sess.get("branches", [])
+        ]
+        j_ids = self._chat_turn_ids("\n".join(join_parts) + f"\n{synthesis_prompt}")
+
+        t0 = time.monotonic()
+        chunks: list[str] = []
+        with self._lock:
+            pos = sess["pos"]
+            i = 0
+            while i < len(j_ids):
+                cn = min(32, len(j_ids) - i)
+                cids = (ctypes.c_int32 * cn)(*j_ids[i : i + cn])
+                self.lib.bz_embed_ids(cids, cn, x_prefill)
+                want = 1 if (i + cn == len(j_ids)) else 0
+                rc = self._cuda_lib.awzeal_cuda_slot_prefill(src_slot, x_prefill, cn, pos, want, out_one)
+                if rc <= -4:
+                    _note_cuda_rc("mux_join.slot_prefill", rc, sticky=True)
+                if rc != 0:
+                    raise RuntimeError(f"mux_join prefill failed rc={rc}")
+                _note_cuda_rc("mux_join.slot_prefill", 0)
+                pos += cn
+                i += cn
+            t_dec0 = time.monotonic()
+            tid = int(out_one[0])
+            n_gen = 0
+            while tid not in self._eos_ids and n_gen < max_tokens and pos < self.ctx:
+                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                if n_b > 0:
+                    chunks.append(piece_buf.raw[:n_b].decode("utf-8", errors="replace"))
+                n_gen += 1
+                if n_gen >= max_tokens:
+                    break
+                id_one[0] = tid
+                pos_one[0] = pos
+                self.lib.bz_embed_ids(id_one, 1, x_one)
+                rc = self._cuda_lib.awzeal_cuda_batch_step(x_one, slot_one, pos_one, 1, out_one)
+                if rc <= -2:
+                    _note_cuda_rc("mux_join.batch_step", rc, sticky=True)
+                if rc != 0:
+                    raise RuntimeError(f"mux_join decode failed rc={rc}")
+                _note_cuda_rc("mux_join.batch_step", 0)
+                tid = int(out_one[0])
+                pos += 1
+            t_dec = max(1e-6, time.monotonic() - t_dec0)
+            sess["pos"] = pos
+        return {
+            "src_slot": src_slot,
+            "reused_global_tokens": sess["pos"] - len(j_ids) - n_gen,
+            "appended_join_tokens": len(j_ids),
+            "completion_tokens": n_gen,
+            "decode_tps": round(n_gen / t_dec, 2),
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "synthesis": "".join(chunks).strip(),
+        }
+
+    def _start_batch_scheduler(self) -> None:
+        self._sched_cond = threading.Condition()
+        self._sched_pending: list[dict[str, Any]] = []
+        self._sched_thread = threading.Thread(target=self._batch_loop, daemon=True)
+        self._sched_thread.start()
+
+    def _batch_loop(self) -> None:
+        """vLLM-style iteration-level continuous batching loop over bucketed CUDA Graphs (B in {1,2,4,8})."""
+        # Probe n_embd once via a 1-token embed into a generous buffer (max E=8192)
+        probe_id = (ctypes.c_int32 * 1)(0)
+        probe_x = (ctypes.c_float * 8192)()
+        E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
+        if E <= 0:
+            return
+        max_b = min(8, self.num_slots)
+        in_use_slots: set[int] = set()
+        active: list[dict[str, Any]] = []
+        paused_prefill: list[dict[str, Any]] = []
+        x_prefill = (ctypes.c_float * (128 * E))()
+        x_batch = (ctypes.c_float * (8 * E))()
+        ids_batch = (ctypes.c_int32 * 8)()
+        slots_u32 = (ctypes.c_uint32 * 8)()
+        pos_u32 = (ctypes.c_uint32 * 8)()
+        out_ids = (ctypes.c_int32 * 8)()
+        first_id = (ctypes.c_int32 * 1)()
+        piece_buf = ctypes.create_string_buffer(256)
+        h_buf = (ctypes.c_float * E)()
+        im_end_id = int(self.lib.bz_token_id(b"<|im_end|>"))
+        think_end_id = int(self.lib.bz_token_id(b"</think>"))
+        think_close_tail: list[int] = []
+        if think_end_id >= 0:
+            if hasattr(self.lib, "bz_tokenize") and hasattr(self, "_tokenize_raw"):
+                try:
+                    with self._lock:
+                        nl1 = self._tokenize_raw("\n")
+                        nl2 = self._tokenize_raw("\n\n")
+                    think_close_tail = list(nl1) + [think_end_id] + list(nl2)
+                except Exception:
+                    think_close_tail = [think_end_id]
+            else:
+                think_close_tail = [think_end_id]
+        has_read_h = hasattr(self._cuda_lib, "awzeal_cuda_read_hidden")
+        has_sample_logits = hasattr(self._cuda_lib, "awzeal_cuda_sample_logits")
+        has_batch_zos = (
+            hasattr(self._cuda_lib, "awzeal_cuda_batch_step_sample_launch")
+            and hasattr(self._cuda_lib, "awzeal_cuda_batch_step_sample_sync")
+        )
+        samp_ctrl = _AwzealBatchSampleCtrl()
+        samp_out = ctypes.c_int32(0)
+
+        def _check_stop_seqs(req_d: dict[str, Any], ch: str) -> tuple[bool, str]:
+            stop_seqs = req_d["stop_seqs"]
+            if not stop_seqs:
+                return False, ch
+            acc = req_d["acc"]
+            max_s = req_d.get("_max_stop_len")
+            if max_s is None:
+                max_s = max((len(s) for s in stop_seqs), default=0)
+                req_d["_max_stop_len"] = max_s
+            win_start = max(0, len(acc) - len(ch) - max_s)
+            win = acc[win_start:]
+            for s in stop_seqs:
+                idx = win.find(s)
+                if idx >= 0:
+                    cut = (win_start + idx) - (len(acc) - len(ch))
+                    return True, (ch[:cut] if cut > 0 else "")
+            return False, ch
+
+        def _fill_sample_ctrl(reqs_list: list[dict[str, Any]]) -> int:
+            need_sample = 0
+            for b, req_d in enumerate(reqs_list):
+                if req_d["forced_queue"]:
+                    samp_ctrl.do_sample[b] = 0
+                    samp_ctrl.n_recent[b] = 0
+                    continue
+                temp = float(req_d.get("temperature") or 0.0)
+                rep_pen = float(req_d.get("repeat_penalty") if req_d.get("repeat_penalty") is not None else 1.0)
+                pres_pen = float(req_d.get("presence_penalty") or 0.0)
+                if temp <= 1e-5 and abs(rep_pen - 1.0) <= 1e-5 and abs(pres_pen) <= 1e-5:
+                    samp_ctrl.do_sample[b] = 0
+                    samp_ctrl.n_recent[b] = 0
+                    continue
+                need_sample = 1
+                samp_ctrl.do_sample[b] = 1
+                samp_ctrl.temperature[b] = temp
+                samp_ctrl.top_k[b] = int(req_d.get("top_k") or 0)
+                samp_ctrl.top_p[b] = float(req_d.get("top_p") if req_d.get("top_p") is not None else 0.95)
+                samp_ctrl.min_p[b] = float(req_d.get("min_p") or 0.0)
+                samp_ctrl.repeat_penalty[b] = rep_pen
+                samp_ctrl.presence_penalty[b] = pres_pen
+                samp_ctrl.seed[b] = (
+                    int(req_d.get("rng_seed") or 1)
+                    ^ ((int(req_d.get("n_gen") or 0) + 1) * 0x9E3779B97F4A7C15)
+                ) & 0xFFFFFFFFFFFFFFFF
+                if abs(rep_pen - 1.0) > 1e-5 or abs(pres_pen) > 1e-5:
+                    rec = req_d.get("recent_ids") or []
+                    n_rec = min(256, len(rec))
+                    samp_ctrl.n_recent[b] = n_rec
+                    if n_rec > 0:
+                        arr = array.array("i", rec[-n_rec:])
+                        buf_addr, _ = arr.buffer_info()
+                        ctypes.memmove(ctypes.addressof(samp_ctrl.recent_ids[b]), buf_addr, n_rec * 4)
+                else:
+                    samp_ctrl.n_recent[b] = 0
+            return need_sample
+
+        def _launch_batch_zos(reqs_list: list[dict[str, Any]]) -> int:
+            b_cnt = len(reqs_list)
+            for b, req_d in enumerate(reqs_list):
+                ids_batch[b] = req_d["last_tok"]
+                slots_u32[b] = req_d["slot"]
+                pos_u32[b] = req_d["pos"]
+            need_sample = _fill_sample_ctrl(reqs_list)
+            with self._lock:
+                self.lib.bz_embed_ids(ids_batch, b_cnt, x_batch)
+                rc_l = int(self._cuda_lib.awzeal_cuda_batch_step_sample_launch(
+                    x_batch, slots_u32, pos_u32, b_cnt,
+                    ctypes.byref(samp_ctrl) if need_sample else None,
+                    need_sample,
+                ))
+            _note_cuda_rc("batch_step", rc_l, sticky=(rc_l in (-2, -3, -4, -5, -6, -9) or rc_l <= -2))
+            return rc_l
+
+        def _sample_step_token(req_d: dict[str, Any], row_idx: int, argmax_tid: int) -> int:
+            if not has_sample_logits:
+                return argmax_tid
+            temp = float(req_d.get("temperature") or 0.0)
+            rep_pen = float(req_d.get("repeat_penalty") if req_d.get("repeat_penalty") is not None else 1.0)
+            pres_pen = float(req_d.get("presence_penalty") or 0.0)
+            if temp <= 1e-5 and abs(rep_pen - 1.0) <= 1e-5 and abs(pres_pen) <= 1e-5:
+                return argmax_tid
+            top_k = int(req_d.get("top_k") or 0)
+            top_p = float(req_d.get("top_p") if req_d.get("top_p") is not None else 0.95)
+            min_p = float(req_d.get("min_p") or 0.0)
+            rec = req_d.get("recent_ids") or []
+            n_rec = min(256, len(rec))
+            rec_ptr = (ctypes.c_int32 * n_rec)(*rec[-n_rec:]) if n_rec > 0 else None
+            step_seed = (
+                int(req_d.get("rng_seed") or 1)
+                ^ ((int(req_d.get("n_gen") or 0) + 1) * 0x9E3779B97F4A7C15)
+            ) & 0xFFFFFFFFFFFFFFFF
+            with self._lock:
+                rc_s = int(self._cuda_lib.awzeal_cuda_sample_logits(
+                    int(row_idx),
+                    ctypes.c_float(temp),
+                    ctypes.c_int32(top_k),
+                    ctypes.c_float(top_p),
+                    ctypes.c_float(min_p),
+                    ctypes.c_float(rep_pen),
+                    ctypes.c_float(pres_pen),
+                    rec_ptr,
+                    ctypes.c_uint32(n_rec),
+                    ctypes.c_uint64(step_seed),
+                    ctypes.byref(samp_out),
+                ))
+            if rc_s <= -2:
+                _note_cuda_rc("sample_logits", rc_s, sticky=True)
+            elif rc_s == 0:
+                _note_cuda_rc("sample_logits", 0)
+            return int(samp_out.value) if rc_s == 0 else argmax_tid
+
+        def _apply_reasoning_budget(req_d: dict[str, Any], tid: int) -> int:
+            if not req_d.get("in_think"):
+                return tid
+            if think_end_id >= 0 and tid == think_end_id:
+                req_d["in_think"] = False
+                return tid
+            if tid in self._eos_ids:
+                req_d["in_think"] = False
+                return tid
+            req_d["think_tokens"] = int(req_d.get("think_tokens") or 0) + 1
+            budget = int(req_d.get("reasoning_budget") or 0)
+            if budget > 0 and req_d["think_tokens"] >= budget and think_close_tail:
+                req_d["in_think"] = False
+                q_close = list(think_close_tail)
+                first_close = int(q_close.pop(0))
+                if q_close:
+                    req_d["forced_queue"].extend(q_close)
+                return first_close
+            return tid
+
+        def _release_req_slot(req_d: dict[str, Any], commit_cache: bool = False) -> None:
+            sid = req_d.get("slot")
+            if sid is not None:
+                sid_i = int(sid)
+                with self._slot_cache_lock:
+                    ev_toks = req_d.get("eval_tokens")
+                    if commit_cache and isinstance(ev_toks, list) and ev_toks:
+                        self._slot_cached_ids[sid_i] = ev_toks
+                    else:
+                        self._slot_cached_ids[sid_i] = []
+                in_use_slots.discard(sid_i)
+            done_ev = req_d.get("done_event")
+            if done_ev is not None:
+                done_ev.set()
+
+        def _notify_preempt(paused_bg: int, prefill_preempt: bool = False) -> None:
+            cb = getattr(self, "_on_bg_preempt", None)
+            if cb is not None:
+                try:
+                    cb(paused_bg_slots=paused_bg, prefill_preempt=prefill_preempt)
+                except Exception:
+                    pass
+
+        def _check_req_abort(req_d: dict[str, Any], now_ts: float) -> str | None:
+            if req_d.get("cancel"):
+                return str(req_d.get("abort_reason") or "cancelled")
+            cc = req_d.get("cancel_check")
+            if cc is not None and (now_ts - float(req_d.get("_last_cc_ts") or 0.0)) >= 0.2:
+                req_d["_last_cc_ts"] = now_ts
+                try:
+                    if cc():
+                        req_d["cancel"] = True
+                        return "client_disconnected"
+                except Exception:
+                    pass
+            max_age = req_d.get("max_slot_age_s")
+            if max_age is None:
+                max_age = getattr(self, "max_slot_age_s", 600.0)
+            max_age_f = float(max_age or 0.0)
+            if max_age_f > 0.0:
+                created_at = float(req_d.get("created_at") or now_ts)
+                if (now_ts - created_at) >= max_age_f:
+                    req_d["cancel"] = True
+                    return "max_age"
+            return None
+
+        def _evict_req(req_d: dict[str, Any], reason: str, now_ts: float, commit_cache: bool = False) -> None:
+            sid = req_d.get("slot")
+            if reason == "max_age":
+                max_age_f = float(req_d.get("max_slot_age_s") or getattr(self, "max_slot_age_s", 600.0) or 600.0)
+                req_d["q"].put(("err", TimeoutError(f"slot max age exceeded ({max_age_f:.1f}s)")))
+            else:
+                req_d["q"].put(("done", None))
+            _release_req_slot(req_d, commit_cache=commit_cache)
+            if reason in ("client_disconnected", "max_age"):
+                cb = getattr(self, "_on_slot_reaped", None)
+                if cb is not None:
+                    try:
+                        age_s = max(0.0, now_ts - float(req_d.get("created_at") or now_ts))
+                        cb(slot_id=sid, reason=reason, age_s=age_s)
+                    except Exception:
+                        pass
+
+        def _has_pending_interactive() -> bool:
+            with self._sched_cond:
+                return any(r.get("is_interactive") and not r.get("cancel") for r in self._sched_pending)
+
+        def _maybe_fire_edit(req_d: dict[str, Any], row_idx: int, cur_tid: int) -> int:
+            if not has_read_h or self._edit_bank.count() == 0:
+                return cur_tid
+            cands = self._edit_bank.match_candidates(req_d["recent_ids"], self._piece_str, req_d["fired_edits"])
+            if not cands:
+                return cur_tid
+            with self._lock:
+                rc_h = int(self._cuda_lib.awzeal_cuda_read_hidden(row_idx, h_buf))
+            if rc_h <= -2:
+                _note_cuda_rc("mux_fork.read_hidden", rc_h, sticky=True)
+            if rc_h != 0:
+                return cur_tid
+            rec, _sim = self._edit_bank.best_match(cands, h_buf)
+            if rec is None:
+                return cur_tid
+            req_d["fired_edits"].add(rec["id"])
+            q_toks = list(rec["answer_ids"])
+            if rec.get("stop_after", True) and im_end_id >= 0:
+                q_toks.append(im_end_id)
+            if q_toks:
+                new_tid = int(q_toks.pop(0))
+                req_d["forced_queue"].extend(q_toks)
+                return new_tid
+            return cur_tid
+
+        while not self._stop:
+            preempt_on = bool(getattr(self, "interactive_preempt", True))
+            with self._sched_cond:
+                while not self._stop and not active and not paused_prefill and not self._sched_pending:
+                    self._sched_cond.wait(timeout=0.05)
+                if self._stop:
+                    break
+                has_inter_active_or_pending = (
+                    any(r.get("is_interactive") and not r.get("cancel") for r in active)
+                    or any(r.get("is_interactive") and not r.get("cancel") for r in self._sched_pending)
+                )
+                new_reqs: list[dict[str, Any]] = []
+                # Resume paused background prefills only when no interactive request is active or pending
+                if paused_prefill and not (preempt_on and has_inter_active_or_pending):
+                    new_reqs.extend(paused_prefill)
+                    paused_prefill.clear()
+
+                now_loop = time.monotonic()
+                remaining_pending: list[dict[str, Any]] = []
+                for req in self._sched_pending:
+                    abort_reason = _check_req_abort(req, now_loop)
+                    if abort_reason is not None:
+                        _evict_req(req, abort_reason, now_loop, commit_cache=False)
+                        continue
+                    if preempt_on and has_inter_active_or_pending and not req.get("is_interactive"):
+                        remaining_pending.append(req)
+                        continue
+                    aslot = req.get("assigned_slot")
+                    if aslot is not None:
+                        aslot_i = int(aslot)
+                        if 0 <= aslot_i < max_b and aslot_i not in in_use_slots:
+                            req["slot"] = aslot_i
+                            in_use_slots.add(aslot_i)
+                            new_reqs.append(req)
+                            continue
+                        remaining_pending.append(req)
+                    else:
+                        free_s = next((s for s in range(max_b) if s not in in_use_slots), None)
+                        if free_s is not None:
+                            req["slot"] = free_s
+                            in_use_slots.add(free_s)
+                            new_reqs.append(req)
+                            continue
+                        remaining_pending.append(req)
+                self._sched_pending = remaining_pending
+
+            # 1. Prefill newly admitted or resumed requests (chunked <= 128 tokens, DeltaNet-safe KV reuse + chunk preemption)
+            preempted_this_pass = False
+            for r_idx, req in enumerate(new_reqs):
+                if preempted_this_pass:
+                    if not req.get("is_interactive"):
+                        paused_prefill.append(req)
+                    else:
+                        with self._sched_cond:
+                            self._sched_pending.insert(0, req)
+                            in_use_slots.discard(int(req["slot"]))
+                    continue
+                slot = req["slot"]
+                now_pre = time.monotonic()
+                abort_reason = _check_req_abort(req, now_pre)
+                if abort_reason is not None:
+                    _evict_req(req, abort_reason, now_pre, commit_cache=False)
+                    continue
+                pids = req.get("prompt_ids")
+                pembds = req.get("prompt_embds")
+                pthw = req.get("pos_thw")
+                rope_delta = int(req.get("rope_delta") or 0)
+                n_p = int(req["n_prompt"])
+
+                if "prefill_pos" in req:
+                    # Resuming a chunk-preempted background prefill — GPU KV+SSM [0..pos-1] is intact!
+                    pos = int(req["prefill_pos"])
+                    reuse_len = int(req.get("cached_tokens") or 0)
+                    t0 = float(req.get("prefill_t0") or time.monotonic())
+                else:
+                    t0 = time.monotonic()
+                    req["prefill_t0"] = t0
+                    # Exact-tail KV + Gated DeltaNet prefix continuation:
+                    # 48/64 layers are recurrent DeltaNet SSM; continuation is 100% bit-exact iff
+                    # the new prompt strictly extends the exact token sequence already evaluated in `slot`.
+                    reuse_len = 0
+                    with self._slot_cache_lock:
+                        cached = self._slot_cached_ids.get(slot)
+                        if (
+                            pembds is None
+                            and rope_delta == 0
+                            and pids
+                            and cached
+                            and n_p > len(cached)
+                            and pids[: len(cached)] == cached
+                        ):
+                            reuse_len = len(cached)
+                        # Fail-closed: invalidate cache before mutating GPU KV/SSM state
+                        self._slot_cached_ids[slot] = []
+                        self._slot_last_reused[slot] = reuse_len
+
+                    req["cached_tokens"] = reuse_len
+                    if reuse_len == 0:
+                        with self._lock:
+                            self._cuda_lib.awzeal_cuda_slot_reset(slot)
+                    pos = reuse_len
+
+                last_cn = 1
+                paused_mid = False
+                while pos < n_p:
+                    now_chk = time.monotonic()
+                    abort_reason = _check_req_abort(req, now_chk)
+                    if abort_reason is not None:
+                        _evict_req(req, abort_reason, now_chk, commit_cache=False)
+                        slot = -1
+                        break
+                    # Preempt background prefill between 128-token chunks if an interactive request arrives!
+                    if preempt_on and not req.get("is_interactive") and _has_pending_interactive():
+                        req["prefill_pos"] = pos
+                        paused_prefill.append(req)
+                        paused_mid = True
+                        preempted_this_pass = True
+                        bg_paused_cnt = len(paused_prefill) + sum(1 for r in active if not r.get("is_interactive"))
+                        _notify_preempt(paused_bg=bg_paused_cnt, prefill_preempt=True)
+                        break
+                    cn = min(128, n_p - pos)
+                    last_cn = cn
+                    want = 1 if (pos + cn == n_p) else 0
+                    if pembds is not None:
+                        x_slice = pembds[pos : pos + cn]
+                        thw_slice = pthw[pos : pos + cn]
+                        with self._lock:
+                            rc = self._cuda_lib.awzeal_cuda_slot_prefill_ex(
+                                slot,
+                                x_slice.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                thw_slice.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                                cn, pos, rope_delta, want, first_id,
+                            )
+                    else:
+                        chunk_ids = (ctypes.c_int32 * cn)(*pids[pos : pos + cn])
+                        with self._lock:
+                            self.lib.bz_embed_ids(chunk_ids, cn, x_prefill)
+                            rc = self._cuda_lib.awzeal_cuda_slot_prefill(slot, x_prefill, cn, pos, want, first_id)
+                    _note_cuda_rc("slot_prefill", rc, sticky=(rc <= -4))
+                    if rc != 0:
+                        req["q"].put(("err", RuntimeError(f"slot_prefill rc={rc}")))
+                        _release_req_slot(req, commit_cache=False)
+                        slot = -1
+                        break
+                    pos += cn
+                if slot < 0 or paused_mid:
+                    continue
+                req.pop("prefill_pos", None)
+                req["eval_tokens"] = list(pids) if (pembds is None and rope_delta == 0 and pids) else None
+                req["cached_tokens"] = reuse_len
+                req["t_prefill"] = max(1e-6, time.monotonic() - t0)
+                req["t_dec0"] = time.monotonic()
+                req["pos"] = n_p
+                req["recent_ids"] = list(pids[-256:]) if pids else []
+                req["fired_edits"] = set()
+                req["forced_queue"] = []
+                req["think_tokens"] = 0
+                req["n_gen"] = 0
+                req["utf8_dec"] = codecs.getincrementaldecoder("utf-8")("replace")
+                tid = _sample_step_token(req, 0, int(first_id[0]))
+                tid = _maybe_fire_edit(req, last_cn - 1, tid)
+                tid = _apply_reasoning_budget(req, tid)
+                if tid in self._eos_ids or req["max_tokens"] <= 0:
+                    req["q"].put(("done", None))
+                    _release_req_slot(req, commit_cache=True)
+                    continue
+                req["recent_ids"].append(tid)
+                if len(req["recent_ids"]) > 256:
+                    del req["recent_ids"][:-256]
+                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                req["n_gen"] = 1
+                req["acc"] = ch
+                req["last_tok"] = tid
+                hit_stop, ch_out = _check_stop_seqs(req, ch)
+                if hit_stop or req["n_gen"] >= req["max_tokens"]:
+                    if ch_out:
+                        req["q"].put(("tok", (ch_out, n_p, 1, req["t_prefill"], max(1e-6, time.monotonic() - req["t_dec0"]))))
+                    req["q"].put(("done", None))
+                    _release_req_slot(req, commit_cache=True)
+                    continue
+                if ch:
+                    req["q"].put(("tok", (ch, n_p, 1, req["t_prefill"], max(1e-6, time.monotonic() - req["t_dec0"]))))
+                active.append(req)
+
+            # Prune cancelled, disconnected, or max-age-exceeded requests from BOTH active and paused_prefill
+            now_prune = time.monotonic()
+            if paused_prefill:
+                kept_pp: list[dict[str, Any]] = []
+                for req in paused_prefill:
+                    abort_reason = _check_req_abort(req, now_prune)
+                    if abort_reason is not None:
+                        _evict_req(req, abort_reason, now_prune, commit_cache=False)
+                    else:
+                        kept_pp.append(req)
+                paused_prefill = kept_pp
+
+            if active:
+                kept: list[dict[str, Any]] = []
+                for req in active:
+                    abort_reason = _check_req_abort(req, now_prune)
+                    if abort_reason is not None:
+                        _evict_req(req, abort_reason, now_prune, commit_cache=(abort_reason == "cancelled"))
+                    else:
+                        kept.append(req)
+                active = kept
+            if not active:
+                continue
+
+            # If a pending interactive request arrived while we had background active, loop immediately to admit it first!
+            if preempt_on and not any(r.get("is_interactive") for r in active) and _has_pending_interactive():
+                continue
+
+            # 2. ONE bucketed CUDA Graph step — exclusive interactive stepping when interactive_preempt is ON!
+            interactive_active = [r for r in active if r.get("is_interactive")]
+            if preempt_on and interactive_active:
+                step_reqs = interactive_active
+                paused_bg_active = [r for r in active if not r.get("is_interactive")]
+                n_paused_bg = len(paused_bg_active) + len(paused_prefill)
+                if n_paused_bg > 0:
+                    _notify_preempt(paused_bg=n_paused_bg, prefill_preempt=False)
+            else:
+                step_reqs = active
+                paused_bg_active = []
+
+            # 2. DeepInfer-derived Batched Target-Sampling CUDA Graphs + Zero-Overhead Async Scheduling (ZOS)
+            if has_batch_zos:
+                rc_launch = _launch_batch_zos(step_reqs)
+                if rc_launch != 0:
+                    for req in step_reqs:
+                        req["q"].put(("err", RuntimeError(f"batch_step_launch rc={rc_launch}")))
+                        _release_req_slot(req, commit_cache=False)
+                    active = paused_bg_active
+                    continue
+
+                cur_reqs = step_reqs
+                while True:
+                    B_cur = len(cur_reqs)
+                    # Wait on step_done_ev WITHOUT holding self._lock so concurrent HTTP/tokenize/status
+                    # threads never starve while GPU executes the 15-18ms forward+sample graph!
+                    rc_sync = int(self._cuda_lib.awzeal_cuda_batch_step_sample_sync(B_cur, out_ids))
+                    _note_cuda_rc("batch_step", rc_sync, sticky=(rc_sync <= -2))
+                    if rc_sync != 0:
+                        for req in cur_reqs:
+                            req["q"].put(("err", RuntimeError(f"batch_step_sync rc={rc_sync}")))
+                            _release_req_slot(req, commit_cache=False)
+                        active = paused_bg_active
+                        break
+
+                    now = time.monotonic()
+                    has_edits = self._edit_bank.count() > 0
+                    step_decisions: list[tuple[dict[str, Any], int, int, bool, bool]] = []
+                    cand_next: list[dict[str, Any]] = []
+                    any_stop_seqs = False
+                    for b, req in enumerate(cur_reqs):
+                        if req.get("eval_tokens") is not None:
+                            req["eval_tokens"].append(int(req["last_tok"]))
+                        if req["forced_queue"]:
+                            tid = int(req["forced_queue"].pop(0))
+                        else:
+                            tid = int(out_ids[b])
+                            if has_edits:
+                                tid = _maybe_fire_edit(req, b, tid)
+                            tid = _apply_reasoning_budget(req, tid)
+                        next_pos = req["pos"] + 1
+                        eos_or_ctx = (tid in self._eos_ids) or (next_pos >= self.ctx)
+                        next_ngen = req["n_gen"] + 1
+                        hit_max = (not eos_or_ctx) and (next_ngen >= req["max_tokens"])
+                        if req["stop_seqs"]:
+                            any_stop_seqs = True
+                        step_decisions.append((req, tid, next_ngen, eos_or_ctx, hit_max))
+                        if not eos_or_ctx and not hit_max and not req.get("cancel"):
+                            cand_next.append(req)
+
+                    # Decide whether we can overlap step(N+1) GPU execution with step(N) CPU post-processing:
+                    # Safe iff no pending arrivals/prefills, no active edits, no stop_seqs, no mux sessions,
+                    # and preemption ownership is unchanged.
+                    can_overlap = (
+                        bool(cand_next)
+                        and not self._stop
+                        and not has_edits
+                        and not any_stop_seqs
+                        and not paused_prefill
+                        and not self._sched_pending
+                        and not self._mux_sessions
+                        and (not paused_bg_active or any(r.get("is_interactive") for r in cand_next))
+                    )
+
+                    next_reqs_launched: list[dict[str, Any]] = []
+                    launch_failed_ids: set[int] = set()
+                    if can_overlap:
+                        # Fast <5us state advance for continuing lanes before launching step(N+1) on GPU
+                        for req, tid, next_ngen, eos_or_ctx, hit_max in step_decisions:
+                            if not eos_or_ctx and not hit_max and not req.get("cancel"):
+                                req["pos"] += 1
+                                req["n_gen"] = next_ngen
+                                req["last_tok"] = tid
+                                req["recent_ids"].append(tid)
+                                if len(req["recent_ids"]) > 256:
+                                    del req["recent_ids"][:-256]
+                        rc_next = _launch_batch_zos(cand_next)
+                        if rc_next == 0:
+                            next_reqs_launched = cand_next
+                            if paused_bg_active:
+                                _notify_preempt(paused_bg=len(paused_bg_active) + len(paused_prefill), prefill_preempt=False)
+                        else:
+                            can_overlap = False
+                            for req in cand_next:
+                                launch_failed_ids.add(id(req))
+                                req["q"].put(("err", RuntimeError(f"batch_step_launch rc={rc_next}")))
+                                _release_req_slot(req, commit_cache=False)
+
+                    # CPU post-processing for step(N) — runs 100% IN PARALLEL while GPU executes step(N+1)!
+                    still_stepped: list[dict[str, Any]] = []
+                    launched_ids = {id(r) for r in next_reqs_launched}
+                    for req, tid, next_ngen, eos_or_ctx, hit_max in step_decisions:
+                        if id(req) in launch_failed_ids:
+                            continue
+                        if eos_or_ctx:
+                            req["pos"] += 1
+                            tail_ch = req["utf8_dec"].decode(b"", final=True)
+                            if tail_ch:
+                                req["q"].put(("tok", (tail_ch, req["n_prompt"], req["n_gen"], req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                            req["q"].put(("done", None))
+                            _release_req_slot(req, commit_cache=True)
+                            continue
+
+                        in_next = id(req) in launched_ids
+                        if not in_next and not can_overlap:
+                            # Advance state now if not already advanced above
+                            if req["n_gen"] < next_ngen:
+                                req["pos"] += 1
+                                req["n_gen"] = next_ngen
+                                req["last_tok"] = tid
+                                req["recent_ids"].append(tid)
+                                if len(req["recent_ids"]) > 256:
+                                    del req["recent_ids"][:-256]
+                        elif not in_next and can_overlap:
+                            # Lane finished on hit_max or cancel while siblings overlapped
+                            req["pos"] += 1
+                            req["n_gen"] = next_ngen
+                            req["last_tok"] = tid
+
+                        n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                        ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                        req["acc"] += ch
+                        hit_stop, ch_out = _check_stop_seqs(req, ch)
+                        if hit_stop:
+                            if ch_out:
+                                req["q"].put(("tok", (ch_out, req["n_prompt"], next_ngen, req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                            req["q"].put(("done", None))
+                            _release_req_slot(req, commit_cache=True)
+                            continue
+                        if ch:
+                            req["q"].put(("tok", (ch, req["n_prompt"], next_ngen, req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                        if hit_max:
+                            req["q"].put(("done", None))
+                            _release_req_slot(req, commit_cache=True)
+                        elif req.get("cancel"):
+                            req["q"].put(("done", None))
+                            _release_req_slot(req, commit_cache=True)
+                        elif not in_next:
+                            still_stepped.append(req)
+
+                    if next_reqs_launched:
+                        # Non-destructive disconnect/max-age probe overlapped while GPU runs step(N+1);
+                        # flagged requests drain cleanly right after step(N+1) sync!
+                        now_probe = time.monotonic()
+                        for req in next_reqs_launched:
+                            _check_req_abort(req, now_probe)
+                        cur_reqs = next_reqs_launched
+                        continue
+
+                    active = still_stepped + paused_bg_active
+                    break
+                continue
+
+            # Legacy fallback path (when older libawzeal_cuda.so lacks ZOS/batched graph sampling)
+            B = len(step_reqs)
+            for b, req in enumerate(step_reqs):
+                ids_batch[b] = req["last_tok"]
+                slots_u32[b] = req["slot"]
+                pos_u32[b] = req["pos"]
+            with self._lock:
+                self.lib.bz_embed_ids(ids_batch, B, x_batch)
+                rc = self._cuda_lib.awzeal_cuda_batch_step(x_batch, slots_u32, pos_u32, B, out_ids)
+            _note_cuda_rc("batch_step", rc, sticky=(rc in (-2, -3, -4, -5) or rc <= -2))
+            if rc != 0:
+                for req in step_reqs:
+                    req["q"].put(("err", RuntimeError(f"batch_step rc={rc}")))
+                    _release_req_slot(req, commit_cache=False)
+                active = paused_bg_active
+                continue
+
+            now = time.monotonic()
+            still_stepped = []
+            for b, req in enumerate(step_reqs):
+                if req.get("eval_tokens") is not None:
+                    req["eval_tokens"].append(int(req["last_tok"]))
+                if req["forced_queue"]:
+                    tid = int(req["forced_queue"].pop(0))
+                else:
+                    tid = _sample_step_token(req, b, int(out_ids[b]))
+                    tid = _maybe_fire_edit(req, b, tid)
+                    tid = _apply_reasoning_budget(req, tid)
+                req["pos"] += 1
+                if tid in self._eos_ids or req["pos"] >= self.ctx:
+                    tail_ch = req["utf8_dec"].decode(b"", final=True)
+                    if tail_ch:
+                        req["q"].put(("tok", (tail_ch, req["n_prompt"], req["n_gen"], req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                    req["q"].put(("done", None))
+                    _release_req_slot(req, commit_cache=True)
+                    continue
+                req["recent_ids"].append(tid)
+                if len(req["recent_ids"]) > 256:
+                    del req["recent_ids"][:-256]
+                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
+                ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                req["n_gen"] += 1
+                req["acc"] += ch
+                req["last_tok"] = tid
+                hit_stop, ch_out = _check_stop_seqs(req, ch)
+                if hit_stop:
+                    if ch_out:
+                        req["q"].put(("tok", (ch_out, req["n_prompt"], req["n_gen"], req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                    req["q"].put(("done", None))
+                    _release_req_slot(req, commit_cache=True)
+                    continue
+                if ch:
+                    req["q"].put(("tok", (ch, req["n_prompt"], req["n_gen"], req["t_prefill"], max(1e-6, now - req["t_dec0"]))))
+                if req["n_gen"] >= req["max_tokens"]:
+                    req["q"].put(("done", None))
+                    _release_req_slot(req, commit_cache=True)
+                else:
+                    still_stepped.append(req)
+            active = still_stepped + paused_bg_active
+
+    def cuda_stats(self) -> dict[str, int]:
+        if not self._cuda_lib:
+            return {"gpu_permille": 0}
+        u, mb, calls = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+        self._cuda_lib.awzeal_cuda_stats(ctypes.byref(u), ctypes.byref(mb), ctypes.byref(calls))
+        return {"gpu_permille": self.gpu_permille, "tensors_cached": u.value, "vram_weights_mb": mb.value, "gpu_matmuls": calls.value}
+
+    def _worker_loop(self, tid: int) -> None:
+        while not self._stop:
+            self.lib.bz_worker(tid)
+
+    def _format_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        think: bool = False,
+    ) -> str:
+        """Render native Bonsai 2.5 / Qwen3.5 chat prompt string (for inspection & legacy paths)."""
+        segs = _build_chat_segments(messages, think=think, tools=tools, tool_choice=tool_choice)
+        return "".join(val for _kind, val in segs)
+
+    def draft_step(self, ids: list[int], k: int = 4, reset: bool = False, restore_pos: int | None = None) -> list[int]:
+        """Fast draft-model stepper: advances KV/DeltaNet on `ids`, checkpoints, and emits `k` draft token IDs."""
+        with self._lock:
+            if reset:
+                self.lib.bz_reset()
+                self._draft_pos = 0
+            elif restore_pos is not None:
+                if self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_rec_restore"):
+                    self._cuda_lib.awzeal_cuda_rec_restore()
+                self._draft_pos = restore_pos
+            pos = self._draft_pos
+            if ids:
+                n = len(ids)
+                arr = (ctypes.c_int32 * n)(*ids)
+                i = 0
+                last_out = (ctypes.c_int32 * 1)()
+                while i < n:
+                    cn = min(32, n - i)
+                    if i + cn == n and hasattr(self.lib, "bz_eval_batch_argmax"):
+                        out_arr = (ctypes.c_int32 * cn)()
+                        self.lib.bz_eval_batch_argmax(
+                            ctypes.cast(ctypes.byref(arr, i * 4), ctypes.POINTER(ctypes.c_int32)), cn, pos, out_arr
+                        )
+                        last_out[0] = out_arr[cn - 1]
+                    else:
+                        self.lib.bz_eval(
+                            ctypes.cast(ctypes.byref(arr, i * 4), ctypes.POINTER(ctypes.c_int32)), cn, pos, 0
+                        )
+                    pos += cn
+                    i += cn
+                self._draft_pos = pos
+                if self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_rec_checkpoint"):
+                    self._cuda_lib.awzeal_cuda_rec_checkpoint()
+                draft: list[int] = [int(last_out[0])]
+                cur = (ctypes.c_int32 * 1)()
+                out1 = (ctypes.c_int32 * 1)()
+                for _ in range(max(0, k - 1)):
+                    if draft[-1] in self._eos_ids or pos >= self.ctx:
+                        break
+                    cur[0] = draft[-1]
+                    self.lib.bz_eval_batch_argmax(cur, 1, pos, out1)
+                    pos += 1
+                    draft.append(int(out1[0]))
+                return draft
+            return []
+
+    def _generate_speculative(
+        self,
+        prompt: bytes,
+        max_tokens: int,
+        think: bool,
+        stop_seqs: list[str],
+        prompt_ids_override: list[int] | None = None,
+    ):
+        """Lossless 4B-drafts-27B speculative decoding using bz_eval_batch_argmax + D2D DeltaNet checkpoint/restore."""
+        import urllib.request
+        buf = ctypes.create_string_buffer(256)
+        t_prefill0 = time.monotonic()
+        if prompt_ids_override:
+            prompt_ids = list(prompt_ids_override)
+            n_prompt = len(prompt_ids)
+            if n_prompt >= self.ctx:
+                raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
+            ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+        else:
+            id_cap = min(self.ctx, 16384)
+            ids_buf = (ctypes.c_int32 * id_cap)()
+            n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
+            if n_prompt <= 0:
+                raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+            prompt_ids = [int(ids_buf[i]) for i in range(n_prompt)]
+
+        # Prefill target (all prompt tokens except last; keep last token to kick off verify)
+        pos = 0
+        while pos < n_prompt - 1:
+            cn = min(32, (n_prompt - 1) - pos)
+            self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), cn, pos, 0)
+            pos += cn
+        cur_tok = prompt_ids[-1]
+        t_prefill = max(1e-6, time.monotonic() - t_prefill0)
+
+        # Prefill draft server + get first K draft tokens
+        def _call_draft(payload: dict[str, Any]) -> list[int]:
+            req = urllib.request.Request(
+                f"{self.draft_url.rstrip('/')}/v1/draft_step",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            return json.loads(urllib.request.urlopen(req, timeout=30).read().decode())["draft_ids"]
+
+        draft_ids = _call_draft({"reset": True, "ids": prompt_ids, "k": self.draft_k})
+        n_gen = 0
+        t_dec0 = time.monotonic()
+        acc_text = ""
+        k_buf = (ctypes.c_int32 * 32)()
+        out_buf = (ctypes.c_int32 * 32)()
+        self._last_spec_stats = {"proposed": 0, "accepted": 0, "steps": 0}
+
+        while n_gen < max_tokens and pos < self.ctx - 1:
+            # Checkpoint target DeltaNet state (<0.04 ms D2D)
+            if self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_rec_checkpoint"):
+                self._cuda_lib.awzeal_cuda_rec_checkpoint()
+            batch = [cur_tok] + draft_ids[: min(self.draft_k, max(0, max_tokens - n_gen - 1))]
+            T = len(batch)
+            for i, tid in enumerate(batch):
+                k_buf[i] = tid
+            rc = int(self.lib.bz_eval_batch_argmax(k_buf, T, pos, out_buf))
+            if rc < 0:
+                raise RuntimeError(f"bz_eval_batch_argmax failed rc={rc}")
+            target_next = [int(out_buf[i]) for i in range(T)]
+
+            # Count accepted draft tokens (exact greedy match)
+            n_acc = 0
+            for i in range(T - 1):
+                if target_next[i] == batch[i + 1]:
+                    n_acc += 1
+                else:
+                    break
+            self._last_spec_stats["proposed"] += (T - 1)
+            self._last_spec_stats["accepted"] += n_acc
+            self._last_spec_stats["steps"] += 1
+
+            # Emitted tokens are target_next[0..n_acc] (always >= 1 token!)
+            emitted = target_next[: n_acc + 1]
+            # If partial rejection, restore target DeltaNet checkpoint and replay only [cur_tok] + draft[:n_acc]
+            if n_acc < T - 1:
+                if self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_rec_restore"):
+                    self._cuda_lib.awzeal_cuda_rec_restore()
+                replay = batch[: n_acc + 1]
+                for i, tid in enumerate(replay):
+                    k_buf[i] = tid
+                self.lib.bz_eval(k_buf, len(replay), pos, 0)
+            pos += (n_acc + 1)
+
+            hit_stop = False
+            for tid in emitted:
+                if tid in self._eos_ids or n_gen >= max_tokens:
+                    hit_stop = True
+                    break
+                n = int(self.lib.bz_piece(tid, buf, 256))
+                chunk = buf.raw[:n].decode("utf-8", errors="replace") if n > 0 else ""
+                n_gen += 1
+                acc_text += chunk
+                for s in stop_seqs:
+                    if s in acc_text:
+                        cut = acc_text.index(s) - (len(acc_text) - len(chunk))
+                        if cut > 0:
+                            yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                        hit_stop = True
+                        break
+                if hit_stop:
+                    break
+                if chunk:
+                    yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+            if hit_stop:
+                break
+
+            cur_tok = emitted[-1]
+            # Sync draft model to exact accepted prefix + bonus token
+            draft_ids = _call_draft({
+                "reset": False,
+                "restore_pos": pos - len(emitted),
+                "ids": emitted,
+                "k": self.draft_k,
+            })
+
+    def generate_stream(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        think: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        stop: list[str] | None = None,
+        seed: int | None = None,
+        slot_id: int | None = None,
+        prompt_ids_override: list[int] | None = None,
+        is_interactive: bool = False,
+        cancel_check: Any = None,
+        max_slot_age_s: float | None = None,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        reasoning_budget: int = 0,
+        reasoning_effort: str | None = None,
+    ):
+        has_images = _messages_have_images(messages)
+        buf = ctypes.create_string_buffer(256)
+        stop_seqs = [s for s in (stop or []) if s]
+        rng_seed = int(seed) if seed is not None else (int(time.time_ns()) & 0xFFFFFFFFFFFFFFFF)
+        if has_images:
+            if not getattr(self, "_batch_ready", False):
+                raise ValueError("multimodal vision requires CUDA batch engine")
+            all_emb, all_thw, rope_delta, n_prompt = self._build_multimodal_prefill(
+                messages, think=think, tools=tools, tool_choice=tool_choice
+            )
+            req_q: queue.Queue = queue.Queue()
+            done_ev = threading.Event()
+            req_obj = {
+                "prompt_embds": all_emb,
+                "pos_thw": all_thw,
+                "rope_delta": rope_delta,
+                "n_prompt": n_prompt,
+                "max_tokens": max_tokens,
+                "stop_seqs": stop_seqs,
+                "q": req_q,
+                "cancel": False,
+                "assigned_slot": slot_id,
+                "done_event": done_ev,
+                "is_interactive": bool(is_interactive),
+                "created_at": time.monotonic(),
+                "cancel_check": cancel_check,
+                "max_slot_age_s": max_slot_age_s,
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "min_p": float(min_p),
+                "repeat_penalty": float(repeat_penalty),
+                "presence_penalty": float(presence_penalty),
+                "rng_seed": rng_seed,
+                "in_think": bool(think),
+                "reasoning_budget": int(reasoning_budget or 0),
+            }
+            with self._sched_cond:
+                self._sched_pending.append(req_obj)
+                self._sched_cond.notify()
+            try:
+                while True:
+                    try:
+                        kind, payload = req_q.get(timeout=0.25)
+                    except queue.Empty:
+                        if cancel_check is not None:
+                            try:
+                                if cancel_check():
+                                    req_obj["abort_reason"] = "client_disconnected"
+                                    req_obj["cancel"] = True
+                                    with self._sched_cond:
+                                        self._sched_cond.notify()
+                                    return
+                            except Exception:
+                                pass
+                        continue
+                    if kind == "tok":
+                        yield payload
+                    elif kind == "err":
+                        raise payload
+                    else:
+                        return
+            finally:
+                req_obj["cancel"] = True
+                with self._sched_cond:
+                    self._sched_cond.notify()
+                done_ev.wait(timeout=5.0)
+
+        has_native_tok = hasattr(self.lib, "bz_tokenize")
+        prompt_ids: list[int] | None = None
+        if prompt_ids_override is not None:
+            prompt_ids = list(prompt_ids_override)
+            if not prompt_ids:
+                raise RuntimeError("chat prompt tokenized to 0 tokens")
+            if len(prompt_ids) >= self.ctx:
+                raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
+        elif has_native_tok:
+            prompt_ids = self._build_chat_token_ids(
+                messages, think=think, tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort
+            )
+            if not prompt_ids:
+                raise RuntimeError("chat prompt tokenized to 0 tokens")
+            if len(prompt_ids) >= self.ctx:
+                raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
+
+        if getattr(self, "_batch_ready", False) and not self.draft_url:
+            if prompt_ids is None:
+                prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
+                id_cap = self.ctx
+                ids_buf = (ctypes.c_int32 * id_cap)()
+                with self._lock:
+                    n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
+                if n_prompt <= 0:
+                    raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+                if n_prompt >= self.ctx:
+                    raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
+                prompt_ids = [int(ids_buf[i]) for i in range(n_prompt)]
+            n_prompt = len(prompt_ids)
+            req_q: queue.Queue = queue.Queue()
+            done_ev = threading.Event()
+            req_obj = {
+                "prompt_ids": prompt_ids,
+                "n_prompt": n_prompt,
+                "max_tokens": max_tokens,
+                "stop_seqs": stop_seqs,
+                "q": req_q,
+                "cancel": False,
+                "assigned_slot": slot_id,
+                "done_event": done_ev,
+                "is_interactive": bool(is_interactive),
+                "created_at": time.monotonic(),
+                "cancel_check": cancel_check,
+                "max_slot_age_s": max_slot_age_s,
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "min_p": float(min_p),
+                "repeat_penalty": float(repeat_penalty),
+                "presence_penalty": float(presence_penalty),
+                "rng_seed": rng_seed,
+                "in_think": bool(think),
+                "reasoning_budget": int(reasoning_budget or 0),
+            }
+            with self._sched_cond:
+                self._sched_pending.append(req_obj)
+                self._sched_cond.notify()
+            try:
+                while True:
+                    try:
+                        kind, payload = req_q.get(timeout=0.25)
+                    except queue.Empty:
+                        if cancel_check is not None:
+                            try:
+                                if cancel_check():
+                                    req_obj["abort_reason"] = "client_disconnected"
+                                    req_obj["cancel"] = True
+                                    with self._sched_cond:
+                                        self._sched_cond.notify()
+                                    return
+                            except Exception:
+                                pass
+                        continue
+                    if kind == "tok":
+                        yield payload
+                    elif kind == "err":
+                        raise payload
+                    else:
+                        return
+            finally:
+                req_obj["cancel"] = True
+                with self._sched_cond:
+                    self._sched_cond.notify()
+                done_ev.wait(timeout=5.0)
+
+        prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
+        with self._lock:
+            self.lib.bz_reset()
+            if temperature <= 0.0 and self.draft_url and hasattr(self.lib, "bz_eval_batch_argmax"):
+                yield from self._generate_speculative(
+                    prompt, max_tokens, think, stop_seqs, prompt_ids_override=prompt_ids
+                )
+                return
+            if temperature <= 0.0 and prompt_ids is None:
+                # Fast path: 1-launch GPU-argmax CUDA Graph (4-byte D2H)
+                self.lib.bz_stat(100 + max(1, min(max_tokens, 8192)))
+                t_prefill0 = time.monotonic()
+                n_prompt = int(self.lib.bz_begin(prompt, 1 if think else 0))
+                t_prefill = max(1e-6, time.monotonic() - t_prefill0)
+                if n_prompt < 0:
+                    raise RuntimeError(f"bz_begin failed rc={n_prompt}")
+                n_gen = 0
+                t_dec0 = time.monotonic()
+                acc_text = ""
+                while n_gen < max_tokens:
+                    n = int(self.lib.bz_next(buf, 256))
+                    if n < 0:
+                        break
+                    if n > 0:
+                        chunk = buf.raw[:n].decode("utf-8", errors="replace")
+                        n_gen += 1
+                        acc_text += chunk
+                        hit_stop = False
+                        for s in stop_seqs:
+                            if s in acc_text:
+                                cut = acc_text.index(s) - (len(acc_text) - len(chunk))
+                                if cut > 0:
+                                    yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                                hit_stop = True
+                                break
+                        if hit_stop:
+                            break
+                        yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                self.lib.bz_end()
+                return
+
+            # Direct native-token eval path (handles greedy & stochastic sampling with multi-turn templates)
+            rng = random.Random(seed)
+            t_prefill0 = time.monotonic()
+            if prompt_ids is not None:
+                n_prompt = len(prompt_ids)
+                ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+            else:
+                id_cap = min(self.ctx, 16384)
+                ids_buf = (ctypes.c_int32 * id_cap)()
+                n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
+                if n_prompt <= 0:
+                    raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+            logits = None
+            pos = 0
+            while pos < n_prompt:
+                chunk_n = min(32, n_prompt - pos)
+                want = 1 if (pos + chunk_n == n_prompt) else 0
+                logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
+                pos += chunk_n
+            t_prefill = max(1e-6, time.monotonic() - t_prefill0)
+            n_gen = 0
+            t_dec0 = time.monotonic()
+            acc_text = ""
+            next_arr = (ctypes.c_int32 * 1)()
+            utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+            while n_gen < max_tokens and pos < self.ctx:
+                if temperature <= 0.0:
+                    arr_f = ctypes.cast(logits, ctypes.POINTER(ctypes.c_float))
+                    best_tid = 0
+                    best_val = arr_f[0]
+                    for vi in range(1, self.vocab_size):
+                        v = arr_f[vi]
+                        if v > best_val:
+                            best_val = v
+                            best_tid = vi
+                    tid = best_tid
+                else:
+                    tid = _sample_top_p(logits, self.vocab_size, temperature, top_p, rng)
+                if tid in self._eos_ids:
+                    tail_ch = utf8_dec.decode(b"", final=True)
+                    if tail_ch:
+                        yield tail_ch, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                    break
+                n = int(self.lib.bz_piece(tid, buf, 256))
+                chunk = utf8_dec.decode(buf.raw[:n], final=False) if n > 0 else ""
+                n_gen += 1
+                acc_text += chunk
+                hit_stop = False
+                for s in stop_seqs:
+                    if s in acc_text:
+                        cut = acc_text.index(s) - (len(acc_text) - len(chunk))
+                        if cut > 0:
+                            yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                        hit_stop = True
+                        break
+                if hit_stop:
+                    break
+                if chunk:
+                    yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                if n_gen >= max_tokens:
+                    break
+                next_arr[0] = tid
+                logits = self.lib.bz_eval(next_arr, 1, pos, 1)
+                pos += 1
+
+
+_A2A_RPC_ALLOWED_METHODS: tuple[str, ...] = (
+    "agent/status",
+    "agent/skills",
+    "plane1/status",
+    "plane1/guard",
+    "plane1/rerank",
+)
+_A2A_RPC_MAX_BODY_BYTES = 262144
+_A2A_RPC_MAX_TEXT_CHARS = 16384
+_A2A_RPC_MAX_RERANK_DOCS = 64
+_A2A_CORS_HEADERS: dict[str, str] = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization",
+    "Cache-Control": "no-store",
+}
+_A2A_AWSEAL_CACHE: dict[str, Any] = {"loaded": False, "priv": None, "pub_hex": None}
+
+
+def _a2a_extract_cartridges(p1_status: dict[str, Any]) -> tuple[list[str], int, int]:
+    """Extract Plane-1 cartridge names cleanly from p1_reg.status() (dict or list)."""
+    raw = p1_status.get("cartridges")
+    if raw is None:
+        raw = p1_status.get("engines")
+    cartridges: list[str] = []
+    if isinstance(raw, dict):
+        cartridges = [str(k) for k in raw.keys()]
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("id")
+                if name:
+                    cartridges.append(str(name))
+            elif item:
+                cartridges.append(str(item))
+    total_count = int(p1_status.get("cartridge_count") or len(cartridges) or 20)
+    so_present = int(
+        p1_status["so_present_count"]
+        if p1_status.get("so_present_count") is not None
+        else len(cartridges)
+    )
+    return cartridges, total_count, so_present
+
+
+def _a2a_canonical_bytes(payload: dict[str, Any]) -> bytes:
+    """awseal-compatible canonical JSON serialization (excludes integrity/signature)."""
+    clean = {k: v for k, v in payload.items() if k not in ("integrity", "signature")}
+    return json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _a2a_discover_public_key_hex() -> str | None:
+    """Discover the node's awseal Ed25519 public key hex (never touches private keys)."""
+    env_pk = os.environ.get("AWZEAL_A2A_PUBKEY_HEX", "").strip().lower()
+    if len(env_pk) == 64 and all(c in "0123456789abcdef" for c in env_pk):
+        return env_pk
+    for cand in (
+        "/var/lib/awzeal/ontologies/awseal.json",
+        "/opt/awzeal/awseal.json",
+    ):
+        try:
+            if os.path.isfile(cand):
+                data = json.loads(Path(cand).read_text(encoding="utf-8"))
+                pk = str(data.get("public_key") or "").strip().lower()
+                if len(pk) == 64 and all(c in "0123456789abcdef" for c in pk):
+                    return pk
+        except Exception:
+            pass
+    return None
+
+
+def _a2a_load_awseal_signer() -> tuple[Any, str | None]:
+    """Load optional awseal Ed25519 private key if explicitly installed & accessible."""
+    if _A2A_AWSEAL_CACHE["loaded"]:
+        return _A2A_AWSEAL_CACHE["priv"], _A2A_AWSEAL_CACHE["pub_hex"]
+    _A2A_AWSEAL_CACHE["loaded"] = True
+    key_env = os.environ.get("AWSEAL_KEY_PATH", "").strip()
+    key_path = Path(key_env) if key_env else (Path.home() / ".aither" / "awseal" / "signing.key")
+    if key_path.is_file():
+        try:
+            from cryptography.hazmat.primitives import serialization
+
+            priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+            pub_hex = priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            ).hex()
+            _A2A_AWSEAL_CACHE["priv"] = priv
+            _A2A_AWSEAL_CACHE["pub_hex"] = pub_hex
+            return priv, pub_hex
+        except Exception:
+            pass
+    _A2A_AWSEAL_CACHE["pub_hex"] = _a2a_discover_public_key_hex()
+    return None, _A2A_AWSEAL_CACHE["pub_hex"]
+
+
+def _a2a_sign_card_payload(card_payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build deterministic SHA-256 integrity block + Ed25519 (when available) or canonical digest signature."""
+    canonical = _a2a_canonical_bytes(card_payload)
+    digest_hex = hashlib.sha256(canonical).hexdigest()
+    signed_fields = sorted(k for k in card_payload.keys() if k not in ("integrity", "signature"))
+    priv, pub_hex = _a2a_load_awseal_signer()
+    key_id = f"awseal-ed25519:{pub_hex[:16]}" if pub_hex else "plane1-canonical-sha256"
+
+    integrity: dict[str, Any] = {
+        "algorithm": "sha256",
+        "canonicalization": "awseal-json-v1",
+        "digest": f"sha256:{digest_hex}",
+        "sha256": digest_hex,
+        "signed_fields": signed_fields,
+        "key_id": key_id,
+    }
+    if pub_hex:
+        integrity["public_key"] = pub_hex
+
+    if priv is not None and pub_hex:
+        sig_bytes = priv.sign(canonical)
+        signature: dict[str, Any] = {
+            "algorithm": "ed25519",
+            "provider": "awseal",
+            "canonicalization": "awseal-json-v1",
+            "key_id": key_id,
+            "public_key": pub_hex,
+            "payload_sha256": digest_hex,
+            "value": sig_bytes.hex(),
+            "value_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        }
+    else:
+        signature = {
+            "algorithm": "sha256-canonical-digest",
+            "provider": "awzeal-plane1",
+            "canonicalization": "awseal-json-v1",
+            "key_id": key_id,
+            "payload_sha256": digest_hex,
+            "value": digest_hex,
+        }
+        if pub_hex:
+            signature["public_key"] = pub_hex
+
+    return integrity, signature
+
+
+def _a2a_build_skills(engine: Any, cartridges: list[str], total_cartridges: int) -> list[dict[str, Any]]:
+    return [
+        {"id": "llm-chat", "name": engine.alias, "description": "Continuous-batch Bonsai 2.5 27B chat + vision (/v1/chat/completions)"},
+        {"id": "plane1-sana", "name": "SANA-Sprint 1.6B + LoRA Refit", "description": "1024x1024 TRT image synthesis + IRefitter LoRA (/v1/images/generations)"},
+        {"id": "plane1-acestep", "name": "ACE-Step 1.5 Music", "description": "48kHz stereo music & vocal synthesis (/v1/audio/music)"},
+        {
+            "id": "plane1-multimodal",
+            "name": f"{len(cartridges)}/{total_cartridges} Plane-1 Cartridges",
+            "description": "Kimodo-SOMA 51-bone, Depth-Anything-V2, DeBERTa Guard, MiniLM Rerank, MCTS, WorldModel, Physics (/v1/plane1/*)",
+        },
+        {
+            "id": "plane1-guard",
+            "name": "DeBERTa-v3 Inline Safety Guard",
+            "description": "6-category prompt-injection, jailbreak, and content safety classification via JSON-RPC plane1/guard (/a2a/rpc)",
+        },
+        {
+            "id": "plane1-rerank",
+            "name": "MiniLM Guarded Cross-Encoder Rerank",
+            "description": "DeBERTa-v3 Guard-gated cross-encoder document reranking via JSON-RPC plane1/rerank (/a2a/rpc)",
+        },
+    ]
+
+
+def _a2a_build_agent_card(engine: Any) -> dict[str, Any]:
+    p1_reg = getattr(engine, "_plane1_registry", None)
+    p1_status = p1_reg.status() if (p1_reg is not None and hasattr(p1_reg, "status")) else {}
+    cartridges, total_cartridges, so_present = _a2a_extract_cartridges(p1_status)
+    public_url = os.environ.get("AWZEAL_PUBLIC_AGENT_URL", "http://127.0.0.1:8098").rstrip("/")
+    card: dict[str, Any] = {
+        "protocolVersion": "0.3.0",
+        "name": "AitherZeal Plane-1",
+        "description": (
+            f"Single-process CUDA + TensorRT 10.13 inference & Plane-1 multimodal engine "
+            f"({engine.alias}, {len(cartridges)}/{total_cartridges} cartridges)"
+        ),
+        "url": public_url,
+        "a2a_rpc": "/a2a/rpc",
+        "version": "1.0.0",
+        "preferredTransport": "JSONRPC",
+        "provider": {"organization": "Aitherium", "url": "https://aitherium.com"},
+        "capabilities": {"streaming": True, "pushNotifications": False, "stateTransitionHistory": False},
+        "defaultInputModes": ["text/plain", "application/json", "image/png", "audio/wav"],
+        "defaultOutputModes": ["text/plain", "application/json", "image/png", "audio/wav"],
+        "skills": _a2a_build_skills(engine, cartridges, total_cartridges),
+        "aithernet": {
+            "node": os.environ.get("AWZEAL_NODE_NAME", ""),
+            "mesh_ip": os.environ.get("AWZEAL_MESH_IP", ""),
+            "cartridges": cartridges,
+            "cartridge_count": len(cartridges),
+            "so_present_count": so_present,
+            "a2a_rpc": "/a2a/rpc",
+        },
+    }
+    integrity, signature = _a2a_sign_card_payload(card)
+    card["integrity"] = integrity
+    card["signature"] = signature
+    return card
+
+
+def _a2a_rpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": int(code), "message": str(message)}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def _a2a_handle_rpc(engine: Any, plane: Any, raw_bytes: bytes) -> dict[str, Any]:
+    """Scoped, fail-closed JSON-RPC 2.0 dispatcher for public A2A /a2a/rpc."""
+    if len(raw_bytes) > _A2A_RPC_MAX_BODY_BYTES:
+        return _a2a_rpc_error(None, -32600, f"Invalid Request: body exceeds {_A2A_RPC_MAX_BODY_BYTES} bytes")
+    try:
+        req = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else None
+    except Exception:
+        return _a2a_rpc_error(None, -32700, "Parse error")
+
+    if not isinstance(req, dict):
+        return _a2a_rpc_error(None, -32600, "Invalid Request: JSON-RPC body must be an object")
+
+    req_id = req.get("id")
+    if req.get("jsonrpc") != "2.0":
+        return _a2a_rpc_error(req_id, -32600, "Invalid Request: 'jsonrpc' must be '2.0'")
+
+    raw_method = req.get("method")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return _a2a_rpc_error(req_id, -32600, "Invalid Request: non-empty string 'method' is required")
+    method = raw_method.strip()
+
+    params = req.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return _a2a_rpc_error(req_id, -32602, "Invalid params: 'params' must be an object")
+
+    p1_reg = getattr(engine, "_plane1_registry", None)
+
+    try:
+        if method == "agent/status":
+            fault_streak, poisoned_reason = _cuda_health_state()
+            p1_status = p1_reg.status() if (p1_reg is not None and hasattr(p1_reg, "status")) else {}
+            cartridges, total_cartridges, so_present = _a2a_extract_cartridges(p1_status)
+            compute_summary = plane.telemetry.health_summary() if hasattr(plane, "telemetry") else {}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "ok": bool(fault_streak == 0 and poisoned_reason is None),
+                    "status": "ok" if (fault_streak == 0 and poisoned_reason is None) else "unhealthy",
+                    "protocolVersion": "0.3.0",
+                    "name": "AitherZeal Plane-1",
+                    "version": "1.0.0",
+                    "engine": "awzeal-bonsai-c",
+                    "model": engine.alias,
+                    "n_ctx": engine.ctx,
+                    "total_slots": engine.num_slots,
+                    "vision": bool(engine.mmproj_ready),
+                    "a2a_rpc": "/a2a/rpc",
+                    "preferredTransport": "JSONRPC",
+                    "allowed_methods": list(_A2A_RPC_ALLOWED_METHODS),
+                    "plane1": {
+                        "plane": p1_status.get("plane", "plane1-cuda-trt10.13"),
+                        "cartridge_count": len(cartridges),
+                        "total_cartridges": total_cartridges,
+                        "so_present_count": so_present,
+                        "plan_present_count": int(p1_status.get("plan_present_count") or 0),
+                        "loaded_count": int(p1_status.get("loaded_count") or 0),
+                        "total_vram_mib": float(p1_status.get("total_vram_mib") or 0.0),
+                        "cartridges": cartridges,
+                    },
+                    "compute": compute_summary,
+                },
+            }
+
+        if method == "agent/skills":
+            p1_status = p1_reg.status() if (p1_reg is not None and hasattr(p1_reg, "status")) else {}
+            cartridges, total_cartridges, so_present = _a2a_extract_cartridges(p1_status)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "name": "AitherZeal Plane-1",
+                    "protocolVersion": "0.3.0",
+                    "a2a_rpc": "/a2a/rpc",
+                    "preferredTransport": "JSONRPC",
+                    "skills": _a2a_build_skills(engine, cartridges, total_cartridges),
+                    "rpc_methods": [
+                        {"method": "agent/status", "access": "read-only", "description": "Live AitherZeal agent, GPU compute, and Plane-1 summary"},
+                        {"method": "agent/skills", "access": "read-only", "description": "Advertised A2A skills, JSON-RPC methods, and Plane-1 cartridges"},
+                        {"method": "plane1/status", "access": "read-only", "description": "Detailed status of all 20 Plane-1 CUDA/TRT cartridges"},
+                        {"method": "plane1/guard", "access": "inference", "description": "DeBERTa-v3 6-category safety & prompt-injection check (params: {text})"},
+                        {"method": "plane1/rerank", "access": "inference", "description": "DeBERTa-v3 Guard-gated MiniLM cross-encoder rerank (params: {query, documents, top_k?})"},
+                    ],
+                    "cartridges": cartridges,
+                    "cartridge_count": len(cartridges),
+                    "so_present_count": so_present,
+                },
+            }
+
+        if method == "plane1/status":
+            if p1_reg is None:
+                return _a2a_rpc_error(req_id, -32003, "Plane-1 registry not initialized")
+            return {"jsonrpc": "2.0", "id": req_id, "result": p1_reg.status()}
+
+        if method == "plane1/guard":
+            if p1_reg is None:
+                return _a2a_rpc_error(req_id, -32003, "Plane-1 registry not initialized")
+            raw_text = params.get("text") if params.get("text") is not None else params.get("prompt")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                return _a2a_rpc_error(req_id, -32602, "Invalid params: non-empty string 'text' (or 'prompt') is required")
+            if len(raw_text) > _A2A_RPC_MAX_TEXT_CHARS:
+                return _a2a_rpc_error(req_id, -32602, f"Invalid params: text exceeds max length ({_A2A_RPC_MAX_TEXT_CHARS})")
+            guard_req: dict[str, Any] = {
+                "text": raw_text.strip(),
+                "surface": str(params.get("surface") or "a2a_rpc").strip()[:32] or "a2a_rpc",
+            }
+            if params.get("warn_thresholds") is not None:
+                guard_req["warn_thresholds"] = params["warn_thresholds"]
+            if params.get("block_thresholds") is not None:
+                guard_req["block_thresholds"] = params["block_thresholds"]
+            res = p1_reg.handle_guard_check(guard_req)
+            return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+        if method == "plane1/rerank":
+            if p1_reg is None:
+                return _a2a_rpc_error(req_id, -32003, "Plane-1 registry not initialized")
+            query = params.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return _a2a_rpc_error(req_id, -32602, "Invalid params: non-empty string 'query' is required")
+            if len(query) > _A2A_RPC_MAX_TEXT_CHARS:
+                return _a2a_rpc_error(req_id, -32602, f"Invalid params: query exceeds max length ({_A2A_RPC_MAX_TEXT_CHARS})")
+            raw_docs = params.get("documents") if params.get("documents") is not None else params.get("docs")
+            if not isinstance(raw_docs, list) or not raw_docs:
+                return _a2a_rpc_error(req_id, -32602, "Invalid params: non-empty list 'documents' is required")
+            if len(raw_docs) > _A2A_RPC_MAX_RERANK_DOCS:
+                return _a2a_rpc_error(req_id, -32602, f"Invalid params: documents count exceeds max ({_A2A_RPC_MAX_RERANK_DOCS})")
+            docs: list[str] = []
+            for idx, doc_item in enumerate(raw_docs):
+                if not isinstance(doc_item, str) or not doc_item.strip():
+                    return _a2a_rpc_error(req_id, -32602, f"Invalid params: documents[{idx}] must be a non-empty string")
+                if len(doc_item) > _A2A_RPC_MAX_TEXT_CHARS:
+                    return _a2a_rpc_error(req_id, -32602, f"Invalid params: documents[{idx}] exceeds max length ({_A2A_RPC_MAX_TEXT_CHARS})")
+                docs.append(doc_item.strip())
+
+            top_k = params.get("top_k")
+            if top_k is not None:
+                if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+                    return _a2a_rpc_error(req_id, -32602, "Invalid params: 'top_k' must be a positive integer")
+            temperature = params.get("temperature")
+            if temperature is not None:
+                if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or float(temperature) < 0.0:
+                    return _a2a_rpc_error(req_id, -32602, "Invalid params: 'temperature' must be a non-negative number")
+
+            # Mandatory DeBERTa-v3 Guard gate on query + every document BEFORE MiniLM Rerank.
+            t_g0 = time.perf_counter()
+            q_guard = p1_reg.handle_guard_check({"text": query.strip(), "surface": "a2a_rpc"})
+            if q_guard.get("blocked") or q_guard.get("verdict") == "block":
+                return _a2a_rpc_error(
+                    req_id,
+                    -32001,
+                    "Blocked by Plane-1 Guard (query)",
+                    data={"blocked_on": "query", "guard": q_guard},
+                )
+            doc_guards: list[dict[str, Any]] = []
+            for idx, doc_txt in enumerate(docs):
+                dg = p1_reg.handle_guard_check({"text": doc_txt, "surface": "a2a_rpc"})
+                doc_guards.append(dg)
+                if dg.get("blocked") or dg.get("verdict") == "block":
+                    return _a2a_rpc_error(
+                        req_id,
+                        -32001,
+                        f"Blocked by Plane-1 Guard (document index {idx})",
+                        data={"blocked_on": "document", "document_index": idx, "guard": dg},
+                    )
+            guard_ms = round((time.perf_counter() - t_g0) * 1000.0, 2)
+
+            rerank_req: dict[str, Any] = {"query": query.strip(), "documents": docs}
+            if top_k is not None:
+                rerank_req["top_k"] = top_k
+            if temperature is not None:
+                rerank_req["temperature"] = float(temperature)
+            res = p1_reg.handle_rerank(rerank_req)
+            if isinstance(res, dict):
+                res["guard"] = {
+                    "checked": 1 + len(docs),
+                    "query_verdict": q_guard.get("verdict"),
+                    "documents_verdicts": [dg.get("verdict") for dg in doc_guards],
+                    "blocked": False,
+                    "guard_latency_ms": guard_ms,
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+        return _a2a_rpc_error(
+            req_id,
+            -32601,
+            "Method not found",
+            data={"method": method, "allowed_methods": list(_A2A_RPC_ALLOWED_METHODS)},
+        )
+    except ValueError as exc:
+        return _a2a_rpc_error(req_id, -32602, f"Invalid params: {exc}")
+    except Exception as exc:
+        if type(exc).__name__ in ("Plane1UnavailableError", "GuardPreemptedError", "RerankPreemptedError"):
+            return _a2a_rpc_error(req_id, -32003, f"Service unavailable: {exc}")
+        return _a2a_rpc_error(req_id, -32603, f"Internal error: {exc}")
+
+
+def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane | None = None):
+    plane = control_plane if control_plane is not None else AwzealControlPlane(engine)
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 30.0
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send_bytes(
+            self,
+            code: int,
+            content_type: str,
+            body: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Awzeal-Engine", "bonsai-c")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                pass
+
+        def _send_json(self, code: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self._send_bytes(code, "application/json", body, extra_headers=extra_headers)
+
+        def do_OPTIONS(self) -> None:
+            path_only = self.path.split("?", 1)[0]
+            if path_only in ("/a2a/rpc", "/.well-known/agent.json", "/.well-known/agent-card.json"):
+                self._send_bytes(204, "text/plain; charset=utf-8", b"", extra_headers=_A2A_CORS_HEADERS)
+                return
+            self._send_json(405, {"error": "method not allowed"})
+
+        def do_GET(self) -> None:
+            path_only, _, query_str = self.path.partition("?")
+            if path_only == "/health":
+                compute_summary = plane.telemetry.health_summary()
+                fault_streak, poisoned_reason = _cuda_health_state()
+                if fault_streak > 0 or poisoned_reason is not None:
+                    self._send_json(503, {
+                        "status": "unhealthy",
+                        "ok": False,
+                        "reason": poisoned_reason or f"cuda_fault_streak={fault_streak}",
+                        "cuda_fault_streak": fault_streak,
+                        "engine": "awzeal-bonsai-c",
+                        "model": engine.alias,
+                        "gguf": Path(engine.model_path).name,
+                        "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
+                        "vision": engine.mmproj_ready,
+                        "n_ctx": engine.ctx,
+                        "threads": engine.threads,
+                        "arena_used_mb": engine.arena_used_mb,
+                        "load_ms": engine.load_ms,
+                        "compute": compute_summary,
+                    })
+                    return
+                self._send_json(200, {
+                    "status": "ok",
+                    "ok": True,
+                    "engine": "awzeal-bonsai-c",
+                    "model": engine.alias,
+                    "gguf": Path(engine.model_path).name,
+                    "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
+                    "vision": engine.mmproj_ready,
+                    "n_ctx": engine.ctx,
+                    "threads": engine.threads,
+                    "arena_used_mb": engine.arena_used_mb,
+                    "load_ms": engine.load_ms,
+                    "compute": compute_summary,
+                })
+            elif path_only == "/v1/scheduler/status":
+                self._send_json(200, plane.scheduler_status())
+            elif path_only == "/llm/queue/detail":
+                self._send_json(200, plane.queue_detail())
+            elif path_only == "/llm/backend-health":
+                self._send_json(200, plane.backend_health())
+            elif path_only == "/v1/compute/status":
+                self._send_json(200, plane.telemetry.status())
+            elif path_only == "/v1/audio/status":
+                st = plane.audio_status()
+                if isinstance(st, dict):
+                    st.setdefault("omni_duplex_ready", bool(st.get("duplex_ready", True)))
+                    st.setdefault("mmproj_resident", bool(getattr(engine, "mmproj_ready", False)))
+                self._send_json(200, st)
+            elif path_only in ("/v1/omni/status", "/v1/nitrous/status"):
+                from awzeal_duplex import _GLOBAL_BACKCHANNEL_BANK, OMNI_CHAN_AUDIO, OMNI_CHAN_SCREEN, OMNI_CHAN_WEBCAM
+                from awzeal_nitrous import nitrous_global_status
+                st = plane.audio_status()
+                n_st = nitrous_global_status()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "engine": "awzeal-nitrous" if path_only == "/v1/nitrous/status" else "awzeal-core",
+                        "omni_duplex_ready": True,
+                        "nitrous_ready": True,
+                        "ws_endpoints": ["/v1/nitrous/duplex", "/v1/omni/duplex", "/v1/audio/duplex"],
+                        "channels": {
+                            "audio": OMNI_CHAN_AUDIO,
+                            "screen": OMNI_CHAN_SCREEN,
+                            "webcam": OMNI_CHAN_WEBCAM,
+                        },
+                        "mmproj_resident": bool(getattr(engine, "mmproj_ready", False)),
+                        "backchannels": _GLOBAL_BACKCHANNEL_BANK.status(),
+                        "nitrous": n_st,
+                        "audio": st,
+                    },
+                )
+            elif path_only in ("/v1/audio/duplex", "/v1/omni/duplex", "/v1/nitrous/duplex"):
+                from awzeal_duplex import DuplexSession, WebSocketHandshakeError, ws_handshake
+
+                is_nitrous_route = (path_only == "/v1/nitrous/duplex")
+                is_omni_route = (path_only in ("/v1/omni/duplex", "/v1/nitrous/duplex"))
+
+                try:
+                    ws_conn = ws_handshake(self)
+                except WebSocketHandshakeError as exc:
+                    extra = {"Upgrade": "websocket", "Connection": "Upgrade"} if exc.status_code == 426 else None
+                    self._send_json(
+                        exc.status_code,
+                        {"error": {"message": exc.message, "type": "invalid_request_error"}},
+                        extra_headers=extra,
+                    )
+                    return
+
+                w_eng = getattr(engine, "_whisper_engine", None)
+                active_whisper = w_eng if _whisper_engine_available(w_eng) else None
+                p_eng = getattr(engine, "_phoneme_engine", None)
+                active_phoneme = p_eng if _phoneme_engine_available(p_eng) else None
+
+                def _duplex_llm_fn(
+                    messages: list[dict[str, Any]],
+                    *,
+                    cancel_event: threading.Event | None = None,
+                    cancel_check: Any = None,
+                    max_tokens: int = 256,
+                ):
+                    def _is_cancelled() -> bool:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return True
+                        if callable(cancel_check) and cancel_check():
+                            return True
+                        if ws_conn.closed:
+                            return True
+                        return False
+
+                    if _is_cancelled():
+                        return
+
+                    pretok_ids: list[int] | None = None
+                    _eng_lib = getattr(engine, "lib", None)
+                    _has_vision = _messages_have_images(messages)
+                    if (
+                        not _has_vision
+                        and hasattr(engine, "_build_chat_token_ids_ex")
+                        and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize"))
+                    ):
+                        try:
+                            pretok_ids, _ = engine._build_chat_token_ids_ex(messages, think=False)
+                        except Exception:
+                            pretok_ids = None
+
+                    req_id = f"duplex-{uuid.uuid4().hex[:10]}"
+                    prio = PrioritySpec(label="interactive", rank=1, is_interactive=True, source="duplex")
+                    lease = plane.scheduler.acquire(
+                        req_id=req_id,
+                        priority=prio,
+                        model=getattr(engine, "alias", "awzeal"),
+                        timeout_s=plane.scheduler.queue_timeout_s,
+                        prompt_ids=pretok_ids,
+                        cancel_check=_is_cancelled,
+                    )
+                    if lease is None:
+                        return
+
+                    lease_released = False
+
+                    def _release_lease_once() -> None:
+                        nonlocal lease_released
+                        if lease_released:
+                            return
+                        lease_released = True
+                        if hasattr(engine, "slot_cached_tokens"):
+                            try:
+                                plane.scheduler.update_slot_tokens(
+                                    lease.slot_id,
+                                    engine.slot_cached_tokens(lease.slot_id),
+                                )
+                            except Exception:
+                                pass
+                        plane.scheduler.release(lease)
+
+                    gen = None
+                    try:
+                        gen_fn = engine.generate_stream
+                        try:
+                            sig = inspect.signature(gen_fn)
+                            params = sig.parameters
+                            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        except (TypeError, ValueError):
+                            params = {}
+                            has_var_kw = True
+                        cand_kw = {
+                            "max_tokens": max_tokens,
+                            "think": False,
+                            "slot_id": lease.slot_id,
+                            "prompt_ids_override": pretok_ids,
+                            "is_interactive": True,
+                            "cancel_check": _is_cancelled,
+                            "max_slot_age_s": plane.scheduler.max_slot_age_s,
+                        }
+                        use_kw = {k: v for k, v in cand_kw.items() if has_var_kw or k in params}
+                        gen = gen_fn(messages, **use_kw)
+                        for item in gen:
+                            if _is_cancelled():
+                                break
+                            chunk = item[0] if isinstance(item, tuple) else str(item)
+                            if chunk:
+                                yield chunk
+                    finally:
+                        if gen is not None and hasattr(gen, "close"):
+                            try:
+                                gen.close()
+                            except Exception:
+                                pass
+                        _release_lease_once()
+
+                def _duplex_tts_dispatch(
+                    text_in: str,
+                    *,
+                    voice: str = "kokoro:af_heart",
+                    ear_qa: str = "gate_reroll",
+                    max_rerolls: int = 2,
+                    return_phonemes: bool = True,
+                    phoneme_engine: Any = None,
+                    speed: float = 1.0,
+                ) -> dict[str, Any]:
+                    t_tts = time.monotonic()
+                    k_eng = getattr(engine, "_kokoro_engine", None)
+                    c_eng = getattr(engine, "_chatterbox_engine", None)
+                    route_backend, voice_id = _resolve_tts_route("", voice, k_eng, c_eng)
+                    if route_backend == "kokoro":
+                        tts_eng = k_eng
+                        if not _kokoro_engine_available(tts_eng):
+                            return {"ok": False, "error": "Kokoro TTS not configured"}
+                    else:
+                        tts_eng = c_eng
+                        if not _chatterbox_engine_available(tts_eng):
+                            return {"ok": False, "error": "Chatterbox TTS not configured"}
+
+                    pe = phoneme_engine if phoneme_engine is not None else active_phoneme
+                    ok, _wait_ms = plane.audio_scheduler.acquire(EMBED_LANE_P0)
+                    if not ok:
+                        return {"ok": False, "error": "audio microscheduler queue timeout"}
+                    try:
+                        out = _call_tts_synthesize(
+                            tts_eng,
+                            text_in,
+                            voice=voice_id,
+                            speed=speed,
+                            phoneme_engine=pe,
+                            ear_qa=ear_qa,
+                            max_rerolls=max_rerolls,
+                            return_phonemes=return_phonemes,
+                        )
+                    except Exception as exc:
+                        _maybe_note_audio_cuda_fault("/v1/audio/duplex", exc)
+                        return {"ok": False, "error": str(exc)}
+                    finally:
+                        plane.audio_scheduler.release()
+
+                    lat_ms = round((time.monotonic() - t_tts) * 1000.0, 2)
+                    plane.record_audio_latency(route_backend, lat_ms)
+                    plane.record_audio_latency("speech", lat_ms)
+                    if isinstance(out, dict):
+                        out.setdefault("latency_ms", lat_ms)
+                        out.setdefault("voice", voice_id)
+                        out.setdefault(
+                            "backend",
+                            "awzeal_kokoro_trt" if route_backend == "kokoro" else "awzeal_chatterbox_cuda",
+                        )
+                    return out
+
+                def _duplex_kv_warm_fn(messages: list[dict[str, Any]]) -> int:
+                    """Pre-warm Bonsai KV+DeltaNet slot prefix mid-rant (max_tokens=1, returns reused tokens)."""
+                    if ws_conn.closed or _messages_have_images(messages):
+                        return 0
+                    _eng_lib = getattr(engine, "lib", None)
+                    if not (hasattr(engine, "_build_chat_token_ids_ex") and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize"))):
+                        return 0
+                    try:
+                        pretok_ids, _ = engine._build_chat_token_ids_ex(messages, think=False)
+                    except Exception:
+                        return 0
+                    if not pretok_ids:
+                        return 0
+                    prio = PrioritySpec(label="interactive", rank=1, is_interactive=True, source="nitrous_kv_warm")
+                    lease = plane.scheduler.acquire(
+                        req_id=f"nwarm-{uuid.uuid4().hex[:8]}",
+                        priority=prio,
+                        model=getattr(engine, "alias", "awzeal"),
+                        timeout_s=1.5,
+                        prompt_ids=pretok_ids,
+                        cancel_check=lambda: ws_conn.closed,
+                    )
+                    if lease is None:
+                        return 0
+                    reused = 0
+                    try:
+                        gen = engine.generate_stream(
+                            messages,
+                            max_tokens=1,
+                            think=False,
+                            slot_id=lease.slot_id,
+                            prompt_ids_override=pretok_ids,
+                            is_interactive=True,
+                            cancel_check=lambda: ws_conn.closed,
+                            max_slot_age_s=plane.scheduler.max_slot_age_s,
+                        )
+                        for _ in gen:
+                            break
+                        if hasattr(gen, "close"):
+                            gen.close()
+                        if hasattr(engine, "slot_last_reused_tokens"):
+                            reused = int(engine.slot_last_reused_tokens(lease.slot_id) or 0)
+                        if hasattr(engine, "slot_cached_tokens"):
+                            plane.scheduler.update_slot_tokens(
+                                lease.slot_id,
+                                engine.slot_cached_tokens(lease.slot_id),
+                            )
+                    except Exception:
+                        pass
+                    finally:
+                        plane.scheduler.release(lease)
+                    return reused
+
+                try:
+                    session = DuplexSession(
+                        ws_conn,
+                        whisper_engine=active_whisper,
+                        llm_fn=_duplex_llm_fn,
+                        tts_dispatch_fn=_duplex_tts_dispatch,
+                        phoneme_engine=active_phoneme,
+                        plane=plane,
+                        omni_mode=is_omni_route,
+                        nitrous_mode=is_nitrous_route or is_omni_route,
+                        kv_warm_fn=_duplex_kv_warm_fn,
+                    )
+                    session.run()
+                finally:
+                    ws_conn.close()
+                return
+            elif path_only == "/v1/audio/voices":
+                k_eng = getattr(engine, "_kokoro_engine", None)
+                c_eng = getattr(engine, "_chatterbox_engine", None)
+                k_ready = _kokoro_engine_available(k_eng)
+                c_ready = _chatterbox_engine_available(c_eng)
+                k_voices = _list_tts_voices(k_eng) if k_ready else []
+                c_voices = _list_tts_voices(c_eng) if c_ready else []
+                voices_all = (
+                    [{"id": f"kokoro:{v}", "name": v, "backend": "kokoro"} for v in k_voices]
+                    + [{"id": f"chatterbox:{v}", "name": v, "backend": "chatterbox"} for v in c_voices]
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "kokoro_ready": k_ready,
+                    "chatterbox_ready": c_ready,
+                    "kokoro": k_voices,
+                    "chatterbox": c_voices,
+                    "voices": voices_all,
+                })
+            elif path_only == "/v1/flux/events":
+                plane.serve_flux_sse(
+                    self,
+                    query_string=query_str,
+                    last_event_id_hdr=self.headers.get("Last-Event-ID", ""),
+                )
+            elif path_only == "/props":
+                feats = [
+                    "aither-kv-mux",
+                    "zeal-batch-continuous",
+                    "cuda-graph-gpu-argmax",
+                    "turboquant-1.58b-kv",
+                    "openai-tools",
+                    "temperature-top-p",
+                    "aither-kv-slots",
+                    "training-free-edit-layer",
+                    "native-cuda-world-model",
+                    "native-priority-scheduler",
+                    "native-compute-telemetry",
+                    "native-flux-sse",
+                ]
+                if engine.mmproj_ready:
+                    feats.append("native-mmproj-vision")
+                _emb = getattr(engine, "_embed_engine", None)
+                if _emb is not None and _emb.ready:
+                    feats.extend(["co-resident-omni-embed", "gpu-surgical-kv-score", "ed25519-ontology-slab"])
+                _aud = plane.audio_status()
+                if _aud["whisper_ready"]:
+                    feats.append("native-whisper-stt")
+                if _aud["phoneme_ready"]:
+                    feats.append("native-phoneme-ear")
+                if _aud.get("kokoro_ready"):
+                    feats.append("native-kokoro-tts")
+                if _aud.get("chatterbox_ready"):
+                    feats.append("native-chatterbox-tts")
+                if _aud.get("duplex_ready"):
+                    feats.append("native-vad-duplex")
+                self._send_json(200, {
+                    "model_alias": engine.alias,
+                    "default_generation_settings": {"n_ctx": engine.ctx},
+                    "engine": "awzeal-bonsai-c",
+                    "total_slots": engine.num_slots,
+                    "interactive_slots": plane.scheduler.interactive_slots,
+                    "edits_count": engine._edit_bank.count(),
+                    "world_model": engine._world_model.status(),
+                    "embed": _emb.status() if _emb is not None else {"ready": False},
+                    "audio": _aud,
+                    "modalities": {"vision": engine.mmproj_ready, "audio": bool(_aud["ready"])},
+                    "features": feats,
+                })
+            elif path_only == "/v1/edits":
+                recs = engine._edit_bank.list_public()
+                self._send_json(200, {"object": "list", "total_edits": len(recs), "data": recs})
+            elif path_only == "/v1/world/status":
+                self._send_json(200, engine._world_model.status())
+            elif path_only == "/slots":
+                st_sz = 0
+                if engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size"):
+                    engine._cuda_lib.awzeal_cuda_state_size.restype = ctypes.c_size_t
+                    st_sz = int(engine._cuda_lib.awzeal_cuda_state_size())
+                self._send_json(200, {
+                    "slots": [
+                        {
+                            "id": i,
+                            "n_ctx": engine.ctx,
+                            "kv_format": "turboquant-ternary-1.58b",
+                            "state_bytes": st_sz,
+                            "state_mb": round(st_sz / (1024 * 1024), 2),
+                            "state": engine._slot_meta[i]["state"],
+                            "filename": engine._slot_meta[i]["filename"],
+                        }
+                        for i in range(engine.num_slots)
+                    ]
+                })
+            elif path_only in ("/.well-known/agent.json", "/.well-known/agent-card.json"):
+                self._send_json(200, _a2a_build_agent_card(engine), extra_headers=_A2A_CORS_HEADERS)
+            elif path_only == "/v1/models":
+                _aud = plane.audio_status()
+                _audio_ready = bool(_aud["ready"])
+                all_ids = [engine.alias] + [a for a in engine.extra_aliases if a and a != engine.alias]
+                model_rows = [
+                    {
+                        "id": mid,
+                        "object": "model",
+                        "owned_by": "aitherium-awzeal",
+                        "max_model_len": engine.ctx,
+                        "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
+                        "capabilities": {"vision": bool(engine.mmproj_ready), "audio": _audio_ready},
+                        "meta": {
+                            "n_ctx": engine.ctx,
+                            "n_ctx_train": engine.ctx,
+                            "vocab_size": engine.vocab_size,
+                            "gguf": Path(engine.model_path).name,
+                            "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
+                            "modalities": {"vision": engine.mmproj_ready, "audio": _audio_ready},
+                        },
+                    }
+                    for mid in all_ids
+                ]
+                _emb = getattr(engine, "_embed_engine", None)
+                if _emb is not None and _emb.ready:
+                    est = _emb.status()
+                    for eid in EMBED_COMPAT_ALIASES:
+                        model_rows.append({
+                            "id": eid,
+                            "object": "model",
+                            "owned_by": "aitherium-awzeal",
+                            "capabilities": {"embeddings": True, "mrl64": True},
+                            "meta": {
+                                "primary_id": EMBED_PRIMARY_MODEL,
+                                "full_dim": est["full_dim"],
+                                "mrl_dim": est["mrl_dim"],
+                                "gguf": est["gguf"],
+                            },
+                        })
+                if _aud["whisper_ready"]:
+                    wst = _aud["whisper"]
+                    for wid in WHISPER_COMPAT_ALIASES:
+                        model_rows.append({
+                            "id": wid,
+                            "object": "model",
+                            "owned_by": "aitherium-awzeal",
+                            "capabilities": {"audio_transcription": True},
+                            "meta": {
+                                "primary_id": WHISPER_PRIMARY_MODEL,
+                                "weights": wst.get("weights"),
+                                "ready": bool(wst.get("ready")),
+                                "configured": bool(wst.get("configured")),
+                            },
+                        })
+                if _aud["phoneme_ready"]:
+                    pst = _aud["phoneme"]
+                    model_rows.append({
+                        "id": PHONEME_PRIMARY_MODEL,
+                        "object": "model",
+                        "owned_by": "aitherium-awzeal",
+                        "capabilities": {"phoneme_timeline": True, "phoneme_verify": True},
+                        "meta": {
+                            "primary_id": PHONEME_PRIMARY_MODEL,
+                            "loaded": bool(pst.get("loaded")),
+                            "ready": bool(pst.get("ready")),
+                        },
+                    })
+                if _aud.get("kokoro_ready"):
+                    kst = _aud.get("kokoro") or {}
+                    for kid in ("kokoro", KOKORO_PRIMARY_MODEL):
+                        model_rows.append({
+                            "id": kid,
+                            "object": "model",
+                            "owned_by": "aitherium-awzeal",
+                            "capabilities": {
+                                "audio_speech": True,
+                                "zero_copy_ear_qa": bool(_aud["phoneme_ready"]),
+                            },
+                            "meta": {
+                                "primary_id": KOKORO_PRIMARY_MODEL,
+                                "loaded": bool(kst.get("loaded")),
+                                "ready": bool(kst.get("ready")),
+                                "vram_mb": kst.get("vram_mb"),
+                            },
+                        })
+                if _aud.get("chatterbox_ready"):
+                    cst = _aud.get("chatterbox") or {}
+                    for cid in (CHATTERBOX_PRIMARY_MODEL, "chatterbox"):
+                        model_rows.append({
+                            "id": cid,
+                            "object": "model",
+                            "owned_by": "aitherium-awzeal",
+                            "capabilities": {
+                                "audio_speech": True,
+                                "zero_copy_ear_qa": bool(_aud["phoneme_ready"]),
+                            },
+                            "meta": {
+                                "primary_id": CHATTERBOX_PRIMARY_MODEL,
+                                "loaded": bool(cst.get("loaded")),
+                                "ready": bool(cst.get("ready")),
+                                "vram_mb": cst.get("vram_mb"),
+                            },
+                        })
+                _sana_eng = getattr(engine, "_sana_engine", None)
+                if _sana_eng is not None:
+                    sst = _sana_eng.status() if hasattr(_sana_eng, "status") else {}
+                    model_rows.append({
+                        "id": SANA_PRIMARY_MODEL,
+                        "object": "model",
+                        "owned_by": "aitherium-awzeal",
+                        "capabilities": {
+                            "image_generation": True,
+                            "lora_refit": True,
+                            "lane": "IMAGE_LANE_P2",
+                        },
+                        "meta": {
+                            "primary_id": SANA_PRIMARY_MODEL,
+                            "loaded": bool(sst.get("loaded")),
+                            "ready": bool(sst.get("ready")),
+                            "refittable": bool(sst.get("refittable")),
+                            "active_lora": sst.get("active_lora"),
+                            "on_demand": bool(sst.get("on_demand")),
+                            "vram_mb": sst.get("vram_mb"),
+                        },
+                    })
+                _acestep_eng = getattr(engine, "_acestep_engine", None)
+                if _acestep_eng is not None:
+                    ast = _acestep_eng.status() if hasattr(_acestep_eng, "status") else {}
+                    model_rows.append({
+                        "id": ACESTEP_PRIMARY_MODEL,
+                        "object": "model",
+                        "owned_by": "aitherium-awzeal",
+                        "capabilities": {
+                            "music_generation": True,
+                            "lora_refit": True,
+                            "lane": "MUSIC_LANE_P2",
+                        },
+                        "meta": {
+                            "primary_id": ACESTEP_PRIMARY_MODEL,
+                            "loaded": bool(ast.get("loaded")),
+                            "refittable": bool(ast.get("refittable")),
+                            "active_lora": ast.get("active_lora"),
+                            "on_demand": bool(ast.get("on_demand")),
+                            "vram_mb": ast.get("vram_mb"),
+                            "sample_rate": ast.get("sample_rate", 48000),
+                            "audio_channels": ast.get("audio_channels", 2),
+                        },
+                    })
+                self._send_json(200, {"object": "list", "data": model_rows})
+            elif self.path.split("?", 1)[0] == "/v1/audio/music/loras":
+                acestep_eng = getattr(engine, "_acestep_engine", None)
+                if acestep_eng is None:
+                    self._send_json(503, {"error": {"message": "ACE-Step music engine not configured (start awzeal with --acestep-plan)", "type": "service_unavailable"}})
+                    return
+                ast = acestep_eng.status() if hasattr(acestep_eng, "status") else {}
+                loras = acestep_eng.list_loras() if hasattr(acestep_eng, "list_loras") else []
+                self._send_json(200, {
+                    "object": "list",
+                    "model": ACESTEP_PRIMARY_MODEL,
+                    "refittable": bool(ast.get("refittable")),
+                    "loaded": bool(ast.get("loaded")),
+                    "active_lora": ast.get("active_lora"),
+                    "lora_scale": ast.get("active_lora_scale", 0.0),
+                    "data": loras,
+                })
+            elif self.path.split("?", 1)[0] == "/v1/images/loras":
+                sana_eng = getattr(engine, "_sana_engine", None)
+                if sana_eng is None:
+                    self._send_json(503, {"error": {"message": "SANA image engine not configured (start awzeal with --sana-plan)", "type": "service_unavailable"}})
+                    return
+                sst = sana_eng.status() if hasattr(sana_eng, "status") else {}
+                loras = sana_eng.list_loras() if hasattr(sana_eng, "list_loras") else []
+                self._send_json(200, {
+                    "object": "list",
+                    "model": SANA_PRIMARY_MODEL,
+                    "refittable": bool(sst.get("refittable")),
+                    "loaded": bool(sst.get("loaded")),
+                    "active_lora": sst.get("active_lora"),
+                    "lora_scale": sst.get("lora_scale", 0.0),
+                    "lora_dir": sst.get("lora_dir"),
+                    "data": loras,
+                })
+            elif self.path.split("?", 1)[0] == "/v1/plane1/status":
+                p1_reg = getattr(engine, "_plane1_registry", None)
+                if p1_reg is None:
+                    self._send_json(503, {"error": {"message": "Plane-1 registry not initialized", "type": "service_unavailable"}})
+                    return
+                self._send_json(200, p1_reg.status())
+            elif self.path.split("?", 1)[0] in ("/plane1", "/plane1/"):
+                studio_path = "/opt/awzeal/plane1_studio.html"
+                if not os.path.isfile(studio_path):
+                    self._send_json(404, {"error": "plane1_studio.html not found"})
+                    return
+                try:
+                    html_bytes = open(studio_path, "rb").read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self) -> None:
+            if self.path == "/v1/edits" or self.path == "/v1/edits/":
+                n = engine._edit_bank.delete(None)
+                self._send_json(200, {"deleted": n, "total_edits": engine._edit_bank.count()})
+                return
+            if self.path.startswith("/v1/edits/"):
+                eid = self.path.split("?", 1)[0].split("/v1/edits/", 1)[1].strip()
+                n = engine._edit_bank.delete(eid)
+                if n == 0:
+                    self._send_json(404, {"error": f"edit {eid!r} not found"})
+                    return
+                self._send_json(200, {"deleted": n, "id": eid, "total_edits": engine._edit_bank.count()})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/a2a/rpc":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    self._send_json(
+                        200,
+                        _a2a_rpc_error(None, -32600, "Invalid Request: malformed Content-Length"),
+                        extra_headers=_A2A_CORS_HEADERS,
+                    )
+                    return
+                if length < 0 or length > _A2A_RPC_MAX_BODY_BYTES:
+                    self._send_json(
+                        200,
+                        _a2a_rpc_error(None, -32600, f"Invalid Request: body exceeds {_A2A_RPC_MAX_BODY_BYTES} bytes"),
+                        extra_headers=_A2A_CORS_HEADERS,
+                    )
+                    return
+                raw = self.rfile.read(length) if length > 0 else b""
+                rpc_resp = _a2a_handle_rpc(engine, plane, raw)
+                self._send_json(200, rpc_resp, extra_headers=_A2A_CORS_HEADERS)
+                return
+
+            if path_only == "/v1/audio/transcriptions":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (_MAX_AUDIO_BYTES * 2):
+                    self._send_json(413, {"error": {"message": "audio request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b""
+                w_eng = getattr(engine, "_whisper_engine", None)
+                if not _whisper_engine_available(w_eng):
+                    self._send_json(503, {"error": {"message": "whisper STT not configured (start awzeal with --whisper-model)", "type": "service_unavailable"}})
+                    return
+                try:
+                    t0 = time.monotonic()
+                    ctype = self.headers.get("Content-Type", "")
+                    ctype_low = ctype.lower()
+                    if "multipart/form-data" in ctype_low:
+                        fields, files = _parse_multipart_form_data(ctype, raw)
+                        audio_bytes = files.get("file") or next(iter(files.values()), b"")
+                    elif "application/json" in ctype_low or raw.lstrip().startswith(b"{"):
+                        req = json.loads(raw.decode("utf-8")) if raw else {}
+                        if not isinstance(req, dict):
+                            raise ValueError("JSON body must be an object")
+                        audio_bytes = _decode_audio_base64(req.get("audio_base64"))
+                        fields = req
+                    else:
+                        fields = {}
+                        audio_bytes = raw
+
+                    if not audio_bytes:
+                        self._send_json(400, {"error": {"message": "Missing audio file payload", "type": "invalid_request_error"}})
+                        return
+                    if len(audio_bytes) > _MAX_AUDIO_BYTES:
+                        self._send_json(400, {"error": {"message": f"audio payload exceeds {_MAX_AUDIO_BYTES // (1024 * 1024)} MiB limit", "type": "invalid_request_error"}})
+                        return
+
+                    req_model = str(fields.get("model") or WHISPER_PRIMARY_MODEL).strip()
+                    if req_model not in WHISPER_COMPAT_ALIASES:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": f"Unsupported audio model {req_model!r}; expected {list(WHISPER_COMPAT_ALIASES)}",
+                                    "type": "invalid_request_error",
+                                }
+                            },
+                        )
+                        return
+
+                    language = str(fields.get("language") or "en").strip() or "en"
+                    resp_fmt = str(fields.get("response_format") or "json").strip().lower()
+                    max_tokens = int(fields.get("max_tokens") or 224)
+                    prompt_val = fields.get("prompt")
+                    prompt_str = str(prompt_val) if prompt_val is not None else None
+                    lane = resolve_audio_lane(headers=self.headers, body=fields if isinstance(fields, dict) else None)
+
+                    out = _call_whisper_transcribe(
+                        w_eng,
+                        audio_bytes,
+                        language=language,
+                        max_tokens=max_tokens,
+                        model=req_model,
+                        prompt=prompt_str,
+                        scheduler=plane.audio_scheduler,
+                        lane=lane,
+                    )
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    plane.record_audio_latency("whisper", latency_ms)
+                    plane.flux.emit(
+                        "audio.transcribe",
+                        model=req_model,
+                        lane=AUDIO_LANE_NAMES[lane],
+                        language=language,
+                        audio_bytes=len(audio_bytes),
+                        duration_s=out.get("duration") if isinstance(out, dict) else None,
+                        latency_ms=latency_ms,
+                        backend="awzeal_cuda",
+                    )
+                    extra_hdrs = {"X-Awzeal-Lane": AUDIO_LANE_NAMES[lane]}
+                    text_out = str(out.get("text", "")) if isinstance(out, dict) else str(out)
+                    if resp_fmt == "text":
+                        self._send_bytes(200, "text/plain; charset=utf-8", (text_out + "\n").encode("utf-8"), extra_headers=extra_hdrs)
+                    elif resp_fmt == "verbose_json":
+                        payload = {
+                            "task": "transcribe",
+                            "language": out.get("language", language) if isinstance(out, dict) else language,
+                            "duration": out.get("duration") if isinstance(out, dict) else None,
+                            "text": text_out,
+                            "model": out.get("model", req_model) if isinstance(out, dict) else req_model,
+                            "timings": out.get("timings") if isinstance(out, dict) else {"total_ms": latency_ms},
+                        }
+                        self._send_json(200, payload, extra_headers=extra_hdrs)
+                    else:
+                        self._send_json(200, {"text": text_out}, extra_headers=extra_hdrs)
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    _maybe_note_audio_cuda_fault("/v1/audio/transcriptions", exc)
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/audio/phonemes/timeline":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (_MAX_AUDIO_BYTES * 2):
+                    self._send_json(413, {"error": {"message": "audio request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                p_eng = getattr(engine, "_phoneme_engine", None)
+                if not _phoneme_engine_available(p_eng):
+                    self._send_json(503, {"error": {"message": "phoneme ear not configured (start awzeal with --phoneme-model)", "type": "service_unavailable"}})
+                    return
+                try:
+                    t0 = time.monotonic()
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    audio_bytes = _decode_audio_base64(req.get("audio_base64"))
+                    filename = str(req.get("filename") or "audio.wav").strip() or "audio.wav"
+                    lane = resolve_audio_lane(headers=self.headers, body=req)
+                    ok, wait_ms = plane.audio_scheduler.acquire(lane)
+                    if not ok:
+                        self._send_json(503, {"error": {"message": "audio microscheduler queue timeout", "type": "server_overloaded"}})
+                        return
+                    try:
+                        out = p_eng.timeline(audio_bytes, filename=filename)
+                    finally:
+                        plane.audio_scheduler.release()
+                    res = dict(out) if isinstance(out, dict) else {"success": True, "phones": list(out or [])}
+                    res.setdefault("backend", "awzeal_cuda")
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    res.setdefault("latency_ms", latency_ms)
+                    plane.record_audio_latency("phoneme_timeline", latency_ms)
+                    plane.flux.emit(
+                        "audio.phoneme_timeline",
+                        model=str(res.get("model") or PHONEME_PRIMARY_MODEL),
+                        lane=AUDIO_LANE_NAMES[lane],
+                        audio_bytes=len(audio_bytes),
+                        duration_s=res.get("duration_seconds"),
+                        n_phones=len(res.get("phones") or []),
+                        latency_ms=latency_ms,
+                        wait_ms=round(wait_ms, 2),
+                        backend=str(res.get("backend") or "awzeal_cuda"),
+                    )
+                    self._send_json(200, res, extra_headers={"X-Awzeal-Lane": AUDIO_LANE_NAMES[lane]})
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    _maybe_note_audio_cuda_fault("/v1/audio/phonemes/timeline", exc)
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/audio/phonemes/verify":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (_MAX_AUDIO_BYTES * 2):
+                    self._send_json(413, {"error": {"message": "audio request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                p_eng = getattr(engine, "_phoneme_engine", None)
+                if not _phoneme_engine_available(p_eng):
+                    self._send_json(503, {"error": {"message": "phoneme ear not configured (start awzeal with --phoneme-model)", "type": "service_unavailable"}})
+                    return
+                try:
+                    t0 = time.monotonic()
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    audio_bytes = _decode_audio_base64(req.get("audio_base64"))
+                    expected_text = req.get("expected_text")
+                    if not isinstance(expected_text, str):
+                        raise ValueError("expected_text must be a string")
+                    tts_engine = str(req.get("engine") or "").strip()
+                    filename = str(req.get("filename") or "audio.wav").strip() or "audio.wav"
+                    check_digits = bool(req.get("check_digits", False))
+                    lane = resolve_audio_lane(headers=self.headers, body=req)
+
+                    transcriber = None
+                    if check_digits:
+                        w_eng = getattr(engine, "_whisper_engine", None)
+                        if _whisper_engine_available(w_eng):
+                            def _whisper_transcriber(raw_audio: Any) -> str:
+                                if isinstance(raw_audio, (str, Path)):
+                                    raw_audio = Path(raw_audio).read_bytes()
+                                res_w = _call_whisper_transcribe(
+                                    w_eng,
+                                    raw_audio,
+                                    language="en",
+                                    scheduler=None,
+                                    lane=lane,
+                                )
+                                if isinstance(res_w, dict):
+                                    return str(res_w.get("text") or "").strip()
+                                return str(res_w or "").strip()
+
+                            transcriber = _whisper_transcriber
+
+                    ok, wait_ms = plane.audio_scheduler.acquire(lane)
+                    if not ok:
+                        self._send_json(503, {"error": {"message": "audio microscheduler queue timeout", "type": "server_overloaded"}})
+                        return
+                    try:
+                        out = p_eng.verify(
+                            audio_bytes,
+                            expected_text,
+                            engine=tts_engine,
+                            filename=filename,
+                            transcriber=transcriber,
+                        )
+                    finally:
+                        plane.audio_scheduler.release()
+                    if hasattr(out, "to_dict"):
+                        out = out.to_dict()
+                    res = dict(out) if isinstance(out, dict) else {"passed": False, "measured": False}
+                    res.setdefault("backend", "awzeal_cuda")
+                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    res.setdefault("latency_ms", latency_ms)
+                    plane.record_audio_latency("phoneme_verify", latency_ms)
+                    plane.flux.emit(
+                        "audio.phoneme_verify",
+                        model=PHONEME_PRIMARY_MODEL,
+                        lane=AUDIO_LANE_NAMES[lane],
+                        audio_bytes=len(audio_bytes),
+                        passed=bool(res.get("passed", False)),
+                        measured=bool(res.get("measured", False)),
+                        failed_count=len(res.get("failed_tokens") or []),
+                        check_digits=check_digits,
+                        latency_ms=latency_ms,
+                        wait_ms=round(wait_ms, 2),
+                        backend=str(res.get("backend") or "awzeal_cuda"),
+                    )
+                    self._send_json(200, res, extra_headers={"X-Awzeal-Lane": AUDIO_LANE_NAMES[lane]})
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    _maybe_note_audio_cuda_fault("/v1/audio/phonemes/verify", exc)
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/images/loras/apply":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (1 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "lora request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    sana_eng = getattr(engine, "_sana_engine", None)
+                    if sana_eng is None:
+                        self._send_json(503, {"error": {"message": "SANA image engine not configured (start awzeal with --sana-plan)", "type": "service_unavailable"}})
+                        return
+                    lora_raw = req.get("lora")
+                    clear_flag = bool(req.get("clear", False))
+                    if clear_flag or lora_raw is None or str(lora_raw).strip().lower() in ("", "none", "clear", "base"):
+                        res = sana_eng.clear_lora()
+                    else:
+                        scale_in = float(req.get("scale", req.get("lora_scale", 1.0)))
+                        res = sana_eng.apply_lora(str(lora_raw).strip(), scale=scale_in)
+                    self._send_json(200, res)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/images/generations":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (4 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "image request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    prompt_in = str(req.get("prompt") or "").strip()
+                    if not prompt_in:
+                        raise ValueError("prompt is required")
+                    sana_eng = getattr(engine, "_sana_engine", None)
+                    if sana_eng is None:
+                        self._send_json(503, {"error": {"message": "SANA image engine not configured (start awzeal with --sana-plan)", "type": "service_unavailable"}})
+                        return
+                    size_in = str(req.get("size") or "1024x1024").strip()
+                    steps_in = int(req.get("steps", req.get("num_inference_steps", 2)))
+                    seed_raw = req.get("seed")
+                    seed_in = int(seed_raw) if seed_raw is not None else None
+                    cfg_in = float(req.get("cfg", req.get("guidance_scale", 4.5)))
+                    fmt_in = str(req.get("response_format") or "b64_json").strip().lower()
+                    lora_raw = req.get("lora")
+                    lora_in = str(lora_raw).strip() if lora_raw is not None else None
+                    lora_scale_in = float(req.get("lora_scale", 1.0)) if req.get("lora_scale") is not None else 1.0
+                    p1_reg = getattr(engine, "_plane1_registry", None)
+                    te_obj = getattr(sana_eng, "_text_encoder", None) or getattr(sana_eng, "_text_enc", None)
+                    te_hit = False
+                    if te_obj is not None and hasattr(te_obj, "has_cached"):
+                        try:
+                            te_hit = bool(te_obj.has_cached(prompt_in))
+                        except Exception:
+                            te_hit = False
+                    elif te_obj is not None and hasattr(te_obj, "get_cached"):
+                        try:
+                            te_hit = te_obj.get_cached(prompt_in) is not None
+                        except Exception:
+                            te_hit = False
+                    if p1_reg is not None and hasattr(p1_reg, "unload_all"):
+                        if te_hit:
+                            p1_reg.unload_all(exclude=("sana",))
+                        else:
+                            # Cache miss: free all P2 VRAM (including SANA) before Gemma-2-2B text_enc allocates
+                            p1_reg.unload_all()
+                    sana_loaded = getattr(sana_eng, "_ctx", None) is not None
+                    need_vram_mb = 0 if (te_hit and sana_loaded) else (3600 if te_hit else 9000)
+                    with _plane1_gpu_lease(need_vram_mb, f"plane1:sana-1.6b:{'hit' if te_hit else 'miss'}", job_kind="image"):
+                        res = sana_eng.generate_image(
+                            prompt_in,
+                            size=size_in,
+                            steps=steps_in,
+                            seed=seed_in,
+                            cfg=cfg_in,
+                            response_format=fmt_in,
+                            lora=lora_in,
+                            lora_scale=lora_scale_in,
+                        )
+                    self._send_json(200, res)
+                except GpuLeaseRefusedError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "gpu_vram_busy"}})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    if type(exc).__name__ == "SanaPreemptedError":
+                        self._send_json(503, {"error": {"message": str(exc), "type": "image_preempted_by_p0"}})
+                    else:
+                        self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/audio/music/loras/apply":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (1 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "music lora request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    acestep_eng = getattr(engine, "_acestep_engine", None)
+                    if acestep_eng is None:
+                        self._send_json(503, {"error": {"message": "ACE-Step music engine not configured (start awzeal with --acestep-plan)", "type": "service_unavailable"}})
+                        return
+                    lora_raw = req.get("lora")
+                    clear_flag = bool(req.get("clear", False))
+                    if clear_flag or lora_raw is None or str(lora_raw).strip().lower() in ("", "none", "clear", "base"):
+                        res = acestep_eng.clear_lora()
+                    else:
+                        scale_in = float(req.get("scale", req.get("lora_scale", 1.0)))
+                        res = acestep_eng.apply_lora(str(lora_raw).strip(), scale=scale_in)
+                    self._send_json(200, res)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/audio/music":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (4 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "music request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    prompt_in = str(req.get("prompt") or "").strip()
+                    if not prompt_in:
+                        raise ValueError("prompt is required")
+                    acestep_eng = getattr(engine, "_acestep_engine", None)
+                    if acestep_eng is None:
+                        p1_reg = getattr(engine, "_plane1_registry", None)
+                        if p1_reg is not None:
+                            try:
+                                res = p1_reg.handle_audio_music(req)
+                                self._send_json(200, res)
+                                return
+                            except Exception as p1_exc:
+                                if type(p1_exc).__name__ in ("Plane1UnavailableError", "AceStepPreemptedError"):
+                                    self._send_json(503, {"error": {"message": str(p1_exc), "type": "service_unavailable"}})
+                                    return
+                                raise
+                        self._send_json(503, {"error": {"message": "ACE-Step music engine not configured (start awzeal with --acestep-plan)", "type": "service_unavailable"}})
+                        return
+                    lyrics_in = str(req.get("lyrics") or "")
+                    duration_in = float(req.get("duration_s", req.get("duration", 30.0)))
+                    steps_raw = req.get("steps", req.get("num_inference_steps"))
+                    steps_in = int(steps_raw) if steps_raw is not None else None
+                    seed_raw = req.get("seed")
+                    seed_in = int(seed_raw) if seed_raw is not None else None
+                    cfg_in = float(req.get("cfg", req.get("guidance_scale", 7.0)))
+                    lora_raw = req.get("lora")
+                    lora_in = str(lora_raw).strip() if lora_raw is not None else None
+                    lora_scale_in = float(req.get("lora_scale", 1.0)) if req.get("lora_scale") is not None else 1.0
+                    p1_reg = getattr(engine, "_plane1_registry", None)
+                    if p1_reg is not None and hasattr(p1_reg, "unload_all"):
+                        p1_reg.unload_all(exclude=("acestep",))
+                    acestep_loaded = getattr(acestep_eng, "_ctx", None) is not None
+                    need_vram_mb = 0 if acestep_loaded else 9000
+                    with _plane1_gpu_lease(need_vram_mb, "plane1:acestep-1.5", job_kind="audio"):
+                        res = acestep_eng.generate_wav(
+                            prompt_in,
+                            lyrics=lyrics_in,
+                            duration_s=duration_in,
+                            steps=steps_in,
+                            seed=seed_in,
+                            cfg=cfg_in,
+                            lora=lora_in,
+                            lora_scale=lora_scale_in,
+                        )
+                    self._send_json(200, res)
+                except GpuLeaseRefusedError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "gpu_vram_busy"}})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    if type(exc).__name__ == "AceStepPreemptedError":
+                        self._send_json(503, {"error": {"message": str(exc), "type": "music_preempted_by_p0"}})
+                    else:
+                        self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only in (
+                "/v1/motion/generate",
+                "/v1/audio/stems",
+                "/v1/audio/sfx",
+                "/v1/spatial/depth",
+                "/v1/documents/parse",
+                "/v1/timeseries/forecast",
+                "/v1/a2f/blendshapes",
+                "/v1/flow/interpolate",
+                "/v1/tabular/predict",
+                "/v1/gnn/analyze",
+                "/v1/codec/roundtrip",
+                "/v1/seg/matte",
+                "/v1/bio/analyze",
+                "/v1/act/policy",
+                "/v1/worldmodel/rollout",
+                "/v1/mcts/plan",
+                "/v1/worldengine/step",
+                "/v1/rerank",
+                "/v1/guard/check",
+                "/v1/plane1/kpop-showcase",
+                "/v1/plane1/unload-all",
+            ):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (32 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "plane1 request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    p1_reg = getattr(engine, "_plane1_registry", None)
+                    if p1_reg is None:
+                        self._send_json(503, {"error": {"message": "Plane-1 registry not initialized", "type": "service_unavailable"}})
+                        return
+                    res = p1_reg.handle_post(path_only, req)
+                    self._send_json(200, res)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    if type(exc).__name__ in (
+                        "Plane1UnavailableError",
+                        "KimodoPreemptedError",
+                        "StemsPreemptedError",
+                        "SpatialPreemptedError",
+                        "DocPreemptedError",
+                        "TsPreemptedError",
+                        "A2fPreemptedError",
+                        "FlowPreemptedError",
+                        "TabularPreemptedError",
+                        "GnnPreemptedError",
+                        "CodecPreemptedError",
+                        "SegPreemptedError",
+                        "BioPreemptedError",
+                        "ActPreemptedError",
+                        "WorldModelPreemptedError",
+                        "MctsPreemptedError",
+                        "WorldEnginePreemptedError",
+                        "RerankPreemptedError",
+                        "GuardPreemptedError",
+                    ):
+                        self._send_json(503, {"error": {"message": str(exc), "type": "service_unavailable"}})
+                    else:
+                        self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/v1/audio/speech":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (4 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "speech request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    t0 = time.monotonic()
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+
+                    req_model = str(req.get("model") or "").strip()
+                    req_voice = str(req.get("voice") or "").strip()
+                    raw_input = req.get("input")
+                    if raw_input is None and "text" in req:
+                        raw_input = req.get("text")
+                    phonemes_in = req.get("phonemes")
+                    if phonemes_in is not None and not isinstance(phonemes_in, str):
+                        raise ValueError("phonemes must be a string when provided")
+                    if raw_input is None:
+                        if phonemes_in and phonemes_in.strip():
+                            text_in = ""
+                        else:
+                            raise ValueError("input is required and must be a non-empty string")
+                    elif not isinstance(raw_input, str):
+                        raise ValueError("input must be a string")
+                    else:
+                        text_in = raw_input.strip()
+                        if not text_in and not (phonemes_in and phonemes_in.strip()):
+                            raise ValueError("input must be a non-empty string")
+
+                    resp_fmt = str(req.get("response_format") or "wav").strip().lower()
+                    if resp_fmt not in ("wav", "json"):
+                        raise ValueError(f"Unsupported response_format {resp_fmt!r}; expected 'wav' or 'json'")
+
+                    ear_qa = str(req.get("ear_qa") or "off").strip().lower()
+                    if ear_qa not in _VALID_EAR_QA_MODES:
+                        raise ValueError(f"Unsupported ear_qa {ear_qa!r}; expected one of {sorted(_VALID_EAR_QA_MODES)}")
+
+                    raw_max_rerolls = req.get("max_rerolls")
+                    max_rerolls = max(0, min(int(2 if raw_max_rerolls is None else raw_max_rerolls), 4))
+                    return_phonemes = bool(req.get("return_phonemes", False))
+                    raw_speed = req.get("speed")
+                    speed = float(1.0 if raw_speed is None else raw_speed)
+                    if not math.isfinite(speed) or speed <= 0.0:
+                        raise ValueError("speed must be a positive number")
+                    speed = max(0.5, min(2.0, speed))
+
+                    raw_seed = req.get("seed")
+                    seed = int(raw_seed) if raw_seed is not None else None
+                    temperature = float(req["temperature"]) if req.get("temperature") is not None else None
+                    top_p = float(req["top_p"]) if req.get("top_p") is not None else None
+                    top_k = int(req["top_k"]) if req.get("top_k") is not None else None
+                    repetition_penalty = float(req["repetition_penalty"]) if req.get("repetition_penalty") is not None else None
+
+                    k_eng = getattr(engine, "_kokoro_engine", None)
+                    c_eng = getattr(engine, "_chatterbox_engine", None)
+                    route_backend, voice_id = _resolve_tts_route(req_model, req_voice, k_eng, c_eng)
+
+                    if route_backend == "kokoro":
+                        tts_eng = k_eng
+                        if not _kokoro_engine_available(tts_eng):
+                            self._send_json(503, {"error": {"message": "Kokoro TTS not configured (start awzeal with --kokoro-plan)", "type": "service_unavailable"}})
+                            return
+                    else:
+                        tts_eng = c_eng
+                        if not _chatterbox_engine_available(tts_eng):
+                            self._send_json(503, {"error": {"message": "Chatterbox TTS not configured (start awzeal with --chatterbox-t3-model --chatterbox-s3gen-plan)", "type": "service_unavailable"}})
+                            return
+
+                    p_eng = getattr(engine, "_phoneme_engine", None)
+                    active_phoneme_eng = p_eng if _phoneme_engine_available(p_eng) else None
+
+                    # TTS executes under plane.audio_scheduler with interactive P0 priority
+                    # (never holds Bonsai chat slot locks).
+                    lane = resolve_audio_lane(headers=self.headers, body=req, default_lane=EMBED_LANE_P0)
+                    ok, wait_ms = plane.audio_scheduler.acquire(lane)
+                    if not ok:
+                        self._send_json(503, {"error": {"message": "audio microscheduler queue timeout", "type": "server_overloaded"}})
+                        return
+                    try:
+                        out = _call_tts_synthesize(
+                            tts_eng,
+                            text_in,
+                            voice=voice_id,
+                            speed=speed,
+                            phonemes=phonemes_in,
+                            seed=seed,
+                            phoneme_engine=active_phoneme_eng,
+                            ear_qa=ear_qa,
+                            max_rerolls=max_rerolls,
+                            return_phonemes=return_phonemes,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            repetition_penalty=repetition_penalty,
+                        )
+                    finally:
+                        plane.audio_scheduler.release()
+
+                    if out.get("ok") is False:
+                        raise RuntimeError(str(out.get("error") or f"{route_backend} synthesis failed"))
+
+                    wav_bytes = out.get("audio_bytes")
+                    if isinstance(wav_bytes, bytearray):
+                        wav_bytes = bytes(wav_bytes)
+                    elif not isinstance(wav_bytes, bytes):
+                        raw_b64 = out.get("audio_base64")
+                        if isinstance(raw_b64, str) and raw_b64.strip():
+                            wav_bytes = base64.b64decode(raw_b64.split(",", 1)[-1])
+                        else:
+                            wav_bytes = b""
+                    if not wav_bytes:
+                        raise RuntimeError(f"{route_backend} returned empty audio")
+
+                    wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    latency_ms = wall_ms
+                    sample_rate = int(out.get("sample_rate") or 24000)
+                    duration_s = out.get("duration_s")
+                    if duration_s is not None:
+                        duration_s = round(float(duration_s), 4)
+                    served_voice = str(out.get("voice") or voice_id)
+                    default_backend = "awzeal_kokoro_trt" if route_backend == "kokoro" else "awzeal_chatterbox_cuda"
+                    backend_name = str(out.get("backend") or default_backend)
+                    ear_verdict = out.get("ear_verdict")
+                    if hasattr(ear_verdict, "to_dict"):
+                        ear_verdict = ear_verdict.to_dict()
+                    if not isinstance(ear_verdict, dict):
+                        ear_verdict = None
+                    phones = out.get("phones")
+                    if not isinstance(phones, list):
+                        phones = []
+
+                    plane.record_audio_latency(route_backend, latency_ms)
+                    plane.record_audio_latency("speech", latency_ms)
+
+                    ear_passed = bool(ear_verdict.get("passed")) if isinstance(ear_verdict, dict) and "passed" in ear_verdict else None
+                    ear_passed_hdr = "true" if ear_passed is True else ("false" if ear_passed is False else "skipped")
+                    attempts = int(ear_verdict.get("attempts") or 1) if isinstance(ear_verdict, dict) else 1
+
+                    plane.flux.emit(
+                        "audio.speech",
+                        model=route_backend,
+                        voice=served_voice,
+                        lane=AUDIO_LANE_NAMES[lane],
+                        backend=backend_name,
+                        response_format=resp_fmt,
+                        audio_bytes=len(wav_bytes),
+                        sample_rate=sample_rate,
+                        duration_s=duration_s,
+                        ear_qa=ear_qa,
+                        ear_passed=ear_passed,
+                        passed=ear_passed,
+                        measured=bool(ear_verdict.get("measured")) if isinstance(ear_verdict, dict) else False,
+                        failed_count=len(ear_verdict.get("failed_tokens") or []) if isinstance(ear_verdict, dict) else 0,
+                        attempts=attempts,
+                        rerolls=max(0, attempts - 1),
+                        n_phones=len(phones),
+                        zero_copy_ear=bool(ear_verdict.get("zero_copy", active_phoneme_eng is not None and ear_qa != "off")) if isinstance(ear_verdict, dict) else False,
+                        latency_ms=latency_ms,
+                        wait_ms=round(wait_ms, 2),
+                    )
+
+                    extra_hdrs = {
+                        "X-Awzeal-Lane": AUDIO_LANE_NAMES[lane],
+                        "X-Awzeal-TTS-Backend": backend_name,
+                        "X-Awzeal-TTS-Latency-Ms": str(latency_ms),
+                        "X-Awzeal-Ear-Passed": ear_passed_hdr,
+                        "X-Awzeal-Ear-Verdict": _compact_ear_verdict_header(ear_verdict),
+                        "X-Awzeal-Phonemes-Count": str(len(phones)),
+                    }
+                    if resp_fmt == "wav":
+                        self._send_bytes(200, "audio/wav", wav_bytes, extra_headers=extra_hdrs)
+                    else:
+                        payload: dict[str, Any] = {
+                            "ok": True,
+                            "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                            "sample_rate": sample_rate,
+                            "duration_s": duration_s,
+                            "voice": served_voice,
+                            "backend": backend_name,
+                            "latency_ms": latency_ms,
+                            "ear_verdict": ear_verdict,
+                            "phones": phones,
+                        }
+                        if out.get("seed") is not None:
+                            payload["seed"] = out["seed"]
+                        self._send_json(200, payload, extra_headers=extra_hdrs)
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    if type(exc).__name__ == "ChatterboxInsufficientVRAMError":
+                        self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                    else:
+                        _maybe_note_audio_cuda_fault("/v1/audio/speech", exc)
+                        self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if self.path == "/v1/embeddings":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    emb_eng = getattr(engine, "_embed_engine", None)
+                    if emb_eng is None or not emb_eng.ready:
+                        self._send_json(503, {"error": {"message": "aither-omni-embed not loaded (start awzeal with --embed-model)", "type": "service_unavailable"}})
+                        return
+                    req_model = str(req.get("model") or EMBED_PRIMARY_MODEL).strip()
+                    if req_model not in EMBED_COMPAT_ALIASES:
+                        self._send_json(400, {"error": {"message": f"Unsupported embedding model {req_model!r}; expected {list(EMBED_COMPAT_ALIASES)}", "type": "invalid_request_error"}})
+                        return
+                    raw_in = req.get("input")
+                    if isinstance(raw_in, str):
+                        texts = [raw_in]
+                    elif isinstance(raw_in, list) and raw_in and all(isinstance(x, str) for x in raw_in):
+                        texts = raw_in
+                    else:
+                        self._send_json(400, {"error": {"message": "input must be a non-empty string or list of strings", "type": "invalid_request_error"}})
+                        return
+                    dims = req.get("dimensions")
+                    include_mrl64 = bool(req.get("include_mrl64", False))
+                    lane = resolve_embed_lane("embeddings", headers=self.headers, body=req, n_inputs=len(texts))
+                    out = emb_eng.embed_texts(
+                        texts,
+                        dimensions=int(dims) if dims is not None else None,
+                        include_mrl64=include_mrl64,
+                        embed_scheduler=plane.embed_scheduler,
+                        lane=lane,
+                    )
+                    out["model"] = req_model
+                    plane.flux.emit(
+                        "embed_request",
+                        model=req_model,
+                        lane=EMBED_LANE_NAMES[lane],
+                        n_items=len(texts),
+                        prompt_tokens=out["usage"]["prompt_tokens"],
+                    )
+                    self._send_json(200, out, extra_headers={"X-Awzeal-Lane": EMBED_LANE_NAMES[lane]})
+                except TimeoutError as exc:
+                    self._send_json(503, {"error": {"message": str(exc), "type": "server_overloaded"}})
+                except (ValueError, KeyError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/context/evict-score":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    emb_eng = getattr(engine, "_embed_engine", None)
+                    if emb_eng is None:
+                        self._send_json(503, {"error": {"message": "embed/scoring engine unavailable", "type": "service_unavailable"}})
+                        return
+                    lane = resolve_embed_lane("kv_evict_score", headers=self.headers, body=req)
+                    ok, _ = plane.embed_scheduler.acquire(lane)
+                    if not ok:
+                        self._send_json(503, {"error": {"message": "P1 surgical scoring lane busy", "type": "server_overloaded"}})
+                        return
+                    try:
+                        out = emb_eng.score_context_blocks(
+                            query_vec=req.get("query_vec"),
+                            blocks_vecs=list(req.get("blocks") or []),
+                            query_text=req.get("query_text"),
+                            attn_mass=req.get("attn_mass"),
+                            recency=req.get("recency"),
+                            noise_penalty=req.get("noise_penalty"),
+                            pinned_mask=req.get("pinned_mask"),
+                            w_s=float(req.get("w_s", 0.50)),
+                            w_a=float(req.get("w_a", 0.25)),
+                            w_r=float(req.get("w_r", 0.15)),
+                            w_c=float(req.get("w_c", 0.10)),
+                            keep_count=int(req["keep_count"]) if req.get("keep_count") is not None else None,
+                        )
+                    finally:
+                        plane.embed_scheduler.release()
+                    plane.flux.emit(
+                        "kv_evict_score",
+                        lane=EMBED_LANE_NAMES[lane],
+                        n_items=out["n_blocks"],
+                        kernel_us=out["elapsed_us"],
+                    )
+                    self._send_json(200, out, extra_headers={"X-Awzeal-Lane": EMBED_LANE_NAMES[lane]})
+                except (ValueError, KeyError, RuntimeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/ontology/resolve":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    emb_eng = getattr(engine, "_embed_engine", None)
+                    if emb_eng is None:
+                        self._send_json(503, {"error": {"message": "ontology slab engine unavailable", "type": "service_unavailable"}})
+                        return
+                    tenant_id = str(req.get("tenant_id") or "").strip()
+                    if not tenant_id:
+                        self._send_json(400, {"error": {"message": "tenant_id is required", "type": "invalid_request_error"}})
+                        return
+                    lane = resolve_embed_lane("ontology_resolve", headers=self.headers, body=req)
+                    ok, _ = plane.embed_scheduler.acquire(lane)
+                    if not ok:
+                        self._send_json(503, {"error": {"message": "P0 ontology resolve lane busy", "type": "server_overloaded"}})
+                        return
+                    try:
+                        out = emb_eng.resolve_ontology(
+                            tenant_id=tenant_id,
+                            query_vec=req.get("query_vec"),
+                            query_text=req.get("query_text"),
+                            top_k=int(req.get("top_k", 5)),
+                            use_full=bool(req.get("use_full", False)),
+                            clarify_max_dist=float(req.get("clarify_max_distance", DEFAULT_CLARIFY_MAX_DISTANCE)),
+                            slab_path=req.get("slab_path"),
+                            expected_pubkey_hex=req.get("expected_pubkey_hex"),
+                            require_signature=bool(req.get("require_signature", True)),
+                        )
+                    finally:
+                        plane.embed_scheduler.release()
+                    plane.flux.emit(
+                        "ontology_resolve",
+                        lane=EMBED_LANE_NAMES[lane],
+                        tenant_id=out["tenant_id"],
+                        n_items=out["n_terms"],
+                        kernel_us=out["kernel_us"],
+                    )
+                    self._send_json(200, out, extra_headers={"X-Awzeal-Lane": EMBED_LANE_NAMES[lane]})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": {"message": str(exc), "type": "signature_verification_failed"}})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "slab_not_found"}})
+                except (ValueError, KeyError, RuntimeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/world/load":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if "weights" in req:
+                        st = engine._world_model.load_weights(
+                            engine._cuda_lib, engine._lock,
+                            action_index=req["action_index"],
+                            agent_index=req["agent_index"],
+                            weights=req["weights"],
+                            persist=bool(req.get("persist", True)),
+                        )
+                    else:
+                        if req.get("dir"):
+                            engine._world_model._dir = Path(str(req["dir"]))
+                        engine._world_model.load_from_dir(engine._cuda_lib, engine._lock)
+                        st = engine._world_model.status()
+                    if req.get("transitions"):
+                        engine._world_model.observe(list(req["transitions"]))
+                        st = engine._world_model.status()
+                    self._send_json(200, st)
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/world/observe":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    trs = req.get("transitions") if isinstance(req.get("transitions"), list) else [req]
+                    out = engine._world_model.observe(trs)
+                    self._send_json(200, out)
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/world/predict":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    out = engine._world_model.predict(
+                        engine._cuda_lib, engine._lock,
+                        state=list(req["state"]),
+                        action=str(req["action"]),
+                        agent_id=str(req.get("agent_id") or "agent.unknown"),
+                        engram_threshold=float(req.get("engram_threshold", 0.96)),
+                    )
+                    self._send_json(200, out)
+                except (KeyError, ValueError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/world/rollout":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    out = engine._world_model.rollout(
+                        engine._cuda_lib, engine._lock,
+                        state=list(req["state"]),
+                        branches=list(req["branches"]),
+                    )
+                    self._send_json(200, out)
+                except (KeyError, ValueError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path == "/v1/edits":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    out = engine.add_edit(
+                        subject=str(req.get("subject") or ""),
+                        prompt=str(req.get("prompt") or ""),
+                        answer=str(req.get("answer") or ""),
+                        relation=str(req.get("relation") or ""),
+                        threshold=float(req.get("threshold", 0.93)),
+                        stop_after=bool(req.get("stop_after", True)),
+                        think=bool(req.get("enable_thinking", False)),
+                    )
+                    self._send_json(200, out)
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            if self.path.startswith("/slots/"):
+                slot_part = self.path.split("?", 1)[0].split("/slots/", 1)[1]
+                try:
+                    slot_id = int(slot_part)
+                except ValueError:
+                    self._send_json(400, {"error": f"invalid slot id: {slot_part}"})
+                    return
+                if slot_id < 0 or slot_id >= engine.num_slots:
+                    self._send_json(404, {"error": f"slot {slot_id} out of range (0..{engine.num_slots - 1})"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                fname = Path(req.get("filename") or f"slot{slot_id}.aqkv").name
+                slot_dir = Path("/tmp/awzeal_slots")
+                slot_dir.mkdir(parents=True, exist_ok=True)
+                fpath = slot_dir / fname
+                if not (engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size")):
+                    self._send_json(501, {"error": "cuda state hooks unavailable"})
+                    return
+                engine._cuda_lib.awzeal_cuda_state_size.restype = ctypes.c_size_t
+                engine._cuda_lib.awzeal_cuda_dump_state.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                engine._cuda_lib.awzeal_cuda_dump_state.restype = ctypes.c_int
+                engine._cuda_lib.awzeal_cuda_load_state.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                engine._cuda_lib.awzeal_cuda_load_state.restype = ctypes.c_int
+                with engine._lock:
+                    sz = int(engine._cuda_lib.awzeal_cuda_state_size())
+                    if "action=save" in self.path:
+                        buf = ctypes.create_string_buffer(sz)
+                        rc = engine._cuda_lib.awzeal_cuda_dump_state(ctypes.byref(buf), sz)
+                        if rc != 0:
+                            self._send_json(500, {"error": f"dump failed rc={rc}"})
+                            return
+                        fpath.write_bytes(buf.raw)
+                        engine._slot_meta[slot_id] = {"id": slot_id, "state": "saved", "filename": fname, "bytes": sz}
+                        self._send_json(200, {"status": "saved", "slot_id": slot_id, "filename": fname, "bytes": sz, "kv_format": "turboquant-ternary-1.58b"})
+                        return
+                    if "action=restore" in self.path:
+                        if not fpath.exists():
+                            self._send_json(404, {"error": "slot snapshot not found"})
+                            return
+                        data = fpath.read_bytes()
+                        buf = ctypes.create_string_buffer(data, len(data))
+                        rc = engine._cuda_lib.awzeal_cuda_load_state(ctypes.byref(buf), len(data))
+                        if rc != 0:
+                            self._send_json(500, {"error": f"restore failed rc={rc}"})
+                            return
+                        engine._slot_meta[slot_id] = {"id": slot_id, "state": "active", "filename": fname, "bytes": len(data)}
+                        self._send_json(200, {"status": "restored", "slot_id": slot_id, "filename": fname, "bytes": len(data)})
+                        return
+                self._send_json(400, {"error": "specify ?action=save or ?action=restore"})
+                return
+            if self.path == "/v1/mux/seed":
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
+                out = engine.mux_seed(int(req.get("slot", 0)), list(req.get("segments") or []))
+                self._send_json(200, out)
+                return
+            if self.path == "/v1/mux/fork_slice":
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
+                out = engine.mux_fork_slice_run(
+                    int(req.get("src_slot", 0)),
+                    list(req.get("branches") or []),
+                    max_tokens=int(req.get("max_tokens") or 64),
+                    copy_rec=bool(req.get("copy_rec", False)),
+                )
+                self._send_json(200, out)
+                return
+            if self.path == "/v1/mux/join":
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
+                out = engine.mux_join(
+                    int(req.get("src_slot", 0)),
+                    str(req.get("prompt") or "Synthesize the agent findings concisely."),
+                    max_tokens=int(req.get("max_tokens") or 128),
+                )
+                self._send_json(200, out)
+                return
+            if self.path == "/v1/draft_step":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                d_ids = engine.draft_step(
+                    ids=[int(x) for x in (req.get("ids") or [])],
+                    k=int(req.get("k") or 4),
+                    reset=bool(req.get("reset", False)),
+                    restore_pos=req.get("restore_pos"),
+                )
+                self._send_json(200, {"draft_ids": d_ids})
+                return
+            if self.path != "/v1/chat/completions":
+                self._send_json(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}})
+                return
+            if not isinstance(req, dict):
+                self._send_json(400, {"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}})
+                return
+            messages = req.get("messages") or []
+            if not isinstance(messages, list) or not messages:
+                self._send_json(400, {"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}})
+                return
+            raw_max_tokens = req.get("max_tokens")
+            if raw_max_tokens is None:
+                raw_max_tokens = req.get("max_completion_tokens")
+            max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else 128
+            stream = bool(req.get("stream", False))
+            stream_options = req.get("stream_options") or {}
+            include_usage = bool(isinstance(stream_options, dict) and stream_options.get("include_usage", False))
+            ctk = req.get("chat_template_kwargs") or {}
+            if not isinstance(ctk, dict):
+                ctk = {}
+            raw_rb = req.get("reasoning_budget")
+            if raw_rb is None:
+                raw_rb = req.get("max_thinking_tokens")
+            if raw_rb is None:
+                raw_rb = ctk.get("reasoning_budget")
+            if raw_rb is None:
+                raw_rb = ctk.get("max_thinking_tokens")
+            reasoning_budget = max(0, int(raw_rb)) if raw_rb is not None else 0
+            raw_re = req.get("reasoning_effort") or ctk.get("reasoning_effort")
+            reasoning_effort = str(raw_re).strip().lower() if raw_re else None
+
+            if "enable_thinking" in req:
+                think = bool(req["enable_thinking"])
+            elif "enable_thinking" in ctk:
+                think = bool(ctk["enable_thinking"])
+            elif raw_rb is not None:
+                think = reasoning_budget > 0
+            else:
+                think = False
+            raw_tools = req.get("tools") or None
+            tool_choice = req.get("tool_choice")
+            active_tools, _ = _resolve_tool_choice(raw_tools, tool_choice)
+            temperature = float(req.get("temperature") or 0.0)
+            top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
+            top_k = max(0, int(req.get("top_k") if req.get("top_k") is not None else 0))
+            min_p = max(0.0, float(req.get("min_p") if req.get("min_p") is not None else 0.0))
+            repeat_penalty = max(0.1, float(req.get("repeat_penalty") if req.get("repeat_penalty") is not None else 1.0))
+            presence_penalty = float(req.get("presence_penalty") if req.get("presence_penalty") is not None else 0.0)
+            raw_stop = req.get("stop")
+            stop = [raw_stop] if isinstance(raw_stop, str) else (list(raw_stop) if isinstance(raw_stop, list) else None)
+            seed = req.get("seed")
+            req_id = f"chatcmpl-awzeal-{uuid.uuid4().hex[:10]}"
+            created = int(time.time())
+            req_model = str(req.get("model") or engine.alias)
+            priority = parse_request_priority(self.headers, req)
+            t_req_start = time.monotonic()
+
+            plane.flux.emit(
+                "request_start",
+                req_id=req_id,
+                priority=priority.label,
+                model=req_model,
+                source=priority.source,
+            )
+
+            # 1. Explicit cascade routing (e.g. direct Spark :8124 escalation)
+            explicit_target = plane.router.select_explicit_cascade(self.headers, req)
+            if explicit_target is not None:
+                target_url, target_model = explicit_target
+                plane.scheduler.record_overflow()
+                plane.flux.emit(
+                    "cascade_overflow",
+                    req_id=req_id,
+                    priority=priority.label,
+                    model=target_model,
+                    target_url=target_url,
+                    reason="explicit_cascade",
+                    source=priority.source,
+                )
+                try:
+                    status_code, _ = plane.router.proxy_chat_completions(self, target_url, target_model, req)
+                except Exception as exc:
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        model=target_model,
+                        finish_reason="cascade_error",
+                        source=priority.source,
+                    )
+                    self._send_json(502, {"error": {"message": f"Cascade upstream failed: {exc}", "type": "upstream_error"}})
+                    return
+                plane.flux.emit(
+                    "request_done",
+                    req_id=req_id,
+                    priority=priority.label,
+                    model=target_model,
+                    finish_reason=f"cascade_{status_code}",
+                    source=priority.source,
+                )
+                return
+
+            # 2. Pre-tokenize text prompt for exact-tail KV+DeltaNet slot affinity + turn replay
+            pretok_ids: list[int] | None = None
+            pretok_gen_start: int | None = None
+            _eng_lib = getattr(engine, "lib", None)
+            if (
+                not _messages_have_images(messages)
+                and hasattr(engine, "_build_chat_token_ids_ex")
+                and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize"))
+            ):
+                try:
+                    if reasoning_effort is not None:
+                        pretok_ids, pretok_gen_start = engine._build_chat_token_ids_ex(
+                            messages,
+                            think=think,
+                            tools=raw_tools,
+                            tool_choice=tool_choice,
+                            reasoning_effort=reasoning_effort,
+                        )
+                    else:
+                        pretok_ids, pretok_gen_start = engine._build_chat_token_ids_ex(
+                            messages,
+                            think=think,
+                            tools=raw_tools,
+                            tool_choice=tool_choice,
+                        )
+                except Exception:
+                    pretok_ids = None
+                    pretok_gen_start = None
+
+            def _client_disconnected() -> bool:
+                return _is_socket_disconnected(getattr(self, "connection", None))
+
+            # 3. Priority-lane slot acquisition with interactive reservation + prefix affinity
+            under_general_pressure = plane.scheduler.is_under_general_pressure()
+            wait_budget = plane.router.acquire_wait_budget(
+                plane.scheduler.queue_timeout_s,
+                is_interactive=priority.is_interactive,
+            )
+            lease = plane.scheduler.acquire(
+                req_id=req_id,
+                priority=priority,
+                model=req_model,
+                timeout_s=wait_budget,
+                prompt_ids=pretok_ids,
+                cancel_check=_client_disconnected,
+            )
+            if lease is None:
+                if _client_disconnected():
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        model=req_model,
+                        finish_reason="client_disconnected",
+                        source=priority.source,
+                    )
+                    return
+                overflow = plane.router.select_overflow_target(
+                    req_model,
+                    is_interactive=priority.is_interactive,
+                )
+                if overflow is not None:
+                    target_url, target_model, target_kind = overflow
+                    plane.scheduler.record_overflow()
+                    plane.flux.emit(
+                        "cascade_overflow",
+                        req_id=req_id,
+                        priority=priority.label,
+                        model=target_model,
+                        target_url=target_url,
+                        reason=f"queue_saturated:{target_kind}",
+                        source=priority.source,
+                    )
+                    try:
+                        status_code, _ = plane.router.proxy_chat_completions(self, target_url, target_model, req)
+                    except Exception as exc:
+                        plane.flux.emit(
+                            "request_done",
+                            req_id=req_id,
+                            priority=priority.label,
+                            model=target_model,
+                            finish_reason="overflow_error",
+                            source=priority.source,
+                        )
+                        self._send_json(502, {"error": {"message": f"Overflow upstream failed: {exc}", "type": "upstream_error"}})
+                        return
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        model=target_model,
+                        finish_reason=f"overflow_{status_code}",
+                        source=priority.source,
+                    )
+                    return
+                plane.flux.emit(
+                    "request_done",
+                    req_id=req_id,
+                    priority=priority.label,
+                    model=req_model,
+                    finish_reason="queue_timeout",
+                    source=priority.source,
+                )
+                self._send_json(
+                    503,
+                    {"error": {"message": f"All eligible slots busy after {wait_budget:.1f}s (priority={priority.label})", "type": "server_overloaded"}},
+                    extra_headers={"Retry-After": "2"},
+                )
+                return
+
+            shed_mode: str | None = None
+            waited_s = lease.wait_ms / 1000.0
+            if (
+                plane.scheduler.busy_no_think
+                and not priority.is_interactive
+                and (think or reasoning_budget > 0)
+                and (under_general_pressure or waited_s >= plane.router.busy_wait_s)
+            ):
+                shed_mode = "no-think"
+                think = False
+                reasoning_budget = 0
+                reasoning_effort = None
+                if (
+                    not _messages_have_images(messages)
+                    and hasattr(engine, "_build_chat_token_ids_ex")
+                    and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize"))
+                ):
+                    try:
+                        pretok_ids, pretok_gen_start = engine._build_chat_token_ids_ex(
+                            messages, think=False, tools=raw_tools, tool_choice=tool_choice
+                        )
+                    except Exception:
+                        pretok_ids = None
+                        pretok_gen_start = None
+                plane.on_busy_no_think_shed(
+                    req_id=req_id,
+                    priority=priority.label,
+                    slot_id=lease.slot_id,
+                    wait_ms=lease.wait_ms,
+                    reason="queue_pressure" if under_general_pressure else "busy_wait",
+                    source=priority.source,
+                )
+
+            plane.flux.emit(
+                "slot_acquired",
+                req_id=req_id,
+                priority=priority.label,
+                slot_id=lease.slot_id,
+                wait_ms=lease.wait_ms,
+                model=engine.alias,
+                source=priority.source,
+                shed=shed_mode,
+            )
+
+            lease_released = False
+
+            def _release_lease_once() -> None:
+                nonlocal lease_released
+                if lease_released:
+                    return
+                lease_released = True
+                if hasattr(engine, "slot_cached_tokens"):
+                    plane.scheduler.update_slot_tokens(lease.slot_id, engine.slot_cached_tokens(lease.slot_id))
+                plane.scheduler.release(lease)
+
+            try:
+                gen = engine.generate_stream(
+                    messages,
+                    max_tokens=max_tokens,
+                    think=think,
+                    tools=raw_tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    seed=int(seed) if seed is not None else None,
+                    slot_id=lease.slot_id,
+                    prompt_ids_override=pretok_ids,
+                    is_interactive=priority.is_interactive,
+                    cancel_check=_client_disconnected,
+                    max_slot_age_s=plane.scheduler.max_slot_age_s,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repeat_penalty=repeat_penalty,
+                    presence_penalty=presence_penalty,
+                    reasoning_budget=reasoning_budget,
+                    reasoning_effort=reasoning_effort,
+                )
+
+                if stream:
+                    try:
+                        first_item = next(gen, None)
+                    except ValueError as exc:
+                        gen.close()
+                        _release_lease_once()
+                        plane.flux.emit(
+                            "request_done",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            model=engine.alias,
+                            finish_reason="invalid_request",
+                            source=priority.source,
+                        )
+                        self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                        return
+                    except TimeoutError as exc:
+                        gen.close()
+                        _release_lease_once()
+                        plane.flux.emit(
+                            "request_done",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            model=engine.alias,
+                            finish_reason="slot_max_age",
+                            source=priority.source,
+                        )
+                        if not _client_disconnected():
+                            self._send_json(504, {"error": {"message": str(exc), "type": "timeout_error"}})
+                        return
+                    except Exception as exc:
+                        gen.close()
+                        _release_lease_once()
+                        plane.flux.emit(
+                            "request_done",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            model=engine.alias,
+                            finish_reason="error",
+                            source=priority.source,
+                        )
+                        self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                        return
+
+                    if first_item is None and _client_disconnected():
+                        gen.close()
+                        _release_lease_once()
+                        plane.flux.emit(
+                            "request_done",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            model=engine.alias,
+                            finish_reason="client_disconnected",
+                            source=priority.source,
+                        )
+                        return
+
+                    ttft_ms: float | None = None
+                    if first_item is not None:
+                        ttft_ms = round((time.monotonic() - t_req_start) * 1000.0, 2)
+                        plane.flux.emit(
+                            "first_token",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            ttft_ms=ttft_ms,
+                            model=engine.alias,
+                        )
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("X-Awzeal-Engine", "bonsai-c")
+                    self.send_header("X-Awzeal-Slot", str(lease.slot_id))
+                    self.send_header("X-Awzeal-Priority", priority.label)
+                    if shed_mode:
+                        self.send_header("X-Awzeal-Shed", shed_mode)
+                    self.end_headers()
+
+                    parser = _StreamToolParser(tools=active_tools, started_in_think=think)
+                    tc_index = 0
+                    last_np = last_ng = 0
+                    last_td = 1e-6
+                    last_sse_write = time.monotonic()
+                    stream_reasoning_parts: list[str] = []
+                    stream_content_parts: list[str] = []
+                    stream_tool_calls: list[dict[str, Any]] = []
+
+                    def _emit_delta(delta_obj: dict[str, Any]) -> None:
+                        nonlocal last_sse_write
+                        ev = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": engine.alias,
+                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        last_sse_write = time.monotonic()
+
+                    def _emit_parser_events(evts: list[tuple[str, Any]]) -> None:
+                        nonlocal tc_index
+                        for kind, payload in evts:
+                            if kind == "reasoning":
+                                stream_reasoning_parts.append(payload)
+                                _emit_delta({"reasoning_content": payload})
+                            elif kind == "content":
+                                stream_content_parts.append(payload)
+                                _emit_delta({"content": payload})
+                            elif kind == "tool_call":
+                                stream_tool_calls.append(payload)
+                                _emit_delta({"tool_calls": [{**payload, "index": tc_index}]})
+                                plane.flux.emit(
+                                    "tool_call",
+                                    req_id=req_id,
+                                    priority=priority.label,
+                                    slot_id=lease.slot_id,
+                                    tool_name=payload["function"]["name"],
+                                    tool_index=tc_index,
+                                    model=engine.alias,
+                                )
+                                tc_index += 1
+
+                    disconnected = False
+                    slot_timed_out = False
+                    stream_runtime_error: str | None = None
+                    try:
+                        _emit_delta({"role": "assistant"})
+
+                        def _iter_items():
+                            if first_item is not None:
+                                yield first_item
+                            yield from gen
+
+                        for chunk, _np, _ng, _tp, _td in _iter_items():
+                            last_np = _np
+                            last_ng = _ng
+                            last_td = _td
+                            evts = parser.feed(chunk)
+                            if evts:
+                                _emit_parser_events(evts)
+                            elif time.monotonic() - last_sse_write >= 2.0:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_sse_write = time.monotonic()
+                        if _client_disconnected():
+                            disconnected = True
+                        else:
+                            _emit_parser_events(parser.finalize())
+                    except TimeoutError:
+                        if _client_disconnected():
+                            disconnected = True
+                        else:
+                            slot_timed_out = True
+                    except RuntimeError as exc:
+                        stream_runtime_error = str(exc)
+                        sys.stderr.write(f"[awzeal-serve] stream runtime error req={req_id}: {stream_runtime_error}\n")
+                        sys.stderr.flush()
+                    except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                        disconnected = True
+                    finally:
+                        try:
+                            gen.close()
+                        except Exception:
+                            pass
+
+                    decode_tps = round(last_ng / max(1e-6, last_td), 2) if last_ng > 0 else None
+                    if stream_runtime_error is not None:
+                        finish_reason = "error"
+                    elif slot_timed_out:
+                        finish_reason = "slot_max_age"
+                    elif disconnected:
+                        finish_reason = "client_disconnected"
+                    elif tc_index > 0:
+                        finish_reason = "tool_calls"
+                    elif last_ng >= max_tokens and max_tokens > 0:
+                        finish_reason = "length"
+                    else:
+                        finish_reason = "stop"
+
+                    cached_tokens = (
+                        engine.slot_last_reused_tokens(lease.slot_id)
+                        if hasattr(engine, "slot_last_reused_tokens")
+                        else 0
+                    )
+                    if (
+                        not disconnected
+                        and not slot_timed_out
+                        and stream_runtime_error is None
+                        and pretok_ids is not None
+                        and pretok_gen_start is not None
+                        and hasattr(engine, "slot_cached_tokens")
+                        and hasattr(engine, "record_assistant_turn_replay")
+                    ):
+                        eval_toks = engine.slot_cached_tokens(lease.slot_id)
+                        if len(eval_toks) > pretok_gen_start and eval_toks[: len(pretok_ids)] == pretok_ids:
+                            engine.record_assistant_turn_replay(
+                                prefix_ids=pretok_ids[:pretok_gen_start],
+                                content="".join(stream_content_parts),
+                                tool_calls=stream_tool_calls,
+                                reasoning="".join(stream_reasoning_parts),
+                                raw_turn_ids=eval_toks[pretok_gen_start:],
+                            )
+                    _release_lease_once()
+                    plane.scheduler.record_prefix_reuse(cached_tokens)
+                    plane.telemetry.perf.record(
+                        ttft_ms=ttft_ms,
+                        decode_tps=decode_tps,
+                        concurrent_at_start=lease.concurrent_at_start,
+                    )
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        slot_id=lease.slot_id,
+                        ttft_ms=ttft_ms,
+                        decode_tps=decode_tps,
+                        model=engine.alias,
+                        prompt_tokens=last_np,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=last_ng,
+                        finish_reason=finish_reason,
+                        tool_count=tc_index,
+                        source=priority.source,
+                        shed=shed_mode,
+                    )
+                    if disconnected:
+                        return
+
+                    done: dict[str, Any] = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": engine.alias,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    }
+                    if include_usage:
+                        done["usage"] = {
+                            "prompt_tokens": last_np,
+                            "completion_tokens": last_ng,
+                            "total_tokens": last_np + last_ng,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        }
+                    try:
+                        self.wfile.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                        pass
+                    return
+
+                chunks: list[str] = []
+                n_prompt = n_gen = 0
+                t_prefill = t_dec = 1e-6
+                ttft_ms = None
+                try:
+                    for chunk, n_prompt, n_gen, t_prefill, t_dec in gen:
+                        if ttft_ms is None:
+                            ttft_ms = round((time.monotonic() - t_req_start) * 1000.0, 2)
+                            plane.flux.emit(
+                                "first_token",
+                                req_id=req_id,
+                                priority=priority.label,
+                                slot_id=lease.slot_id,
+                                ttft_ms=ttft_ms,
+                                model=engine.alias,
+                            )
+                        chunks.append(chunk)
+                except ValueError as exc:
+                    gen.close()
+                    _release_lease_once()
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        slot_id=lease.slot_id,
+                        model=engine.alias,
+                        finish_reason="invalid_request",
+                        source=priority.source,
+                    )
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
+                except TimeoutError as exc:
+                    gen.close()
+                    _release_lease_once()
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        slot_id=lease.slot_id,
+                        model=engine.alias,
+                        finish_reason="slot_max_age",
+                        source=priority.source,
+                    )
+                    if not _client_disconnected():
+                        self._send_json(504, {"error": {"message": str(exc), "type": "timeout_error"}})
+                    return
+                except Exception as exc:
+                    gen.close()
+                    _release_lease_once()
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        slot_id=lease.slot_id,
+                        model=engine.alias,
+                        finish_reason="error",
+                        source=priority.source,
+                    )
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                    return
+                finally:
+                    gen.close()
+
+                if _client_disconnected():
+                    _release_lease_once()
+                    plane.flux.emit(
+                        "request_done",
+                        req_id=req_id,
+                        priority=priority.label,
+                        slot_id=lease.slot_id,
+                        ttft_ms=ttft_ms,
+                        model=engine.alias,
+                        prompt_tokens=n_prompt,
+                        completion_tokens=n_gen,
+                        finish_reason="client_disconnected",
+                        source=priority.source,
+                    )
+                    return
+
+                text = "".join(chunks)
+                reasoning_content, visible_text = _split_thinking(text, started_in_think=think)
+                if active_tools:
+                    cleaned, tool_calls = _parse_tool_calls(visible_text, tools=active_tools)
+                else:
+                    cleaned, tool_calls = visible_text, []
+                if tool_calls:
+                    msg: dict[str, Any] = {"role": "assistant", "content": cleaned or None, "tool_calls": tool_calls}
+                    finish_reason = "tool_calls"
+                    for idx, tc in enumerate(tool_calls):
+                        plane.flux.emit(
+                            "tool_call",
+                            req_id=req_id,
+                            priority=priority.label,
+                            slot_id=lease.slot_id,
+                            tool_name=tc["function"]["name"],
+                            tool_index=idx,
+                            model=engine.alias,
+                        )
+                else:
+                    msg = {"role": "assistant", "content": cleaned}
+                    finish_reason = "length" if (n_gen >= max_tokens and max_tokens > 0) else "stop"
+                if reasoning_content:
+                    msg["reasoning_content"] = reasoning_content
+
+                cached_tokens = (
+                    engine.slot_last_reused_tokens(lease.slot_id)
+                    if hasattr(engine, "slot_last_reused_tokens")
+                    else 0
+                )
+                if (
+                    pretok_ids is not None
+                    and pretok_gen_start is not None
+                    and hasattr(engine, "slot_cached_tokens")
+                    and hasattr(engine, "record_assistant_turn_replay")
+                ):
+                    eval_toks = engine.slot_cached_tokens(lease.slot_id)
+                    if len(eval_toks) > pretok_gen_start and eval_toks[: len(pretok_ids)] == pretok_ids:
+                        engine.record_assistant_turn_replay(
+                            prefix_ids=pretok_ids[:pretok_gen_start],
+                            content=cleaned or "",
+                            tool_calls=tool_calls,
+                            reasoning=reasoning_content,
+                            raw_turn_ids=eval_toks[pretok_gen_start:],
+                        )
+                # Release GPU slot BEFORE socket write so a stalled/CLOSE_WAIT peer can never pin a slot!
+                _release_lease_once()
+                plane.scheduler.record_prefix_reuse(cached_tokens)
+                decode_tps = round(n_gen / max(1e-6, t_dec), 2) if n_gen > 0 else None
+                plane.telemetry.perf.record(
+                    ttft_ms=ttft_ms,
+                    decode_tps=decode_tps,
+                    concurrent_at_start=lease.concurrent_at_start,
+                )
+                plane.flux.emit(
+                    "request_done",
+                    req_id=req_id,
+                    priority=priority.label,
+                    slot_id=lease.slot_id,
+                    ttft_ms=ttft_ms,
+                    decode_tps=decode_tps,
+                    model=engine.alias,
+                    prompt_tokens=n_prompt,
+                    cached_tokens=cached_tokens,
+                    completion_tokens=n_gen,
+                    finish_reason=finish_reason,
+                    tool_count=len(tool_calls),
+                    source=priority.source,
+                    shed=shed_mode,
+                )
+                extra_hdrs = {
+                    "X-Awzeal-Slot": str(lease.slot_id),
+                    "X-Awzeal-Priority": priority.label,
+                }
+                if shed_mode:
+                    extra_hdrs["X-Awzeal-Shed"] = shed_mode
+                self._send_json(
+                    200,
+                    {
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": engine.alias,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": n_prompt,
+                            "completion_tokens": n_gen,
+                            "total_tokens": n_prompt + n_gen,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        },
+                        "timings": {
+                            "prompt_per_second": round(n_prompt / t_prefill, 2),
+                            "predicted_per_second": round(n_gen / t_dec, 2),
+                            "predicted_ms": round(t_dec * 1000, 1),
+                        },
+                    },
+                    extra_headers=extra_hdrs,
+                )
+            finally:
+                _release_lease_once()
+
+    return Handler
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="awzeal-serve OpenAI shadow server")
+    ap.add_argument("--lib", default="/opt/awzeal/out-bonsai/libawzeal_bonsai.so")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--alias", default="bonsai-2-4b-awzeal")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8093)
+    ap.add_argument("--ctx", type=int, default=4096)
+    ap.add_argument("--arena-mb", type=int, default=512)
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--slots", type=int, default=4, help="Number of AitherKVCache slots")
+    ap.add_argument("--interactive-slots", type=int, default=None, help="Reserved interactive slot count (default: AWZEAL_INTERACTIVE_SLOTS or 1 when --slots >= 2)")
+    ap.add_argument("--interactive-preempt", dest="interactive_preempt", action="store_true", default=None, help="Pause background GPU decode/prefill steps while interactive slots are active (env: AWZEAL_INTERACTIVE_PREEMPT, default ON when interactive_slots >= 1)")
+    ap.add_argument("--no-interactive-preempt", dest="interactive_preempt", action="store_false", help="Disable interactive GPU-step preemption")
+    ap.add_argument("--busy-no-think", dest="busy_no_think", action="store_true", default=None, help="Shed thinking (enable_thinking=False, reasoning_budget=0) on non-interactive requests under queue pressure instead of downgrading to a smaller model (env: AWZEAL_BUSY_NO_THINK, default ON)")
+    ap.add_argument("--no-busy-no-think", dest="busy_no_think", action="store_false", help="Disable busy no-think shedding")
+    ap.add_argument("--max-slot-age-s", type=float, default=None, help="Hard max age (seconds) a slot may remain held before reaping (env: AWZEAL_MAX_SLOT_AGE_S, default 600)")
+    ap.add_argument("--queue-timeout-s", type=float, default=60.0, help="Max wait seconds in priority queue before overflow/503 (env: AWZEAL_QUEUE_TIMEOUT_S)")
+    ap.add_argument("--busy-fallback-url", default="", help="Upstream OpenAI base URL for fast saturation overflow (env: AWZEAL_BUSY_FALLBACK_URL)")
+    ap.add_argument("--busy-fallback-model", default="", help="Model ID for busy-fallback upstream (env: AWZEAL_BUSY_FALLBACK_MODEL)")
+    ap.add_argument("--busy-wait-s", type=float, default=3.0, help="Seconds to wait before overflowing to --busy-fallback-url (env: AWZEAL_BUSY_WAIT_S)")
+    ap.add_argument("--cascade-url", default="", help="Explicit cascade upstream OpenAI base URL, e.g. http://<upstream-host>:8124/v1 (env: AWZEAL_CASCADE_URL)")
+    ap.add_argument("--cascade-model", default="", help="Explicit cascade upstream model ID, e.g. deepseek-v4-flash (env: AWZEAL_CASCADE_MODEL)")
+    ap.add_argument("--draft-url", default="", help="Draft server URL (e.g. http://127.0.0.1:8098) for lossless speculative decoding")
+    ap.add_argument("--draft-k", type=int, default=4, help="Draft lookahead tokens K for speculative decoding")
+    ap.add_argument("--cuda-lib", default=None, help="Path to libawzeal_cuda.so to enable Blackwell/Ada CUDA hooks")
+    ap.add_argument("--mmproj", default=None, help="Path to Qwen3-VL mmproj GGUF to enable native CUDA multimodal vision")
+    ap.add_argument("--embed-model", default=os.environ.get("AWZEAL_EMBED_MODEL") or None, help="Optional path to aither-omni-embed Q8_0 GGUF for co-resident /v1/embeddings (omitted = Bonsai-2.5-27B untouched)")
+    ap.add_argument("--embed-port", type=int, default=int(os.environ.get("AWZEAL_EMBED_PORT") or 0), help="Optional secondary HTTP port (e.g. 8229) for drop-in aither-code-embed-gguf compatibility")
+    ap.add_argument("--embed-lib", default="/opt/awzeal/out-bonsai/libawzeal_embed.so", help="Path to libawzeal_embed.so for co-resident embed, surgical KV scoring, and ontology slab resolution")
+    ap.add_argument("--whisper-lib", default=DEFAULT_WHISPER_LIB, help="Path to libawzeal_whisper.so for Plane 1 CUDA Whisper STT")
+    ap.add_argument("--whisper-model", default=os.environ.get("AWZEAL_WHISPER_MODEL") or None, help="Optional path to Whisper GGML/GGUF weights for /v1/audio/transcriptions (env: AWZEAL_WHISPER_MODEL)")
+    ap.add_argument("--phoneme-lib", default=DEFAULT_PHONEME_LIB, help="Path to libawzeal_phoneme.so for Plane 1 CUDA Phoneme Ear QA")
+    ap.add_argument("--phoneme-model", default=os.environ.get("AWZEAL_PHONEME_MODEL") or None, help="Optional path to wav2vec2 espeak GGUF weights for /v1/audio/phonemes/* (env: AWZEAL_PHONEME_MODEL)")
+    ap.add_argument("--phoneme-vocab", default=os.environ.get("AWZEAL_PHONEME_VOCAB") or None, help="Optional path to wav2vec2 espeak vocab.json (env: AWZEAL_PHONEME_VOCAB)")
+    ap.add_argument("--voice-lexicon", default=os.environ.get("AWZEAL_VOICE_LEXICON") or None, help="Optional path to voice_lexicon.yaml for /v1/audio/phonemes/verify (env: AWZEAL_VOICE_LEXICON)")
+    _default_phoneme_resident = os.environ.get("AWZEAL_PHONEME_RESIDENT", "0").strip().lower() in ("1", "true", "yes", "on")
+    ap.add_argument("--phoneme-resident", dest="phoneme_resident", action="store_true", default=_default_phoneme_resident, help="Keep Phoneme Ear resident in VRAM instead of on-demand load + idle eviction (env: AWZEAL_PHONEME_RESIDENT=1)")
+    ap.add_argument("--no-phoneme-resident", dest="phoneme_resident", action="store_false", help="Use on-demand load + idle VRAM eviction for Phoneme Ear (default)")
+    ap.add_argument("--kokoro-lib", default=DEFAULT_KOKORO_LIB, help="Path to libawzeal_kokoro.so for Plane 1 TRT Kokoro-82M TTS")
+    ap.add_argument("--kokoro-plan", default=os.environ.get("AWZEAL_KOKORO_PLAN") or None, help="Optional path to Kokoro TensorRT .plan for /v1/audio/speech (env: AWZEAL_KOKORO_PLAN)")
+    ap.add_argument("--kokoro-voices", default=os.environ.get("AWZEAL_KOKORO_VOICES") or None, help="Optional path to Kokoro voices-v1.0.bin bank (env: AWZEAL_KOKORO_VOICES)")
+    _default_kokoro_resident = os.environ.get("AWZEAL_KOKORO_RESIDENT", "0").strip().lower() in ("1", "true", "yes", "on")
+    ap.add_argument("--kokoro-resident", dest="kokoro_resident", action="store_true", default=_default_kokoro_resident, help="Keep Kokoro TRT engine resident in VRAM instead of on-demand load + idle eviction (env: AWZEAL_KOKORO_RESIDENT=1)")
+    ap.add_argument("--no-kokoro-resident", dest="kokoro_resident", action="store_false", help="Use on-demand load + idle VRAM eviction for Kokoro TTS (default)")
+    ap.add_argument("--chatterbox-t3-lib", default=DEFAULT_CHATTERBOX_T3_LIB, help="Path to libawzeal_chatterbox_t3.so for Plane 1 CUDA Chatterbox-Turbo T3")
+    ap.add_argument("--chatterbox-s3gen-lib", default=DEFAULT_CHATTERBOX_S3GEN_LIB, help="Path to libawzeal_chatterbox_s3gen.so for Plane 1 TRT Chatterbox-Turbo S3Gen")
+    ap.add_argument("--chatterbox-t3-model", default=os.environ.get("AWZEAL_CHATTERBOX_T3_MODEL") or None, help="Optional path to Chatterbox-Turbo T3 GGUF weights (env: AWZEAL_CHATTERBOX_T3_MODEL)")
+    ap.add_argument("--chatterbox-s3gen-plan", default=os.environ.get("AWZEAL_CHATTERBOX_S3GEN_PLAN") or None, help="Optional path to Chatterbox-Turbo S3Gen TRT .plan (env: AWZEAL_CHATTERBOX_S3GEN_PLAN)")
+    ap.add_argument("--chatterbox-voices-dir", default=os.environ.get("AWZEAL_CHATTERBOX_VOICES_DIR") or None, help="Optional directory of Chatterbox voice .npz conditioning files (env: AWZEAL_CHATTERBOX_VOICES_DIR)")
+    ap.add_argument("--chatterbox-tokenizer-dir", default=os.environ.get("AWZEAL_CHATTERBOX_TOKENIZER_DIR") or None, help="Optional directory with Chatterbox BPE vocab.json/merges.txt (env: AWZEAL_CHATTERBOX_TOKENIZER_DIR)")
+    _default_chatterbox_resident = os.environ.get("AWZEAL_CHATTERBOX_RESIDENT", "0").strip().lower() in ("1", "true", "yes", "on")
+    ap.add_argument("--chatterbox-resident", dest="chatterbox_resident", action="store_true", default=_default_chatterbox_resident, help="Keep Chatterbox-Turbo resident in VRAM instead of on-demand load + idle eviction (env: AWZEAL_CHATTERBOX_RESIDENT=1)")
+    ap.add_argument("--no-chatterbox-resident", dest="chatterbox_resident", action="store_false", help="Use on-demand load + idle VRAM eviction for Chatterbox-Turbo TTS (default)")
+    ap.add_argument("--sana-lib", default=DEFAULT_SANA_LIB, help="Path to libawzeal_sana.so for Plane 1 CUDA/TRT SANA-Sprint image generation")
+    ap.add_argument("--sana-plan", default=os.environ.get("AWZEAL_SANA_PLAN") or None, help="Optional path to SANA-Sprint AWSA TRT .plan for /v1/images/generations (env: AWZEAL_SANA_PLAN)")
+    ap.add_argument("--sana-text-enc-plan", default=os.environ.get("AWZEAL_SANA_TEXT_ENC_PLAN") or None, help="Optional path to standalone Gemma-2-2B TRT text_enc.plan for live arbitrary prompts (env: AWZEAL_SANA_TEXT_ENC_PLAN)")
+    _default_sana_on_demand = os.environ.get("AWZEAL_SANA_ON_DEMAND", "1").strip().lower() not in ("0", "false", "no", "off")
+    ap.add_argument("--sana-on-demand", dest="sana_on_demand", action="store_true", default=_default_sana_on_demand, help="Lazy-load SANA TRT .plan on demand and release VRAM when idle (default ON)")
+    ap.add_argument("--no-sana-on-demand", dest="sana_on_demand", action="store_false", help="Keep SANA TRT .plan resident in VRAM")
+    ap.add_argument("--acestep-lib", default=DEFAULT_ACESTEP_LIB, help="Path to libawzeal_acestep.so for Plane 1 CUDA/TRT ACE-Step-1.5 music generation")
+    ap.add_argument("--acestep-plan", default=os.environ.get("AWZEAL_ACESTEP_PLAN") or None, help="Optional path to ACE-Step-1.5 AWAC TRT .plan for /v1/audio/music (env: AWZEAL_ACESTEP_PLAN)")
+    _default_acestep_on_demand = os.environ.get("AWZEAL_ACESTEP_ON_DEMAND", "1").strip().lower() not in ("0", "false", "no", "off")
+    ap.add_argument("--acestep-on-demand", dest="acestep_on_demand", action="store_true", default=_default_acestep_on_demand, help="Lazy-load ACE-Step TRT .plan on demand and release VRAM when idle (default ON)")
+    ap.add_argument("--no-acestep-on-demand", dest="acestep_on_demand", action="store_false", help="Keep ACE-Step TRT .plan resident in VRAM")
+    try:
+        _default_audio_idle = float(os.environ.get("AWZEAL_AUDIO_IDLE_UNLOAD_S", "300.0") or 300.0)
+    except ValueError:
+        _default_audio_idle = 300.0
+    ap.add_argument("--audio-idle-unload-s", type=float, default=_default_audio_idle, help="Idle seconds before evicting Whisper/Phoneme/TTS weights from VRAM (default 300.0)")
+    _default_bc_prewarm = os.environ.get("AWZEAL_BACKCHANNEL_PREWARM", "1").strip().lower() not in ("0", "false", "no", "off")
+    ap.add_argument("--backchannel-prewarm", dest="backchannel_prewarm", action="store_true", default=_default_bc_prewarm, help="Auto-prewarm BackchannelBank on startup so cached_clips > 0 after restart (env: AWZEAL_BACKCHANNEL_PREWARM, default ON)")
+    ap.add_argument("--no-backchannel-prewarm", dest="backchannel_prewarm", action="store_false", help="Disable startup BackchannelBank auto-prewarm")
+    ap.add_argument("--backchannel-prewarm-voices", default=os.environ.get("AWZEAL_BACKCHANNEL_PREWARM_VOICES", ""), help="Comma-separated voices to prewarm in BackchannelBank on startup (default: auto-select chatterbox:aither or kokoro:af_heart)")
+    ap.add_argument("--ontology-slab-dir", default=DEFAULT_SLAB_DIR, help="Read-only directory of Ed25519-signed <tenant>.ont.bin ontology slabs")
+    ap.add_argument("--ontology-pubkey", default=os.environ.get("AWZEAL_ONTOLOGY_PUBKEY", ""), help="Optional 64-hex pinned Ed25519 pubkey for fail-closed .ont.bin verification")
+    ap.add_argument("--extra-aliases", default="", help="Comma-separated additional model IDs advertised in /v1/models")
+    ap.add_argument("--compat-aliases", default="", help="Comma-separated silent inbound backward-compat model aliases (accepted on requests, never advertised in /v1/models)")
+    ap.add_argument("--edits-dir", default="/var/lib/awzeal/edits", help="Directory for persistent training-free hidden-state Edit Layer records")
+    ap.add_argument("--world-model-dir", default="/var/lib/awzeal/worldmodel", help="Directory for persistent World Model Engram tables + AgentConditionedDynamics weights")
+    ap.add_argument("--gpu-permille", type=int, default=1000, help="Fraction of matmul rows offloaded to GPU (0-1000)")
+    ap.add_argument("--self-test", action="store_true", help="Run live HTTP + SSE self-test and exit")
+    return ap
+
+
+def _init_audio_engines(eng: Any, a: argparse.Namespace) -> None:
+    """Attach optional Plane 1 Whisper STT, Phoneme Ear, Kokoro TRT, and Chatterbox CUDA engines gracefully."""
+    eng._whisper_engine = None
+    eng._phoneme_engine = None
+    eng._kokoro_engine = None
+    eng._chatterbox_engine = None
+    idle_s = max(0.0, float(getattr(a, "audio_idle_unload_s", 300.0) or 0.0))
+
+    whisper_model = getattr(a, "whisper_model", None)
+    whisper_lib = getattr(a, "whisper_lib", DEFAULT_WHISPER_LIB)
+    if whisper_model:
+        if not os.path.isfile(whisper_model):
+            print(f"[awzeal-serve] WARN --whisper-model not found ({whisper_model}); Whisper STT disabled", flush=True)
+        elif not os.path.exists(whisper_lib):
+            print(f"[awzeal-serve] WARN --whisper-lib not found ({whisper_lib}); Whisper STT disabled", flush=True)
+        else:
+            try:
+                from awzeal_audio_engine import AwzealAudioEngine
+                eng._whisper_engine = AwzealAudioEngine(
+                    lib_path=whisper_lib,
+                    model_path=whisper_model,
+                    idle_evict_s=idle_s,
+                )
+                print(f"[awzeal-serve] WHISPER STT READY (on-demand) {eng._whisper_engine.status()}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN failed initializing Whisper STT: {exc}", flush=True)
+                eng._whisper_engine = None
+
+    phoneme_model = getattr(a, "phoneme_model", None)
+    phoneme_lib = getattr(a, "phoneme_lib", DEFAULT_PHONEME_LIB)
+    phoneme_vocab = getattr(a, "phoneme_vocab", None)
+    voice_lexicon = getattr(a, "voice_lexicon", None)
+    phoneme_resident = bool(getattr(a, "phoneme_resident", False))
+    if phoneme_model:
+        if not os.path.isfile(phoneme_model):
+            print(f"[awzeal-serve] WARN --phoneme-model not found ({phoneme_model}); Phoneme Ear disabled", flush=True)
+        elif not os.path.exists(phoneme_lib):
+            print(f"[awzeal-serve] WARN --phoneme-lib not found ({phoneme_lib}); Phoneme Ear disabled", flush=True)
+        else:
+            if not phoneme_vocab:
+                sibling = Path(phoneme_model).parent / "vocab.json"
+                if sibling.is_file():
+                    phoneme_vocab = str(sibling)
+            try:
+                from awzeal_phoneme_engine import PhonemeEngine
+                eng._phoneme_engine = PhonemeEngine(
+                    lib_path=phoneme_lib,
+                    model_path=phoneme_model,
+                    vocab_path=phoneme_vocab,
+                    lexicon_path=voice_lexicon,
+                    idle_unload_s=idle_s,
+                    resident=phoneme_resident,
+                )
+                if phoneme_resident and not getattr(eng._phoneme_engine, "loaded", False) and hasattr(eng._phoneme_engine, "load"):
+                    eng._phoneme_engine.load()
+                print(f"[awzeal-serve] PHONEME EAR READY (resident={phoneme_resident}) {eng._phoneme_engine.status()}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN failed initializing Phoneme Ear: {exc}", flush=True)
+                eng._phoneme_engine = None
+
+    kokoro_plan = getattr(a, "kokoro_plan", None)
+    kokoro_lib = getattr(a, "kokoro_lib", DEFAULT_KOKORO_LIB)
+    kokoro_voices = getattr(a, "kokoro_voices", None)
+    kokoro_resident = bool(getattr(a, "kokoro_resident", False))
+    if kokoro_plan:
+        if not os.path.isfile(kokoro_plan):
+            print(f"[awzeal-serve] WARN --kokoro-plan not found ({kokoro_plan}); Kokoro TTS disabled", flush=True)
+        elif not os.path.exists(kokoro_lib):
+            print(f"[awzeal-serve] WARN --kokoro-lib not found ({kokoro_lib}); Kokoro TTS disabled", flush=True)
+        else:
+            if not kokoro_voices:
+                sibling = Path(kokoro_plan).parent / "voices-v1.0.bin"
+                if sibling.is_file():
+                    kokoro_voices = str(sibling)
+            if not kokoro_voices or not os.path.isfile(kokoro_voices):
+                print(f"[awzeal-serve] WARN --kokoro-voices not found ({kokoro_voices}); Kokoro TTS disabled", flush=True)
+            else:
+                try:
+                    from awzeal_kokoro_engine import KokoroEngine
+                    eng._kokoro_engine = KokoroEngine(
+                        lib_path=kokoro_lib,
+                        plan_path=kokoro_plan,
+                        voices_path=kokoro_voices,
+                        lexicon_path=voice_lexicon,
+                        idle_unload_s=idle_s,
+                        resident=kokoro_resident,
+                    )
+                    if kokoro_resident and not getattr(eng._kokoro_engine, "loaded", False) and hasattr(eng._kokoro_engine, "load"):
+                        eng._kokoro_engine.load()
+                    print(f"[awzeal-serve] KOKORO TTS READY (resident={kokoro_resident}) {eng._kokoro_engine.status()}", flush=True)
+                except Exception as exc:
+                    print(f"[awzeal-serve] WARN failed initializing Kokoro TTS: {exc}", flush=True)
+                    eng._kokoro_engine = None
+
+    cb_t3_model = getattr(a, "chatterbox_t3_model", None)
+    cb_s3gen_plan = getattr(a, "chatterbox_s3gen_plan", None)
+    cb_t3_lib = getattr(a, "chatterbox_t3_lib", DEFAULT_CHATTERBOX_T3_LIB)
+    cb_s3gen_lib = getattr(a, "chatterbox_s3gen_lib", DEFAULT_CHATTERBOX_S3GEN_LIB)
+    cb_voices_dir = getattr(a, "chatterbox_voices_dir", None)
+    cb_tok_dir = getattr(a, "chatterbox_tokenizer_dir", None)
+    cb_resident = bool(getattr(a, "chatterbox_resident", False))
+    if cb_t3_model or cb_s3gen_plan:
+        if cb_t3_model and not cb_s3gen_plan:
+            cand_plan = Path(cb_t3_model).parent / "s3gen-meanflow-sm120.plan"
+            if cand_plan.is_file():
+                cb_s3gen_plan = str(cand_plan)
+        if cb_t3_model and not cb_voices_dir:
+            cand_voices = Path(cb_t3_model).parent / "voices"
+            if cand_voices.is_dir():
+                cb_voices_dir = str(cand_voices)
+        if cb_t3_model and not cb_tok_dir:
+            for sub in ("tokenizer", "raw", "."):
+                cand_tok = Path(cb_t3_model).parent / sub
+                if (cand_tok / "vocab.json").is_file():
+                    cb_tok_dir = str(cand_tok)
+                    break
+        if not cb_t3_model or not os.path.isfile(cb_t3_model):
+            print(f"[awzeal-serve] WARN --chatterbox-t3-model not found ({cb_t3_model}); Chatterbox TTS disabled", flush=True)
+        elif not cb_s3gen_plan or not os.path.isfile(cb_s3gen_plan):
+            print(f"[awzeal-serve] WARN --chatterbox-s3gen-plan not found ({cb_s3gen_plan}); Chatterbox TTS disabled", flush=True)
+        elif not os.path.exists(cb_t3_lib):
+            print(f"[awzeal-serve] WARN --chatterbox-t3-lib not found ({cb_t3_lib}); Chatterbox TTS disabled", flush=True)
+        elif not os.path.exists(cb_s3gen_lib):
+            print(f"[awzeal-serve] WARN --chatterbox-s3gen-lib not found ({cb_s3gen_lib}); Chatterbox TTS disabled", flush=True)
+        elif not cb_voices_dir or not os.path.isdir(cb_voices_dir):
+            print(f"[awzeal-serve] WARN --chatterbox-voices-dir not found ({cb_voices_dir}); Chatterbox TTS disabled", flush=True)
+        elif not cb_tok_dir or not os.path.isdir(cb_tok_dir):
+            print(f"[awzeal-serve] WARN --chatterbox-tokenizer-dir not found ({cb_tok_dir}); Chatterbox TTS disabled", flush=True)
+        else:
+            try:
+                from awzeal_chatterbox_engine import ChatterboxEngine
+                eng._chatterbox_engine = ChatterboxEngine(
+                    t3_lib=cb_t3_lib,
+                    s3gen_lib=cb_s3gen_lib,
+                    t3_model=cb_t3_model,
+                    s3gen_plan=cb_s3gen_plan,
+                    voices_dir=cb_voices_dir,
+                    tokenizer_dir=cb_tok_dir,
+                    lexicon_path=voice_lexicon,
+                    idle_unload_s=idle_s,
+                    resident=cb_resident,
+                )
+                if cb_resident and not getattr(eng._chatterbox_engine, "loaded", False) and hasattr(eng._chatterbox_engine, "load"):
+                    eng._chatterbox_engine.load()
+                print(f"[awzeal-serve] CHATTERBOX TTS READY (resident={cb_resident}) {eng._chatterbox_engine.status()}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN failed initializing Chatterbox TTS: {exc}", flush=True)
+                eng._chatterbox_engine = None
+
+    eng._sana_engine = None
+    sana_plan = getattr(a, "sana_plan", None)
+    sana_text_enc_plan = getattr(a, "sana_text_enc_plan", None)
+    sana_lib = getattr(a, "sana_lib", DEFAULT_SANA_LIB)
+    sana_on_demand = bool(getattr(a, "sana_on_demand", True))
+    if sana_plan:
+        if not os.path.isfile(sana_plan):
+            print(f"[awzeal-serve] WARN --sana-plan not found ({sana_plan}); SANA image gen disabled", flush=True)
+        elif not os.path.exists(sana_lib):
+            print(f"[awzeal-serve] WARN --sana-lib not found ({sana_lib}); SANA image gen disabled", flush=True)
+        else:
+            try:
+                from awzeal_sana_engine import AwzealSanaEngine
+                eng._sana_engine = AwzealSanaEngine(
+                    plan_path=sana_plan,
+                    lib_path=sana_lib,
+                    on_demand=sana_on_demand,
+                    idle_unload_s=idle_s,
+                    text_enc_plan_path=sana_text_enc_plan,
+                )
+                print(f"[awzeal-serve] SANA IMAGE READY (on_demand={sana_on_demand}) {eng._sana_engine.status()}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN failed initializing SANA image engine: {exc}", flush=True)
+                eng._sana_engine = None
+
+    eng._acestep_engine = None
+    acestep_plan = getattr(a, "acestep_plan", None)
+    acestep_lib = getattr(a, "acestep_lib", DEFAULT_ACESTEP_LIB)
+    acestep_on_demand = bool(getattr(a, "acestep_on_demand", True))
+    if acestep_plan:
+        if not os.path.isfile(acestep_plan):
+            print(f"[awzeal-serve] WARN --acestep-plan not found ({acestep_plan}); ACE-Step music gen disabled", flush=True)
+        elif not os.path.exists(acestep_lib):
+            print(f"[awzeal-serve] WARN --acestep-lib not found ({acestep_lib}); ACE-Step music gen disabled", flush=True)
+        else:
+            try:
+                from awzeal_acestep_engine import AwzealAceStepEngine
+                eng._acestep_engine = AwzealAceStepEngine(
+                    plan_path=acestep_plan,
+                    lib_path=acestep_lib,
+                    on_demand=acestep_on_demand,
+                )
+                print(f"[awzeal-serve] ACESTEP MUSIC READY (on_demand={acestep_on_demand}) {eng._acestep_engine.status()}", flush=True)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN failed initializing ACE-Step music engine: {exc}", flush=True)
+                eng._acestep_engine = None
+
+    eng._plane1_registry = None
+    try:
+        from awzeal_plane1_registry import Plane1Registry
+        eng._plane1_registry = Plane1Registry(
+            sana_engine=eng._sana_engine,
+            acestep_engine=eng._acestep_engine,
+            idle_unload_s=idle_s,
+        )
+        p1_st = eng._plane1_registry.status()
+        print(
+            f"[awzeal-serve] PLANE1 REGISTRY READY (so={p1_st['so_present_count']}/{p1_st['cartridge_count']}, "
+            f"plans={p1_st['plan_present_count']}/{p1_st['cartridge_count']}, vram={p1_st['total_vram_mib']} MiB)",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[awzeal-serve] WARN failed initializing Plane-1 registry: {exc}", flush=True)
+        eng._plane1_registry = None
+
+
+def _prewarm_backchannel_bank(
+    eng: Any,
+    plane: Any = None,
+    *,
+    voices: list[str] | tuple[str, ...] | None = None,
+    kinds: tuple[str, ...] = ("ack", "action"),
+    speed: float = 1.0,
+    bank: Any = None,
+    async_bg: bool = True,
+) -> Any:
+    """Auto-prewarm the process-wide BackchannelBank on startup so cached_clips > 0 after restart.
+
+    Runs in a daemon background thread by default (async_bg=True) using EMBED_LANE_P1 so
+    server readiness and interactive P0 audio requests are never blocked. When async_bg=False,
+    runs synchronously and returns the number of clips warmed.
+    """
+    k_eng = getattr(eng, "_kokoro_engine", None)
+    c_eng = getattr(eng, "_chatterbox_engine", None)
+    has_cb = _chatterbox_engine_available(c_eng)
+    has_ko = _kokoro_engine_available(k_eng)
+    if not (has_cb or has_ko):
+        return None if async_bg else 0
+
+    explicit_voices = [str(v).strip() for v in (voices or ()) if str(v).strip()]
+    if explicit_voices:
+        target_voices = explicit_voices
+    elif has_cb:
+        target_voices = ["chatterbox:aither"]
+    else:
+        target_voices = ["kokoro:af_heart"]
+
+    if bank is None:
+        from awzeal_duplex import _GLOBAL_BACKCHANNEL_BANK
+        target_bank = _GLOBAL_BACKCHANNEL_BANK
+    else:
+        target_bank = bank
+
+    def _startup_tts_dispatch(
+        text_in: str,
+        *,
+        voice: str = "chatterbox:aither",
+        ear_qa: str = "off",
+        max_rerolls: int = 0,
+        return_phonemes: bool = False,
+        speed: float = 1.0,
+    ) -> dict[str, Any]:
+        route_backend, voice_id = _resolve_tts_route("", voice, k_eng, c_eng)
+        if route_backend == "kokoro":
+            tts_eng = k_eng
+            if not _kokoro_engine_available(tts_eng):
+                return {"ok": False, "error": "Kokoro TTS not configured"}
+        else:
+            tts_eng = c_eng
+            if not _chatterbox_engine_available(tts_eng):
+                return {"ok": False, "error": "Chatterbox TTS not configured"}
+
+        audio_sched = getattr(plane, "audio_scheduler", None) if plane is not None else None
+        if audio_sched is not None:
+            ok, _wait_ms = audio_sched.acquire(EMBED_LANE_P1)
+            if not ok:
+                return {"ok": False, "error": "audio microscheduler queue timeout"}
+        try:
+            return _call_tts_synthesize(
+                tts_eng,
+                text_in,
+                voice=voice_id,
+                speed=speed,
+                phoneme_engine=None,
+                ear_qa="off",
+                max_rerolls=0,
+                return_phonemes=False,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if audio_sched is not None:
+                audio_sched.release()
+
+    def _run_warm() -> int:
+        t0 = time.monotonic()
+        total = 0
+        tried: list[str] = []
+        for v in target_voices:
+            tried.append(v)
+            try:
+                total += int(target_bank.warm(_startup_tts_dispatch, voice=v, speed=speed, kinds=kinds) or 0)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN backchannel prewarm failed for voice={v}: {exc}", flush=True)
+        # If auto-selected Chatterbox voice produced 0 clips and Kokoro is available, fall back so cached_clips > 0.
+        if total == 0 and not explicit_voices and has_ko and "kokoro:af_heart" not in tried:
+            tried.append("kokoro:af_heart")
+            try:
+                total += int(target_bank.warm(_startup_tts_dispatch, voice="kokoro:af_heart", speed=speed, kinds=kinds) or 0)
+            except Exception as exc:
+                print(f"[awzeal-serve] WARN backchannel prewarm fallback failed for kokoro:af_heart: {exc}", flush=True)
+        st = target_bank.status()
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        print(
+            f"[awzeal-serve] BACKCHANNEL BANK PREWARMED voices={tried} warmed={total} "
+            f"cached_clips={st.get('cached_clips', 0)} elapsed_ms={elapsed_ms}",
+            flush=True,
+        )
+        return total
+
+    if not async_bg:
+        return _run_warm()
+
+    th = threading.Thread(target=_run_warm, daemon=True, name="awzeal-bc-prewarm")
+    th.start()
+    return th
+
+
+def main() -> int:
+    ap = build_arg_parser()
+    a = ap.parse_args()
+
+    eng = AwzealBonsaiEngine(a.lib, a.model, a.alias, ctx=a.ctx, arena_mb=a.arena_mb, threads=a.threads, cuda_lib_path=a.cuda_lib)
+    eng.num_slots = max(1, a.slots)
+    eng.draft_url = a.draft_url
+    eng.draft_k = max(1, min(16, a.draft_k))
+    eng.extra_aliases = [x.strip() for x in a.extra_aliases.split(",") if x.strip()]
+    eng.compat_aliases = [x.strip() for x in a.compat_aliases.split(",") if x.strip()]
+    eng._edit_bank = EditBank(a.edits_dir)
+    eng._world_model = WorldModelEngine(a.world_model_dir)
+    eng._embed_engine = OmniEmbedEngine(
+        lib_path=a.embed_lib,
+        slab_dir=a.ontology_slab_dir,
+        expected_pubkey_hex=a.ontology_pubkey or None,
+    ) if os.path.exists(a.embed_lib) else None
+    if eng._embed_engine is not None:
+        print(f"[awzeal-serve] EMBED LIB READY path={a.embed_lib} slab_dir={a.ontology_slab_dir}", flush=True)
+    eng._slot_meta = {i: {"id": i, "state": "idle", "filename": None, "bytes": 0} for i in range(eng.num_slots)}
+    if a.cuda_lib:
+        eng.attach_cuda(a.cuda_lib, gpu_permille=a.gpu_permille)
+        print(f"[awzeal-serve] CUDA ATTACHED gpu_permille={a.gpu_permille}", flush=True)
+        if eng._world_model.load_from_dir(eng._cuda_lib, eng._lock):
+            print(f"[awzeal-serve] WORLD MODEL LOADED {eng._world_model.status()}", flush=True)
+    if a.mmproj:
+        eng.attach_mmproj(a.mmproj)
+        print(f"[awzeal-serve] MMPROJ ATTACHED path={a.mmproj} patch={eng.mm_patch} merge={eng.mm_merge} proj_dim={eng.mm_proj_dim}", flush=True)
+    if a.embed_model and eng._embed_engine is not None:
+        est = eng._embed_engine.load_model(a.embed_model, q8_resident=1)
+        print(f"[awzeal-serve] OMNI-EMBED LOADED {est}", flush=True)
+    _init_audio_engines(eng, a)
+    plane = AwzealControlPlane(
+        eng,
+        interactive_slots=a.interactive_slots,
+        queue_timeout_s=a.queue_timeout_s,
+        busy_fallback_url=a.busy_fallback_url,
+        busy_fallback_model=a.busy_fallback_model,
+        busy_wait_s=a.busy_wait_s,
+        cascade_url=a.cascade_url,
+        cascade_model=a.cascade_model,
+        interactive_preempt=a.interactive_preempt,
+        max_slot_age_s=a.max_slot_age_s,
+        busy_no_think=a.busy_no_think,
+    )
+    if getattr(eng, "_chatterbox_engine", None) is not None:
+        eng._chatterbox_engine._vram_free_mb_fn = lambda: plane.telemetry._nvml.read().get("vram_free_mb")
+    if getattr(a, "backchannel_prewarm", True) and not a.self_test:
+        bc_voices = [v.strip() for v in str(getattr(a, "backchannel_prewarm_voices", "") or "").split(",") if v.strip()]
+        _prewarm_backchannel_bank(eng, plane, voices=bc_voices or None, async_bg=True)
+    print(
+        f"[awzeal-serve] READY http://{a.host}:{a.port} model={eng.alias} gguf={Path(a.model).name} "
+        f"load_ms={eng.load_ms} arena={eng.arena_used_mb}MB threads={eng.threads} "
+        f"slots={plane.scheduler.total_slots} interactive_reserved={plane.scheduler.interactive_slots} "
+        f"interactive_preempt={plane.scheduler.interactive_preempt} busy_no_think={plane.scheduler.busy_no_think} "
+        f"max_slot_age_s={plane.scheduler.max_slot_age_s}",
+        flush=True,
+    )
+    handler_cls = make_handler(eng, control_plane=plane)
+    srv = ThreadingHTTPServer((a.host, a.port), handler_cls)
+    embed_srv = None
+    if getattr(a, "embed_port", 0) and int(a.embed_port) != int(a.port):
+        embed_srv = ThreadingHTTPServer((a.host, int(a.embed_port)), handler_cls)
+        threading.Thread(target=embed_srv.serve_forever, daemon=True, name="awzeal-embed-http").start()
+        print(f"[awzeal-serve] EMBED COMPAT PORT READY http://{a.host}:{a.embed_port}", flush=True)
+    if a.self_test:
+        import urllib.request
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://{a.host}:{srv.server_address[1]}"
+        try:
+            health = urllib.request.urlopen(f"{base}/health", timeout=10).read().decode()
+            print("HEALTH:", health)
+            models = urllib.request.urlopen(f"{base}/v1/models", timeout=10).read().decode()
+            print("MODELS:", models)
+            body = json.dumps({
+                "model": eng.alias,
+                "messages": [{"role": "user", "content": "What is the capital of France? Answer in one short sentence."}],
+                "max_tokens": 24,
+            }).encode()
+            req = urllib.request.Request(f"{base}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+            resp = urllib.request.urlopen(req, timeout=180).read().decode()
+            print("CHAT:", resp)
+            req2 = urllib.request.Request(f"{base}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+            resp2 = urllib.request.urlopen(req2, timeout=180).read().decode()
+            print("CHAT_WARM:", resp2)
+            sse_body = json.dumps({
+                "model": eng.alias,
+                "messages": [{"role": "user", "content": "Say hello in 3 words."}],
+                "max_tokens": 12,
+                "stream": True,
+            }).encode()
+            sse_req = urllib.request.Request(f"{base}/v1/chat/completions", data=sse_body, headers={"Content-Type": "application/json"})
+            sse_lines = urllib.request.urlopen(sse_req, timeout=180).read().decode().splitlines()
+            print("SSE_LINES:", len(sse_lines), "FIRST:", sse_lines[0] if sse_lines else "", "LAST:", sse_lines[-1] if sse_lines else "")
+            assert '"finish_reason": "stop"' in resp
+            assert any("[DONE]" in l for l in sse_lines)
+            if a.cuda_lib:
+                print("CUDA_STATS:", json.dumps(eng.cuda_stats()))
+            print("AWZEAL_SERVE_E2E=PASS")
+        finally:
+            eng._stop = True
+            srv.shutdown()
+            for _aeng in (
+                getattr(eng, "_whisper_engine", None),
+                getattr(eng, "_phoneme_engine", None),
+                getattr(eng, "_kokoro_engine", None),
+                getattr(eng, "_chatterbox_engine", None),
+            ):
+                if _aeng is not None and hasattr(_aeng, "close"):
+                    try:
+                        _aeng.close()
+                    except Exception:
+                        pass
+        return 0
+    import signal
+    _shutdown_once = threading.Event()
+
+    def _drain_and_shutdown(sig_name: str) -> None:
+        print(f"[awzeal-serve] {sig_name} received; draining HTTP + Plane-1 CUDA engines...", flush=True)
+        try:
+            eng._stop = True
+        except Exception:
+            pass
+        for _s in (srv, embed_srv):
+            if _s is not None:
+                try:
+                    _s.shutdown()
+                except Exception:
+                    pass
+        p1_reg = getattr(eng, "_plane1_registry", None)
+        if p1_reg is not None and hasattr(p1_reg, "close_all"):
+            try:
+                p1_reg.close_all()
+            except Exception:
+                pass
+        for _aeng in (
+            getattr(eng, "_whisper_engine", None),
+            getattr(eng, "_phoneme_engine", None),
+            getattr(eng, "_kokoro_engine", None),
+            getattr(eng, "_chatterbox_engine", None),
+            getattr(eng, "_sana_engine", None),
+            getattr(eng, "_acestep_engine", None),
+        ):
+            if _aeng is not None and hasattr(_aeng, "close"):
+                try:
+                    _aeng.close()
+                except Exception:
+                    pass
+        print(f"[awzeal-serve] {sig_name} drain complete; exiting 0", flush=True)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if _shutdown_once.is_set():
+            return
+        _shutdown_once.set()
+        sig_name = signal.Signals(signum).name
+        # Hard safety watchdog so podman stop never times out into SIGKILL/219
+        def _watchdog() -> None:
+            time.sleep(4.0)
+            os._exit(0)
+        threading.Thread(target=_watchdog, daemon=True, name="awzeal-sigterm-watchdog").start()
+        threading.Thread(target=_drain_and_shutdown, args=(sig_name,), daemon=True, name="awzeal-sigterm-drain").start()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
+
+    try:
+        srv.serve_forever()
+    finally:
+        if not _shutdown_once.is_set():
+            _shutdown_once.set()
+            _drain_and_shutdown("FINALLY")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

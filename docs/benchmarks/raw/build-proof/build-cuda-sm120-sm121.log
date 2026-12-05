@@ -1,0 +1,69 @@
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 12.9.0
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+WARNING: The NVIDIA Driver was not detected.  GPU functionality will not be available.
+   Use the NVIDIA Container Toolkit to start this container with GPU support; see
+   https://docs.nvidia.com/datacenter/cloud-native/ .
+
+Cuda compilation tools, release 12.9, V12.9.41
+Build cuda_12.9.r12.9/compiler.35813241_0
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_cuda.so src/cuda/awzeal_cuda_hooks.cu -lcublas
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_embed.so src/cuda/awzeal_embed.cu -lcublas -ldl
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_whisper.so src/cuda/awzeal_whisper.cu -lcublas
+src/cuda/awzeal_gpu_fwd.cu(366): warning #550-D: variable "s_o" was set but never used
+      __attribute__((shared)) float s_q[256], s_k[256], s_o[256];
+                                                        ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+src/cuda/awzeal_mmproj.cu(695): warning #550-D: variable "tile_elems" was set but never used
+      int tile_elems = 32 * d_head;
+          ^
+
+src/cuda/awzeal_cuda_hooks.cu(935): warning #177-D: function "shutdown_ring_atexit" was declared but never referenced
+  static void shutdown_ring_atexit(void) {
+              ^
+
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_phoneme.so src/cuda/awzeal_phoneme.cu -lcublas
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_chatterbox_t3.so src/cuda/awzeal_chatterbox_t3.cu -lcublas
+src/cuda/awzeal_gpu_fwd.cu(366): warning #550-D: variable "s_o" was set but never used
+      __attribute__((shared)) float s_q[256], s_k[256], s_o[256];
+                                                        ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+src/cuda/awzeal_mmproj.cu(695): warning #550-D: variable "tile_elems" was set but never used
+      int tile_elems = 32 * d_head;
+          ^
+
+src/cuda/awzeal_cuda_hooks.cu(935): warning #177-D: function "shutdown_ring_atexit" was declared but never referenced
+  static void shutdown_ring_atexit(void) {
+              ^
+
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_qwen4_gguf.so src/cuda/awzeal_qwen4_gguf.cu -lcublas
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_qwen4_moe.so src/cuda/awzeal_qwen4_moe.cu -lcublas
+src/cuda/awzeal_qwen4_gguf.cu(593): warning #550-D: variable "s_o" was set but never used
+      __attribute__((shared)) float s_q[128], s_k[128], s_o[128];
+                                                        ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+src/cuda/awzeal_qwen4_gguf.cu(593): warning #550-D: variable "s_o" was set but never used
+      __attribute__((shared)) float s_q[128], s_k[128], s_o[128];
+                                                        ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+nvcc -O3 -shared -Xcompiler -fPIC -gencode arch=compute_120,code=sm_120 -gencode arch=compute_121,code=sm_121 -Isrc -Isrc/cuda -o build/libawzeal_qwen4_v2.so src/cuda/awzeal_qwen4_v2.cu -lcublas

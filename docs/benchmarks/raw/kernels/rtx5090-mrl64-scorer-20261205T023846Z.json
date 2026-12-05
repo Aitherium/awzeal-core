@@ -1,0 +1,67 @@
+{
+  "lib": "build/libawzeal_embed.so",
+  "D": 64,
+  "gpu_before": [
+    "NVIDIA GeForce RTX 5090, 99, 30457, 32607"
+  ],
+  "started_utc": "2026-12-05T02:38:47Z",
+  "runs": {
+    "N2048_B1": {
+      "kernel_us_p50": 8.544,
+      "kernel_us_min": 5.792,
+      "block_scores_per_s_p50": 239700384,
+      "max_abs_cos_err_vs_fp64": 6.641145966490569e-08
+    },
+    "N2048_B16": {
+      "kernel_us_p50": 11.2,
+      "kernel_us_min": 5.792,
+      "block_scores_per_s_p50": 2925714336,
+      "max_abs_cos_err_vs_fp64": 1.2480441724527225e-07
+    },
+    "N2048_B64": {
+      "kernel_us_p50": 19.264,
+      "kernel_us_min": 14.528,
+      "block_scores_per_s_p50": 6803986733,
+      "max_abs_cos_err_vs_fp64": 1.2574049107483276e-07
+    },
+    "N10000_B1": {
+      "kernel_us_p50": 8.224,
+      "kernel_us_min": 5.696,
+      "block_scores_per_s_p50": 1215953311,
+      "max_abs_cos_err_vs_fp64": 9.489854568833778e-08
+    },
+    "N10000_B16": {
+      "kernel_us_p50": 16.8,
+      "kernel_us_min": 15.232,
+      "block_scores_per_s_p50": 9523809956,
+      "max_abs_cos_err_vs_fp64": 1.2850932079588873e-07
+    },
+    "N10000_B64": {
+      "kernel_us_p50": 51.296,
+      "kernel_us_min": 48.96,
+      "block_scores_per_s_p50": 12476606942,
+      "max_abs_cos_err_vs_fp64": 1.2680325484071275e-07
+    },
+    "N100000_B1": {
+      "kernel_us_p50": 16.544,
+      "kernel_us_min": 11.936,
+      "block_scores_per_s_p50": 6044487896,
+      "max_abs_cos_err_vs_fp64": 7.260273365838898e-08
+    },
+    "N100000_B16": {
+      "kernel_us_p50": 119.68,
+      "kernel_us_min": 116.32,
+      "block_scores_per_s_p50": 13368983923,
+      "max_abs_cos_err_vs_fp64": 1.1818537060115375e-07
+    },
+    "N100000_B64": {
+      "kernel_us_p50": 450.208,
+      "kernel_us_min": 446.08,
+      "block_scores_per_s_p50": 14215651186,
+      "max_abs_cos_err_vs_fp64": 1.2364848045454124e-07
+    }
+  },
+  "gpu_after": [
+    "NVIDIA GeForce RTX 5090, 99, 30525, 32607"
+  ]
+}

@@ -6,10 +6,10 @@
  *   - Pure CUDA + cuBLAS + POSIX mmap + dynamic OpenSSL Ed25519 verify.
  *   - Zero PyTorch, zero extra CUDA context, zero DB/secret/ops-daemon code.
  *
- * Build (inside localhost/aither-a2f-base:cuda12.9-trt10.13):
+ * Build (inside a CUDA 12.9 + TensorRT 10.13 devel image):
  *   nvcc -O3 -shared -Xcompiler -fPIC \
  *     -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 \
- *     /opt/awzeal/awzeal_embed.cu -lcublas -ldl -o /opt/awzeal/out-bonsai/libawzeal_embed.so
+ *     src/cuda/awzeal_embed.cu -lcublas -ldl -o build/libawzeal_embed.so
  */
 
 #include <cuda_runtime.h>

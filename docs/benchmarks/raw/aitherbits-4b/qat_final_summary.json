@@ -1,0 +1,30 @@
+{
+  "model": "/workspace/models/qwen35-4b",
+  "corpus_jsonl": "/workspace/corpus/active_corpus.jsonl",
+  "elapsed_min": 121.18,
+  "step0_eval": {
+    "teacher_ppl": 13.189,
+    "student_ppl": 73.3328,
+    "val_kl_fwd": 2.106,
+    "ppl_ratio": 5.5601
+  },
+  "final_eval": {
+    "teacher_ppl": 13.189,
+    "student_ppl": 12.6323,
+    "val_kl_fwd": 0.312641,
+    "ppl_ratio": 0.9578
+  },
+  "kl_reduction_x": 6.74,
+  "step0_smoke": {
+    "math_logic": "",
+    "code_merge": ""
+  },
+  "final_smoke": {
+    "math_logic": "17 * 23 + 41 = 391.",
+    "code_merge": ""
+  },
+  "experts_manifest": "/workspace/runs/aither-bits-4b/export_final/qwen4_ptq1_experts.json",
+  "experts_bin_bytes": 495452160,
+  "out_gguf": "/workspace/runs/aither-bits-4b/AitherBits-4B-Qwen35-PTQ1_0.gguf",
+  "out_gguf_bytes": 2571373856
+}

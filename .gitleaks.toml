@@ -1,0 +1,20 @@
+# gitleaks configuration: default rules plus reviewed false positives.
+# Each allowlisted pattern was inspected by hand. They are GGUF metadata key comparisons
+# and a test canary string. None is a credential.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "GGUF metadata key comparisons (strcmp(key, \"t3.speaker_dim\") etc.)"
+regexTarget = "line"
+regexes = ['''strcmp\(key, "[A-Za-z0-9_.]+"\)''']
+
+[[allowlists]]
+description = "Telemetry-redaction test canary (asserts prompts never leak into SSE)"
+regexTarget = "line"
+regexes = ['''secret_prompt = "SECRET_PROMPT_CANARY_987654"''']
+
+[[allowlists]]
+description = "Kernel benchmark parameter name"
+regexTarget = "line"
+regexes = ['''int qsa_attend_tokens''']

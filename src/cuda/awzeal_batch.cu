@@ -316,6 +316,141 @@ __global__ void k_gqa_attn_b(
     o_rows[(size_t)b * OW + (size_t)h * D + i] = out_v;
 }
 
+__global__ void k_qk_norm_rope_kv_b_f16(
+    float * __restrict__ q_rows, float * __restrict__ k_rows, const float * __restrict__ v_rows,
+    const float * __restrict__ q_norm, const float * __restrict__ k_norm,
+    __half * __restrict__ kc_f16_base, __half * __restrict__ vc_f16_base,
+    size_t slot_f16_stride, size_t layer_f16_off,
+    const uint32_t * __restrict__ d_slots, const uint32_t * __restrict__ d_positions,
+    const int32_t * __restrict__ d_slot_rope_delta,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t QW, uint32_t KW, uint32_t n_rot,
+    float eps, float rope_base, int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale
+) {
+    const uint32_t blk = blockIdx.x;
+    const uint32_t b   = blockIdx.y;
+    const uint32_t i   = threadIdx.x;
+    if (i >= D) return;
+
+    const uint32_t slot = d_slots[b];
+    const uint32_t pos  = d_positions[b];
+    const int32_t  rpos = (int32_t)pos - (d_slot_rope_delta ? d_slot_rope_delta[slot] : 0);
+    float *q_buf = q_rows + (size_t)b * QW;
+    float *k_buf = k_rows + (size_t)b * KW;
+    const float *v_buf = v_rows + (size_t)b * KW;
+
+    const int is_k = (blk >= H);
+    const uint32_t h = is_k ? (blk - H) : blk;
+    float *vec = is_k ? (k_buf + (size_t)h * D) : (q_buf + (size_t)h * QS);
+    const float *nw = is_k ? k_norm : q_norm;
+
+    __shared__ float s_v[256];
+    float val = vec[i];
+    double sq = (double)val * (double)val;
+    __shared__ double s_rms[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0u) s_rms[wid] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        double tot = 0.0;
+        uint32_t nw_cnt = (D + 31u) >> 5;
+        for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
+        s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+    }
+    __syncthreads();
+    s_v[i] = (val * (float)s_rms[0]) * nw[i];
+    __syncthreads();
+
+    uint32_t half_r = n_rot >> 1;
+    if (i < half_r) {
+        double theta = (double)rpos * pow((double)rope_base, -2.0 * (double)i / (double)n_rot);
+        float th = (float)theta, ms = 1.0f;
+        if (yarn) {
+            float ti = y_fs * th;
+            float orig = th;
+            th = ti;
+            ms = y_attn;
+            if (y_ext != 0.0f) {
+                float den = y_corr1 - y_corr0;
+                float y = ((float)i - y_corr0) / (den > 0.001f ? den : 0.001f);
+                float ramp = (1.0f - fminf(fmaxf(y, 0.0f), 1.0f)) * y_ext;
+                th = ti * (1.0f - ramp) + orig * ramp;
+                ms = y_mscale;
+            }
+        }
+        float sn = sinf(th) * ms, cs = cosf(th) * ms;
+        float x0 = s_v[i], x1 = s_v[i + half_r];
+        s_v[i] = x0 * cs - x1 * sn;
+        s_v[i + half_r] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+
+    vec[i] = s_v[i];
+    if (is_k) {
+        __half *kc_f16 = kc_f16_base + (size_t)slot * slot_f16_stride + layer_f16_off;
+        __half *vc_f16 = vc_f16_base + (size_t)slot * slot_f16_stride + layer_f16_off;
+        size_t head_idx = (size_t)pos * HK + h;
+        kc_f16[head_idx * D + i] = __float2half_rn(s_v[i]);
+        vc_f16[head_idx * D + i] = __float2half_rn(v_buf[(size_t)h * D + i]);
+    }
+}
+
+__global__ void k_gqa_attn_b_f16(
+    const float * __restrict__ q_rows,
+    const __half * __restrict__ kc_f16_base, const __half * __restrict__ vc_f16_base,
+    size_t slot_f16_stride, size_t layer_f16_off,
+    const uint32_t * __restrict__ d_slots, const uint32_t * __restrict__ d_positions,
+    float * __restrict__ o_rows,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t QW, uint32_t OW, int dense
+) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t i = threadIdx.x;
+    if (i >= D) return;
+
+    const uint32_t slot  = d_slots[b];
+    const uint32_t n_pos = d_positions[b] + 1u;
+    const __half *kc_f16 = kc_f16_base + (size_t)slot * slot_f16_stride + layer_f16_off;
+    const __half *vc_f16 = vc_f16_base + (size_t)slot * slot_f16_stride + layer_f16_off;
+
+    const uint32_t kh = h / (H / HK);
+    const float *q    = q_rows + (size_t)b * QW + (size_t)h * QS;
+    const float *gate = q + D;
+    const float kq_scale = rsqrtf((float)D);
+    const float q_i = q[i];
+
+    float m_max = -3.0e38f, l_sum = 0.0f, acc_o = 0.0f;
+    __shared__ float s_dot[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    uint32_t nw = (D + 31u) >> 5;
+
+    for (uint32_t p = 0; p < n_pos; p++) {
+        size_t head_idx = (size_t)p * HK + kh;
+        float kv = __half2float(kc_f16[head_idx * D + i]);
+        float vv = __half2float(vc_f16[head_idx * D + i]);
+        float prod = kv * q_i;
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0u) s_dot[wid] = prod;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (uint32_t k = 0; k < nw; k++) tot += s_dot[k];
+            s_dot[0] = tot * kq_scale;
+        }
+        __syncthreads();
+        float s = s_dot[0];
+        float m_new = fmaxf(m_max, s);
+        float exp_old = expf(m_max - m_new);
+        float exp_cur = expf(s - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        acc_o = acc_o * exp_old + exp_cur * vv;
+        m_max = m_new;
+    }
+    float out_v = acc_o / l_sum;
+    if (!dense) out_v *= d_sigmoid(gate[i]);
+    o_rows[(size_t)b * OW + (size_t)h * D + i] = out_v;
+}
+
 /* Split-K FlashDecoding Stage 1: 16 splits x 8 warps/block = 128 parallel warps per head,
  * ZERO __syncthreads() inside the KV loop, 100% coalesced 64B/32B TurboQuant KV loads! */
 __global__ void k_gqa_attn_split_b(
@@ -630,8 +765,10 @@ extern "C" int awzeal_cuda_slot_fork_slice(
     const uint32_t HK = (uint32_t)m->n_head_kv, D4 = (uint32_t)(m->head_dim >> 2);
     const size_t tok_q_bytes = (size_t)HK * D4;
     const size_t tok_s_elems = (size_t)HK;
+    const size_t tok_f16_elems = (size_t)HK * (size_t)m->head_dim;
     const size_t kv_q_stride = gm->kv_q_bytes;
     const size_t kv_s_stride = gm->kv_s_bytes / sizeof(__half);
+    const size_t kv_f16_stride = gm->kv_f16_bytes / sizeof(__half);
 
     uint32_t dst_pos = 0;
     for (uint32_t sp = 0; sp < n_spans; sp++) {
@@ -639,20 +776,30 @@ extern "C" int awzeal_cuda_slot_fork_slice(
         if (ln == 0u) continue;
         if ((int64_t)(st + ln) > m->ctx || (int64_t)(dst_pos + ln) > m->ctx) return -3;
         for (int64_t a = 0; a < m->n_attn; a++) {
-            size_t lq_off = (size_t)a * (size_t)m->ctx * tok_q_bytes;
-            size_t ls_off = (size_t)a * (size_t)m->ctx * tok_s_elems;
-            const uint8_t *skq = gm->d_kc_q + (size_t)src_slot * kv_q_stride + lq_off + (size_t)st * tok_q_bytes;
-            uint8_t       *dkq = gm->d_kc_q + (size_t)dst_slot * kv_q_stride + lq_off + (size_t)dst_pos * tok_q_bytes;
-            const uint8_t *svq = gm->d_vc_q + (size_t)src_slot * kv_q_stride + lq_off + (size_t)st * tok_q_bytes;
-            uint8_t       *dvq = gm->d_vc_q + (size_t)dst_slot * kv_q_stride + lq_off + (size_t)dst_pos * tok_q_bytes;
-            const __half  *sks = gm->d_kc_s + (size_t)src_slot * kv_s_stride + ls_off + (size_t)st * tok_s_elems;
-            __half        *dks = gm->d_kc_s + (size_t)dst_slot * kv_s_stride + ls_off + (size_t)dst_pos * tok_s_elems;
-            const __half  *svs = gm->d_vc_s + (size_t)src_slot * kv_s_stride + ls_off + (size_t)st * tok_s_elems;
-            __half        *dvs = gm->d_vc_s + (size_t)dst_slot * kv_s_stride + ls_off + (size_t)dst_pos * tok_s_elems;
-            cudaMemcpyAsync(dkq, skq, (size_t)ln * tok_q_bytes, cudaMemcpyDeviceToDevice, gm->stream);
-            cudaMemcpyAsync(dvq, svq, (size_t)ln * tok_q_bytes, cudaMemcpyDeviceToDevice, gm->stream);
-            cudaMemcpyAsync(dks, sks, (size_t)ln * tok_s_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
-            cudaMemcpyAsync(dvs, svs, (size_t)ln * tok_s_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
+            if (gm->kv_fp16) {
+                size_t lf_off = (size_t)a * (size_t)m->ctx * tok_f16_elems;
+                const __half *sk = gm->d_kc_f16 + (size_t)src_slot * kv_f16_stride + lf_off + (size_t)st * tok_f16_elems;
+                __half       *dk = gm->d_kc_f16 + (size_t)dst_slot * kv_f16_stride + lf_off + (size_t)dst_pos * tok_f16_elems;
+                const __half *sv = gm->d_vc_f16 + (size_t)src_slot * kv_f16_stride + lf_off + (size_t)st * tok_f16_elems;
+                __half       *dv = gm->d_vc_f16 + (size_t)dst_slot * kv_f16_stride + lf_off + (size_t)dst_pos * tok_f16_elems;
+                cudaMemcpyAsync(dk, sk, (size_t)ln * tok_f16_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
+                cudaMemcpyAsync(dv, sv, (size_t)ln * tok_f16_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
+            } else {
+                size_t lq_off = (size_t)a * (size_t)m->ctx * tok_q_bytes;
+                size_t ls_off = (size_t)a * (size_t)m->ctx * tok_s_elems;
+                const uint8_t *skq = gm->d_kc_q + (size_t)src_slot * kv_q_stride + lq_off + (size_t)st * tok_q_bytes;
+                uint8_t       *dkq = gm->d_kc_q + (size_t)dst_slot * kv_q_stride + lq_off + (size_t)dst_pos * tok_q_bytes;
+                const uint8_t *svq = gm->d_vc_q + (size_t)src_slot * kv_q_stride + lq_off + (size_t)st * tok_q_bytes;
+                uint8_t       *dvq = gm->d_vc_q + (size_t)dst_slot * kv_q_stride + lq_off + (size_t)dst_pos * tok_q_bytes;
+                const __half  *sks = gm->d_kc_s + (size_t)src_slot * kv_s_stride + ls_off + (size_t)st * tok_s_elems;
+                __half        *dks = gm->d_kc_s + (size_t)dst_slot * kv_s_stride + ls_off + (size_t)dst_pos * tok_s_elems;
+                const __half  *svs = gm->d_vc_s + (size_t)src_slot * kv_s_stride + ls_off + (size_t)st * tok_s_elems;
+                __half        *dvs = gm->d_vc_s + (size_t)dst_slot * kv_s_stride + ls_off + (size_t)dst_pos * tok_s_elems;
+                cudaMemcpyAsync(dkq, skq, (size_t)ln * tok_q_bytes, cudaMemcpyDeviceToDevice, gm->stream);
+                cudaMemcpyAsync(dvq, svq, (size_t)ln * tok_q_bytes, cudaMemcpyDeviceToDevice, gm->stream);
+                cudaMemcpyAsync(dks, sks, (size_t)ln * tok_s_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
+                cudaMemcpyAsync(dvs, svs, (size_t)ln * tok_s_elems * sizeof(__half), cudaMemcpyDeviceToDevice, gm->stream);
+            }
         }
         dst_pos += ln;
     }
@@ -863,6 +1010,140 @@ __global__ void k_qk_norm_rope_kv_chunk(
         __syncthreads();
         d_turboquant_pack(s_v, vc_q + head_idx * D4, vc_s + head_idx, D, i);
     }
+}
+
+__global__ void k_qk_norm_rope_kv_chunk_f16(
+    float * __restrict__ q_rows, float * __restrict__ k_rows, const float * __restrict__ v_rows,
+    const float * __restrict__ qn, const float * __restrict__ kn,
+    __half * __restrict__ kc_f16, __half * __restrict__ vc_f16,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t QW, uint32_t KW,
+    uint32_t n_rot, uint32_t base_pos,
+    const int32_t * __restrict__ d_pos_thw, int32_t sec0, int32_t sec1, int32_t sec2,
+    float eps, float rope_base,
+    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale
+) {
+    const uint32_t hb = blockIdx.x;
+    const uint32_t t  = blockIdx.y;
+    const uint32_t i  = threadIdx.x;
+    if (i >= D) return;
+
+    const int is_k = (hb >= H);
+    const uint32_t h = is_k ? (hb - H) : hb;
+    const uint32_t pos = base_pos + t;
+    float *vec = is_k
+        ? (k_rows + (size_t)t * KW + (size_t)h * D)
+        : (q_rows + (size_t)t * QW + (size_t)h * QS);
+    const float *nw = is_k ? kn : qn;
+
+    __shared__ float s_v[256];
+    float val = vec[i];
+    double sq = (double)val * (double)val;
+    __shared__ double s_rms[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0u) s_rms[wid] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        double tot = 0.0;
+        uint32_t nw_cnt = (D + 31u) >> 5;
+        for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
+        s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+    }
+    __syncthreads();
+    s_v[i] = (val * (float)s_rms[0]) * nw[i];
+    __syncthreads();
+
+    uint32_t half_r = n_rot >> 1;
+    if (i < half_r) {
+        int32_t rpos = (int32_t)pos;
+        if (d_pos_thw) {
+            int32_t p_t = d_pos_thw[(size_t)t * 3u + 0u];
+            int32_t p_h = d_pos_thw[(size_t)t * 3u + 1u];
+            int32_t p_w = d_pos_thw[(size_t)t * 3u + 2u];
+            int32_t sect_dims = sec0 + sec1 + sec2;
+            int32_t sector = (sect_dims > 0) ? (int32_t)(i % (uint32_t)sect_dims) : (int32_t)i;
+            if ((sector % 3) == 1 && sector < 3 * sec1)      rpos = p_h;
+            else if ((sector % 3) == 2 && sector < 3 * sec2) rpos = p_w;
+            else                                             rpos = p_t;
+        }
+        double theta = (double)rpos * pow((double)rope_base, -2.0 * (double)i / (double)n_rot);
+        float th = (float)theta, ms = 1.0f;
+        if (yarn) {
+            float ti = y_fs * th;
+            float orig = th;
+            th = ti;
+            ms = y_attn;
+            if (y_ext != 0.0f) {
+                float den = y_corr1 - y_corr0;
+                float y = ((float)i - y_corr0) / (den > 0.001f ? den : 0.001f);
+                float ramp = (1.0f - fminf(fmaxf(y, 0.0f), 1.0f)) * y_ext;
+                th = ti * (1.0f - ramp) + orig * ramp;
+                ms = y_mscale;
+            }
+        }
+        float sn = sinf(th) * ms, cs = cosf(th) * ms;
+        float x0 = s_v[i], x1 = s_v[i + half_r];
+        s_v[i] = x0 * cs - x1 * sn;
+        s_v[i + half_r] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    vec[i] = s_v[i];
+    if (is_k) {
+        size_t head_idx = (size_t)pos * HK + h;
+        kc_f16[head_idx * D + i] = __float2half_rn(s_v[i]);
+        vc_f16[head_idx * D + i] = __float2half_rn(v_rows[(size_t)t * KW + (size_t)h * D + i]);
+    }
+}
+
+__global__ void k_gqa_attn_chunk_f16(
+    const float * __restrict__ q_rows,
+    const __half * __restrict__ kc_f16, const __half * __restrict__ vc_f16,
+    float * __restrict__ o_rows,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t QW, uint32_t OW,
+    uint32_t base_pos, int dense
+) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t i = threadIdx.x;
+    if (i >= D) return;
+
+    const uint32_t n_pos = base_pos + t + 1u;
+    const uint32_t kh = h / (H / HK);
+    const float *q    = q_rows + (size_t)t * QW + (size_t)h * QS;
+    const float *gate = q + D;
+    const float kq_scale = rsqrtf((float)D);
+    const float q_i = q[i];
+
+    float m_max = -3.0e38f, l_sum = 0.0f, acc_o = 0.0f;
+    __shared__ float s_dot[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    uint32_t nw = (D + 31u) >> 5;
+
+    for (uint32_t p = 0; p < n_pos; p++) {
+        size_t head_idx = (size_t)p * HK + kh;
+        float kv = __half2float(kc_f16[head_idx * D + i]);
+        float vv = __half2float(vc_f16[head_idx * D + i]);
+        float prod = kv * q_i;
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0u) s_dot[wid] = prod;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (uint32_t k = 0; k < nw; k++) tot += s_dot[k];
+            s_dot[0] = tot * kq_scale;
+        }
+        __syncthreads();
+        float s = s_dot[0];
+        float m_new = fmaxf(m_max, s);
+        float exp_old = expf(m_max - m_new);
+        float exp_cur = expf(s - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        acc_o = acc_o * exp_old + exp_cur * vv;
+        m_max = m_new;
+    }
+    float out_v = acc_o / l_sum;
+    if (!dense) out_v *= d_sigmoid(gate[i]);
+    o_rows[(size_t)t * OW + (size_t)h * D + i] = out_v;
 }
 
 /* Parallel T-token Causal GQA Attention over TurboQuant KV (8 warps/block, zero inner __syncthreads()!) */
@@ -1127,30 +1408,49 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
             gpu_matmul(gm, L->wk, L->wk_t, KW, E, T, gm->d_k);
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, T, gm->d_v);
-            size_t lq_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
-            size_t ls_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
-            uint8_t *kc_q = gm->d_kc_q + (size_t)slot * kv_q_stride + lq_off;
-            __half  *kc_s = gm->d_kc_s + (size_t)slot * kv_s_stride + ls_off;
-            uint8_t *vc_q = gm->d_vc_q + (size_t)slot * kv_q_stride + lq_off;
-            __half  *vc_s = gm->d_vc_s + (size_t)slot * kv_s_stride + ls_off;
-            k_qk_norm_rope_kv_chunk<<<dim3(H + HK, T, 1u), D, 0, gm->stream>>>(
-                gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
-                kc_q, kc_s, vc_q, vc_s,
-                H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, pos,
-                d_thw_arg, sec0, sec1, sec2,
-                m->eps, m->rope_base,
-                m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
-            );
-            if (D == 128u || D == 256u) {
-                k_gqa_attn_chunk_fast<<<dim3(H, T, 1u), 256, 0, gm->stream>>>(
-                    gm->d_big, kc_q, kc_s, vc_q, vc_s, gm->d_o,
+            if (gm->kv_fp16) {
+                size_t kv_f16_stride = gm->kv_f16_bytes / sizeof(__half);
+                size_t lf_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
+                __half *kc_f16 = gm->d_kc_f16 + (size_t)slot * kv_f16_stride + lf_off;
+                __half *vc_f16 = gm->d_vc_f16 + (size_t)slot * kv_f16_stride + lf_off;
+                k_qk_norm_rope_kv_chunk_f16<<<dim3(H + HK, T, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    kc_f16, vc_f16,
+                    H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, pos,
+                    d_thw_arg, sec0, sec1, sec2,
+                    m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                );
+                k_gqa_attn_chunk_f16<<<dim3(H, T, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, kc_f16, vc_f16, gm->d_o,
                     H, HK, D, QS, QW, OW, pos, m->dense
                 );
             } else {
-                k_gqa_attn_chunk<<<dim3(H, T, 1u), D, 0, gm->stream>>>(
-                    gm->d_big, kc_q, kc_s, vc_q, vc_s, gm->d_o,
-                    H, HK, D, QS, QW, OW, pos, m->dense
+                size_t lq_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
+                size_t ls_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
+                uint8_t *kc_q = gm->d_kc_q + (size_t)slot * kv_q_stride + lq_off;
+                __half  *kc_s = gm->d_kc_s + (size_t)slot * kv_s_stride + ls_off;
+                uint8_t *vc_q = gm->d_vc_q + (size_t)slot * kv_q_stride + lq_off;
+                __half  *vc_s = gm->d_vc_s + (size_t)slot * kv_s_stride + ls_off;
+                k_qk_norm_rope_kv_chunk<<<dim3(H + HK, T, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    kc_q, kc_s, vc_q, vc_s,
+                    H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, pos,
+                    d_thw_arg, sec0, sec1, sec2,
+                    m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
                 );
+                if (D == 128u || D == 256u) {
+                    k_gqa_attn_chunk_fast<<<dim3(H, T, 1u), 256, 0, gm->stream>>>(
+                        gm->d_big, kc_q, kc_s, vc_q, vc_s, gm->d_o,
+                        H, HK, D, QS, QW, OW, pos, m->dense
+                    );
+                } else {
+                    k_gqa_attn_chunk<<<dim3(H, T, 1u), D, 0, gm->stream>>>(
+                        gm->d_big, kc_q, kc_s, vc_q, vc_s, gm->d_o,
+                        H, HK, D, QS, QW, OW, pos, m->dense
+                    );
+                }
             }
             gpu_prep_q8(gm, gm->d_o, OW, T, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, T, gm->d_att);
@@ -1266,33 +1566,51 @@ static int _awzeal_batch_step_enqueue(
             gpu_matmul(gm, L->wk, L->wk_t, KW, E, Bp, gm->d_k);
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, Bp, gm->d_v);
-            size_t lq_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
-            size_t ls_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
-            k_qk_norm_rope_kv_b<<<dim3(H + HK, Bp, 1u), D, 0, gm->stream>>>(
-                gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
-                gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
-                kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
-                gm->d_slot_rope_delta,
-                H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, m->eps, m->rope_base,
-                m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
-            );
-            if (D == 128u || D == 256u) {
-                k_gqa_attn_split_b<<<dim3(H, Bp, AWZEAL_FLASH_SPLITS), 256, 0, gm->stream>>>(
-                    gm->d_big, gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
-                    kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
-                    gm->d_flash_o, gm->d_flash_m, gm->d_flash_l,
-                    H, HK, D, QS, QW
+            if (gm->kv_fp16) {
+                size_t kv_f16_stride = gm->kv_f16_bytes / sizeof(__half);
+                size_t lf_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
+                k_qk_norm_rope_kv_b_f16<<<dim3(H + HK, Bp, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    gm->d_kc_f16, gm->d_vc_f16,
+                    kv_f16_stride, lf_off, gm->d_batch_slots, gm->d_batch_pos,
+                    gm->d_slot_rope_delta,
+                    H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
                 );
-                k_gqa_attn_merge_b<<<dim3(H, Bp, 1u), 256, 0, gm->stream>>>(
-                    gm->d_big, gm->d_flash_o, gm->d_flash_m, gm->d_flash_l,
-                    gm->d_o, H, D, QS, QW, OW, m->dense
-                );
-            } else {
-                k_gqa_attn_b<<<dim3(H, Bp, 1u), D, 0, gm->stream>>>(
-                    gm->d_big, gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
-                    kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
+                k_gqa_attn_b_f16<<<dim3(H, Bp, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_kc_f16, gm->d_vc_f16,
+                    kv_f16_stride, lf_off, gm->d_batch_slots, gm->d_batch_pos,
                     gm->d_o, H, HK, D, QS, QW, OW, m->dense
                 );
+            } else {
+                size_t lq_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
+                size_t ls_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
+                k_qk_norm_rope_kv_b<<<dim3(H + HK, Bp, 1u), D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
+                    kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
+                    gm->d_slot_rope_delta,
+                    H, HK, D, QS, QW, KW, (uint32_t)m->n_rot, m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                );
+                if (D == 128u || D == 256u) {
+                    k_gqa_attn_split_b<<<dim3(H, Bp, AWZEAL_FLASH_SPLITS), 256, 0, gm->stream>>>(
+                        gm->d_big, gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
+                        kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
+                        gm->d_flash_o, gm->d_flash_m, gm->d_flash_l,
+                        H, HK, D, QS, QW
+                    );
+                    k_gqa_attn_merge_b<<<dim3(H, Bp, 1u), 256, 0, gm->stream>>>(
+                        gm->d_big, gm->d_flash_o, gm->d_flash_m, gm->d_flash_l,
+                        gm->d_o, H, D, QS, QW, OW, m->dense
+                    );
+                } else {
+                    k_gqa_attn_b<<<dim3(H, Bp, 1u), D, 0, gm->stream>>>(
+                        gm->d_big, gm->d_kc_q, gm->d_kc_s, gm->d_vc_q, gm->d_vc_s,
+                        kv_q_stride, kv_s_stride, lq_off, ls_off, gm->d_batch_slots, gm->d_batch_pos,
+                        gm->d_o, H, HK, D, QS, QW, OW, m->dense
+                    );
+                }
             }
             gpu_prep_q8(gm, gm->d_o, OW, Bp, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, Bp, gm->d_att);

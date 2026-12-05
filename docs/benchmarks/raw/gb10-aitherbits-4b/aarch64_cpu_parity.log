@@ -1,0 +1,25 @@
+[cli] bz_init ok 0.09s vocab=248320 arena_used=153.1 MiB ctx=2048
+[cli] prompt_tokens=24 prefill=14.353s (1.7 tok/s)
+--- output ---
+The capital of France is Paris.
+--- end ---
+[cli] generated=8 decode_steps_timed=7 decode=4.363s batch1=1.60 tok/s (first-token excluded) total_pos=31
+[cli] bz_init ok 0.09s vocab=248320 arena_used=153.1 MiB ctx=2048
+[cli] prompt_tokens=23 prefill=13.791s (1.7 tok/s)
+--- output ---
+To write a Python function that returns the nth Fibonacci number, we need to implement the logic of the Fibonacci sequence. The Fibonacci sequence is defined as follows:
+
+- The first two numbers are 0 and 1.
+- The next number is the sum of the two numbers.
+- The next number is the
+--- end ---
+[cli] generated=64 decode_steps_timed=63 decode=39.687s batch1=1.59 tok/s (first-token excluded) total_pos=87
+[cli] bz_init ok 0.10s vocab=248320 arena_used=153.1 MiB ctx=2048
+[cli] prompt_tokens=23 prefill=13.919s (1.7 tok/s)
+--- output ---
+The sky appears blue because of the scattering of light by atmospheric particles, such as air and dust, in the atmosphere.
+--- end ---
+[cli] generated=25 decode_steps_timed=24 decode=16.303s batch1=1.47 tok/s (first-token excluded) total_pos=47
+aarch64_vs_x86 p1: identical=8/8 (arm_len=8) max_abs=0.211966 mean_abs=0.021903
+aarch64_vs_x86 p2: identical=57/64 (arm_len=64) max_abs=15.676321 mean_abs=0.139034
+aarch64_vs_x86 p3: identical=25/25 (arm_len=25) max_abs=0.231371 mean_abs=0.024337

@@ -1,0 +1,5 @@
+mkdir -p build
+cc -O3 -fPIC -mavx2 -mfma -mf16c -Wall -Wno-unused-function -Isrc -shared -o build/libawzeal_bonsai.so src/portable/bonsai.c -lm
+cc -O3 -Wall -Isrc -o build/awzeal-bench src/cli/awzeal_bench.c -Lbuild -lawzeal_bonsai -Wl,-rpath,'$ORIGIN' -ldl -lm -lpthread
+cc -O3 -Wall -Isrc -o build/bz_cli src/cli/bz_cli.c -ldl -lpthread -lm
+cc -O3 -fPIC -shared -Wall -o build/libawzeal_nitrous.so src/nitrous/awzeal_nitrous.c -lm

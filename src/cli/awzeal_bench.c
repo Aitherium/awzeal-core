@@ -1,4 +1,4 @@
-/* awzeal_bench.c — Standalone zero-dependency C benchmark & parity CLI for awzeal-core.
+/* awzeal_bench.c — Standalone zero-dependency C benchmark & parity CLI for awzeal.
  * Copyright 2026 Aitherium. SPDX-License-Identifier: Apache-2.0 (see LICENSE).
  */
 #define _GNU_SOURCE

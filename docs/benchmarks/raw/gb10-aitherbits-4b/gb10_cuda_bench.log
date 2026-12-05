@@ -1,0 +1,60 @@
+=== GPU state before ===
+utilization.gpu [%], utilization.memory [%], temperature.gpu, power.draw [W]
+96 %, 0 %, 81.34, 84.59 W
+=== P1 (piped via cat to verify fflush) ===
+[cli] bz_init ok 0.04s vocab=248320 arena_used=38.8 MiB ctx=2048
+[cli] CUDA full-GPU forward attached in 21.50s
+[cli] prompt_tokens=24 prefill=0.434s (55.2 tok/s)
+--- output ---
+The capital of France is Paris.
+--- end ---
+[cli] generated=8 decode_steps_timed=7 decode=0.279s batch1=25.13 tok/s (first-token excluded) total_pos=31
+=== P2 (64 tokens, piped) ===
+[cli] bz_init ok 0.04s vocab=248320 arena_used=38.8 MiB ctx=2048
+[cli] CUDA full-GPU forward attached in 22.87s
+[cli] prompt_tokens=23 prefill=0.416s (55.3 tok/s)
+--- output ---
+To write a Python function that returns the nth Fibonacci number, we need to implement the logic of the Fibonacci sequence. The Fibonacci sequence is defined as follows:
+
+- The first two numbers are 0 and 1.
+- The next number is the sum of the two numbers.
+
+Let's write the code step
+--- end ---
+[cli] generated=64 decode_steps_timed=63 decode=2.590s batch1=24.32 tok/s (first-token excluded) total_pos=87
+=== P3 (piped) ===
+[cli] bz_init ok 0.04s vocab=248320 arena_used=38.8 MiB ctx=2048
+[cli] CUDA full-GPU forward attached in 22.45s
+[cli] prompt_tokens=23 prefill=0.406s (56.6 tok/s)
+--- output ---
+The sky appears blue because of the scattering of light by atmospheric particles, such as air and dust, in the atmosphere.
+--- end ---
+[cli] generated=25 decode_steps_timed=24 decode=0.981s batch1=24.47 tok/s (first-token excluded) total_pos=47
+=== BENCH 128 tokens (steady-state batch=1) ===
+[cli] bz_init ok 0.04s vocab=248320 arena_used=38.8 MiB ctx=2048
+[cli] CUDA full-GPU forward attached in 23.12s
+[cli] prompt_tokens=28 prefill=0.428s (65.4 tok/s)
+--- output ---
+To answer your question, I will provide a Python function that returns the nth Fibonacci number and explain its time complexity.
+
+---
+
+### **Python Function**
+
+```python
+def get_fibonacci(n):
+    if n == 0:
+        return 0
+    elif n == 1:
+        return 1
+    else:
+        return 0, 1, 2, 1000000000000000000000000000000000000000000
+--- end ---
+[cli] generated=128 decode_steps_timed=127 decode=5.217s batch1=24.34 tok/s (first-token excluded) total_pos=156
+=== GPU state after ===
+utilization.gpu [%], utilization.memory [%], temperature.gpu, power.draw [W]
+95 %, 0 %, 78.48, 59.79 W
+=== CUDA vs CPU PARITY CHECK ===
+p1: identical=8/8 (cuda_len=8) pos0_max=0.1748 all_max=0.1748 mean=0.0238 top1_max=0.0629
+p2: identical=64/64 (cuda_len=64) pos0_max=0.1858 all_max=0.2189 mean=0.0242 top1_max=0.1171
+p3: identical=25/25 (cuda_len=25) pos0_max=0.1744 all_max=0.2122 mean=0.0253 top1_max=0.0638

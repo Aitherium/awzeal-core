@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use or cite awzeal, please cite it as below. DEFENSIVE_PUBLICATION.md is a dated public disclosure intended as prior art."
+title: "awzeal: a minimal-TCB inference engine for ternary and hybrid-recurrent language models (defensive publication)"
+type: software
+authors:
+  - name: "Aitherium"
+    email: "david@aitherium.com"
+license: Apache-2.0
+repository-code: "https://github.com/Aitherium/awzeal-core"
+version: "1.0.0"
+date-released: "2026-12-05"
+keywords:
+  - inference engine
+  - ternary quantization
+  - KV cache quantization
+  - Walsh-Hadamard transform
+  - flash decoding
+  - CUDA graphs
+  - Gated DeltaNet
+  - defensive publication
+# identifiers:            # filled in after the Zenodo deposit is published
+#   - type: doi
+#     value: "10.5281/zenodo.XXXXXXX"

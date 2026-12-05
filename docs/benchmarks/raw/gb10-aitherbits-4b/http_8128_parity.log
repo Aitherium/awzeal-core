@@ -1,0 +1,28 @@
+=== serve_8128.log startup ===
+[awzeal-cuda] ZERO-COPY UNIFIED loaded 2.39 GiB directly into managed RAM
+[awzeal-cuda] GPU0: NVIDIA GB10 (sm_121, 121.7 GiB, 48 SMs, integrated=1)
+[awzeal-cuda] v0.7 FULL-GPU-RESIDENT + FP16 KV attached: 32 layers, 3.94 GiB ZERO-COPY UNIFIED (KV=128.0 MB/slot)
+[awzeal-serve] CUDA ATTACHED gpu_permille=1000
+[awzeal-serve] WARN failed initializing Plane-1 registry: No module named 'awzeal_plane1_registry'
+[awzeal-serve] READY http://0.0.0.0:8128 model=aither-bits-4b gguf=AitherBits-4B-Qwen35-PTQ1_0.gguf load_ms=69.9 arena=38.8MB threads=4 slots=8 interactive_reserved=1 interactive_preempt=True busy_no_think=True max_slot_age_s=600.0
+
+[HTTP P1] dt=0.678s usage={'prompt_tokens': 24, 'completion_tokens': 7, 'total_tokens': 31, 'prompt_tokens_details': {'cached_tokens': 0}}
+  content='The capital of France is Paris.'
+  MATCH vs bz_cli: EXACT
+
+[HTTP P2] dt=3.388s usage={'prompt_tokens': 23, 'completion_tokens': 64, 'total_tokens': 87, 'prompt_tokens_details': {'cached_tokens': 0}}
+  content='To write a Python function that returns the nth Fibonacci number, we need to implement the logic of the Fibonacci sequence. The Fibonacci sequence is defined as follows:\n\n- The first two numbers are 0 and 1.\n- The next number is the sum of the two numbers.\n- The next number is the'
+  MATCH vs bz_cli (64 toks): False
+  EXPECTED: "To write a Python function that returns the nth Fibonacci number, we need to implement the logic of the Fibonacci sequence. The Fibonacci sequence is defined as follows:\n\n- The first two numbers are 0 and 1.\n- The next number is the sum of the two numbers.\n\nLet's write the code step"
+
+[HTTP P3 Turn 1] dt=1.403s usage={'prompt_tokens': 23, 'completion_tokens': 24, 'total_tokens': 47, 'prompt_tokens_details': {'cached_tokens': 0}}
+  content='The sky appears blue because of the scattering of light by atmospheric particles, such as air and dust, in the atmosphere.'
+  MATCH vs bz_cli: True
+
+[HTTP P3 Turn 2 (prefix reuse)] dt=1.924s usage={'prompt_tokens': 71, 'completion_tokens': 34, 'total_tokens': 105, 'prompt_tokens_details': {'cached_tokens': 47}}
+  content='The sky appears red or orange at sunset due to the scattering of light by atmospheric particles, with shorter wavelengths like red and blue being scattered more than longer wavelengths like green.'
+  prefix_hits: None -> None, prefix_saved_tokens: None -> None
+
+[HTTP Multi-Turn P1+Followup] t1='The capital of France is Paris.' u_t1={'prompt_tokens': 34, 'completion_tokens': 7, 'total_tokens': 41, 'prompt_tokens_details': {'cached_tokens': 0}}
+  t2='The river that runs through Paris is the Seine.' u_t2={'prompt_tokens': 66, 'completion_tokens': 10, 'total_tokens': 76, 'prompt_tokens_details': {'cached_tokens': 41}}
+[Scheduler] {"ok": true, "engine": "awzeal-native-plane", "total_slots": 8, "interactive_slots": 1, "general_slots": 7, "active_count": 0, "free_slots": 8, "free_general_slots": 7, "free_reserved_slots": 1, "active_interactive": 0, "active_general": 0, "queued_total": 0, "queued_by_priority": {"critical": 0, "interactive": 0, "user": 0, "normal": 0, "background": 0, "batch": 0}, "active_slots": [], "queue_timeout_s": 60.0, "max_slot_age_s": 600.0, "busy_fallback": {"configured": false, "url": null, "model":

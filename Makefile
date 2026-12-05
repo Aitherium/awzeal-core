@@ -1,45 +1,95 @@
-# awzeal — Minimal-TCB C/CUDA Inference Core (Apache-2.0)
-# Build CPU core + CLI:   make cpu
-# Build CUDA kernels:     make cuda CUDA_ARCH=sm_120
-# Build everything:       make all
+# awzeal — zero-PyTorch C/CUDA inference engine (Apache-2.0)
+#
+#   make cpu                          portable C core + bench CLI + nitrous (no CUDA needed)
+#   make cuda CUDA_ARCHS="120"        cuBLAS-only GPU libraries for RTX 5090 / RTX PRO 6000 (sm_120)
+#   make cuda CUDA_ARCHS="121"        ... for NVIDIA GB10 / DGX Spark (sm_121, aarch64)
+#   make cuda CUDA_ARCHS="89 120 121" fat binary (Ada + Blackwell + GB10)
+#   make trt  TRT_INC=... TRT_LIB=... TensorRT-backed modality engines (user-supplied TensorRT 10.x)
+#   make install PREFIX=/opt/awzeal   copy libs to $(PREFIX)/out-bonsai and python/ to $(PREFIX)
+#
+# The Python servers default to PREFIX=/opt/awzeal; every path is overridable by CLI flag or env.
 
-CC       ?= gcc
-NVCC     ?= nvcc
-CUDA_ARCH ?= sm_120
+CC        ?= gcc
+NVCC      ?= nvcc
+CUDA_ARCHS ?= 120
+PREFIX    ?= /opt/awzeal
+BUILD     ?= build
+TRT_INC   ?= /usr/include/x86_64-linux-gnu
+TRT_LIB   ?= /usr/lib/x86_64-linux-gnu
+TRT_LDLIB ?= -lnvinfer        # pip wheel (tensorrt_cu12_libs) ships only libnvinfer.so.10: use -l:libnvinfer.so.10
 
-BUILD_DIR := build
-CFLAGS_CORE := -O3 -fPIC -march=native -ffast-math -fno-math-errno -fno-trapping-math \
-               -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Isrc
-CFLAGS_CLI  := -O3 -Wall -Wextra -Isrc
-NVCC_FLAGS  := -O3 -arch=$(CUDA_ARCH) --use_fast_math -Xcompiler -fPIC -Isrc -Isrc/cuda
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_M),x86_64)
+  CPU_ISA ?= -mavx2 -mfma -mf16c
+else
+  CPU_ISA ?= -mcpu=native
+endif
 
-.PHONY: all cpu cuda clean
+CFLAGS_CORE := -O3 -fPIC $(CPU_ISA) -Wall -Wno-unused-function -Isrc
+CFLAGS_CLI  := -O3 -Wall -Isrc
+GENCODE     := $(foreach a,$(CUDA_ARCHS),-gencode arch=compute_$(a),code=sm_$(a))
+NVCC_FLAGS  := -O3 -shared -Xcompiler -fPIC $(GENCODE) -Isrc -Isrc/cuda
 
+# cuBLAS-only CUDA libraries (no TensorRT)
+CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4_v2
+# TensorRT-runtime libraries (engine plans are built by tools/export_*_trt.py)
+TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
+             rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
+
+.PHONY: all cpu cuda trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD_DIR)/libawzeal_bonsai.so $(BUILD_DIR)/awzeal-bench
+cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so
 
-cuda: $(BUILD_DIR)/libawzeal_cuda.so $(BUILD_DIR)/libawzeal_embed.so $(BUILD_DIR)/libawzeal_whisper.so
+cuda: $(foreach l,$(CUDA_LIBS),$(BUILD)/libawzeal_$(l).so)
 
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
+trt: $(foreach l,$(TRT_LIBS),$(BUILD)/libawzeal_$(l).so)
 
-$(BUILD_DIR)/libawzeal_bonsai.so: src/portable/bonsai.c src/portable/bonsai.h src/portable/unicode_flags.h | $(BUILD_DIR)
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/libawzeal_bonsai.so: src/portable/bonsai.c src/portable/bonsai.h src/portable/unicode_flags.h | $(BUILD)
 	$(CC) $(CFLAGS_CORE) -shared -o $@ src/portable/bonsai.c -lm
 
-$(BUILD_DIR)/awzeal-bench: src/cli/awzeal_bench.c $(BUILD_DIR)/libawzeal_bonsai.so | $(BUILD_DIR)
-	$(CC) $(CFLAGS_CLI) -o $@ src/cli/awzeal_bench.c -L$(BUILD_DIR) -lawzeal_bonsai -Wl,-rpath,'$$ORIGIN' -ldl -lm -lpthread
+$(BUILD)/awzeal-bench: src/cli/awzeal_bench.c $(BUILD)/libawzeal_bonsai.so | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -o $@ src/cli/awzeal_bench.c -L$(BUILD) -lawzeal_bonsai -Wl,-rpath,'$$ORIGIN' -ldl -lm -lpthread
 
-$(BUILD_DIR)/libawzeal_cuda.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_gpu_fwd.cu \
-                                src/cuda/awzeal_batch.cu src/cuda/awzeal_mmproj.cu \
-                                src/cuda/awzeal_worldmodel.cu src/portable/bonsai.h | $(BUILD_DIR)
-	$(NVCC) $(NVCC_FLAGS) -shared -o $@ src/cuda/awzeal_cuda_hooks.cu -lcublas
+# bz_cli: greedy smoke test + batch=1 timing; dlopens libawzeal_bonsai.so (+ optional libawzeal_cuda.so)
+#   build/bz_cli build/libawzeal_bonsai.so model.gguf "prompt" [n_gen] [threads] [cuda.so|-] [ctx] [think]
+$(BUILD)/bz_cli: src/cli/bz_cli.c | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -o $@ $< -ldl -lpthread -lm
 
-$(BUILD_DIR)/libawzeal_embed.so: src/cuda/awzeal_embed.cu | $(BUILD_DIR)
-	$(NVCC) $(NVCC_FLAGS) -shared -o $@ src/cuda/awzeal_embed.cu -lcublas -ldl
+$(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
+	$(CC) -O3 -fPIC -shared -Wall -o $@ $< -lm
 
-$(BUILD_DIR)/libawzeal_whisper.so: src/cuda/awzeal_whisper.cu | $(BUILD_DIR)
-	$(NVCC) $(NVCC_FLAGS) -shared -o $@ src/cuda/awzeal_whisper.cu -lcublas
+# libawzeal_cuda.so is one translation unit: cuda_hooks.cu #includes gpu_fwd.cu, which
+# #includes batch.cu, mmproj.cu and worldmodel.cu.
+$(BUILD)/libawzeal_cuda.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_gpu_fwd.cu src/cuda/awzeal_batch.cu \
+                            src/cuda/awzeal_mmproj.cu src/cuda/awzeal_worldmodel.cu src/portable/bonsai.h | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -o $@ src/cuda/awzeal_cuda_hooks.cu -lcublas
+
+$(BUILD)/libawzeal_embed.so: src/cuda/awzeal_embed.cu | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -o $@ $< -lcublas -ldl
+
+$(BUILD)/libawzeal_%.so: src/cuda/awzeal_%.cu | $(BUILD)
+	@if grep -q 'NvInfer' $<; then \
+	  echo $(NVCC) $(NVCC_FLAGS) -I$(TRT_INC) -o $@ $< -L$(TRT_LIB) $(TRT_LDLIB) -lcublas; \
+	  $(NVCC) $(NVCC_FLAGS) -I$(TRT_INC) -o $@ $< -L$(TRT_LIB) $(TRT_LDLIB) -lcublas; \
+	else \
+	  echo $(NVCC) $(NVCC_FLAGS) -o $@ $< -lcublas; \
+	  $(NVCC) $(NVCC_FLAGS) -o $@ $< -lcublas; \
+	fi
+
+install:
+	install -d $(PREFIX)/out-bonsai
+	install -m 0644 python/*.py python/*.html $(PREFIX)/
+	for f in $(BUILD)/*.so; do install -m 0755 $$f $(PREFIX)/out-bonsai/; done
+	[ ! -f $(BUILD)/awzeal-bench ] || install -m 0755 $(BUILD)/awzeal-bench $(PREFIX)/out-bonsai/
+
+# Fails if the tree contains binaries, weights or engine plans.
+check-tree:
+	@! git ls-files 2>/dev/null | grep -E '\.(so|plan|bin|BIN|gguf|safetensors|onnx|kv|asmbin|bak)$$' || \
+	  (echo "binary/weight file tracked"; exit 1)
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD)

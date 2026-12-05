@@ -1,0 +1,76 @@
+awzeal
+Copyright 2026 Aitherium
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Earlier revisions of part of this code (src/portable, src/cuda/{awzeal_cuda_hooks,
+awzeal_gpu_fwd,awzeal_batch,awzeal_mmproj,awzeal_embed,awzeal_whisper,
+awzeal_worldmodel}.cu, src/cli/awzeal_bench.c) were published by the same copyright
+holder in this repository under GPL-3.0 on 2026-12-01/02. The copyright holder has
+relicensed all of its own code in this tree under Apache-2.0.
+
+This product contains material derived from, or written to be bit-compatible with,
+the third-party works listed below. Their license texts are reproduced in
+third_party_licenses/. No third-party model weights, TensorRT engine plans, or
+NVIDIA SDK headers/libraries are distributed in this repository.
+
+------------------------------------------------------------------------------
+1. llama.cpp / ggml  (MIT)
+   Copyright (c) 2023-2026 The ggml authors
+   https://github.com/ggml-org/llama.cpp
+   License text: third_party_licenses/llama.cpp-ggml.MIT.txt
+
+   * src/portable/unicode_flags.h is a run-length table generated from
+     llama.cpp src/unicode-data.cpp (unicode_ranges_flags, unicode_set_whitespace)
+     by tools/gen_unicode.py. Regenerating it from llama.cpp commit
+     1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c reproduces the file byte for byte.
+   * src/portable/bonsai.c re-implements, and is tested for bit-exact agreement
+     with, the ggml CPU reference arithmetic and GGUF conventions of llama.cpp and
+     of the PrismML fork of llama.cpp (which inherits llama.cpp's MIT license):
+     quantize_row_q8_0 / vec_dot_q8_0_q8_0 rounding, dequantize_row_ptq1_0
+     trit decoding, rms_norm, rope / rope_yarn correction dims, the normalised
+     Walsh-Hadamard transform, the qwen35 graph (src/models/qwen35.cpp,
+     gated_delta_net) and llama-vocab BPE pre-tokenization behaviour.
+   * src/cuda/awzeal_qwen4_gguf.cu uses the ggml block_q4_K / block_q6_K layouts
+     and matches the head mapping of ggml-cuda gated_delta_net.cu.
+   * src/cuda/awzeal_mmproj.cu matches ggml-cuda rope.cu rope_vision.
+   * GGUF file-format readers throughout follow the GGUF specification
+     (ggml/docs/gguf.md).
+
+2. whisper.cpp  (MIT)
+   Copyright (c) 2023-2026 The ggml authors
+   https://github.com/ggml-org/whisper.cpp
+   License text: third_party_licenses/whisper.cpp.MIT.txt
+   * src/cuda/awzeal_whisper.cu reads the whisper.cpp GGML binary model format
+     (magic 0x67676d6c) in addition to GGUF.
+
+3. OpenAI GPT-2  (Modified MIT)
+   Software Copyright (c) 2019 OpenAI
+   https://github.com/openai/gpt-2
+   License text: third_party_licenses/openai-gpt-2.ModifiedMIT.txt
+   * The byte-to-unicode table used by the BPE tokenizers in src/portable/bonsai.c
+     (b2u) and python/awzeal_embed_engine.py is the GPT-2 bytes_to_unicode mapping.
+
+4. OpenAI Whisper  (MIT)
+   Copyright (c) 2022 OpenAI
+   https://github.com/openai/whisper
+   License text: third_party_licenses/openai-whisper.MIT.txt
+   * src/cuda/awzeal_whisper.cu, python/awzeal_audio_engine.py and
+     tools/pack_whisper_gguf.py implement the Whisper encoder/decoder architecture,
+     log-mel front end and tokenizer conventions.
+
+------------------------------------------------------------------------------
+Model architectures re-implemented (no upstream source code or weights included;
+users obtain weights from the upstream publishers under their own licenses):
+   Qwen3 / Qwen3.5 / Qwen3-VL (Alibaba Qwen), Ternary Bonsai (PrismML),
+   Kokoro-82M (hexgrad), Chatterbox Turbo (Resemble AI), wav2vec2 (Meta),
+   SANA (NVIDIA), ACE-Step, Audio2Face (NVIDIA), and the other modality
+   architectures named in src/cuda/*.cu headers.
+
+Optional runtime dependencies that are NOT distributed here:
+   * NVIDIA CUDA Toolkit, cuBLAS and TensorRT (NVIDIA license terms).
+   * espeak-ng (GPL-3.0), loaded dynamically by python/awzeal_kokoro_engine.py
+     only if the user installs it.
+   * OpenSSL libcrypto (Apache-2.0), loaded dynamically for Ed25519 verification.
+   * Python packages numpy, scipy, PyYAML, Pillow, cryptography, and for the
+     offline export/QAT tools torch, transformers, diffusers, tensorrt,
+     bitsandbytes, safetensors, pandas, pyarrow, each under its own license.

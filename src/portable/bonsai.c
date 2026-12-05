@@ -3,7 +3,8 @@
  * Runs the qwen35 hybrid at any width (27B: E 5120, Hadamard block 1024, version 1, separate
  * head; 4B: E 2560, block 512, version 2 tied latent head) with matmul weights in any of the
  * formats the Bonsai WebGPU kernels support: PQ2_0 (142) and its byte-identical Q2_0 (42),
- * PTQ1_0 (143) and Q1_0 (41). Every format goes through one row-split dispatch (mm_q ->
+ * PTQ1_0 (143) and Q1_0 (41), plus unrotated Q8_0 (8) mixed in by awzeal QAT exports (AitherBits:
+ * Q8_0 attention/SSM/embedding beside Hadamard-folded PTQ1_0 FFN). Every format goes through one row-split dispatch (mm_q ->
  * mm_rows -> bz_worker); per-block parity against the fork oracles is tests/kernel_test.c.
  * general.architecture qwen3 selects the dense path instead (Bonsai Q1_0 1.7B / 4B): GQA attention
  * with QK-norm and no gate, ffn_norm, YaRN RoPE when rope.scaling.type = yarn, qwen2 pre-tokenizer.
@@ -316,6 +317,7 @@ static void *ar_alloc(u64 n) {
 /* ------------------------------------------------------------------ model description */
 
 #define TYPE_F32    0
+#define TYPE_Q8_0   8      /* ggml Q8_0: f16 d + 32 int8 per 32 weights; never Hadamard-folded (AitherBits mixed) */
 #define TYPE_Q1_0   41     /* Bonsai 1: f16 d + 16 bytes of sign bits (LSB first), +-d */
 #define TYPE_Q2_0   42     /* legacy Prism 2-bit: byte-identical to PQ2_0 */
 #define TYPE_PQ2_0  142
@@ -323,6 +325,8 @@ static void *ar_alloc(u64 n) {
 #define PQ_BLK      34     /* f16 d + 32 bytes of 2-bit codes, 128 weights */
 #define Q1_BLK      18
 #define PTQ1_BLK    28
+#define Q8_SUB      34     /* one 32-weight Q8_0 sub-block */
+#define Q8_BLK      136    /* 4 Q8_0 sub-blocks = 128 weights */
 
 /* bytes per 128-weight block, 0 = not a matmul format this engine runs */
 static i64 blk_bytes(u32 t) {
@@ -330,11 +334,13 @@ static i64 blk_bytes(u32 t) {
     case TYPE_PQ2_0: case TYPE_Q2_0: return PQ_BLK;
     case TYPE_PTQ1_0: return PTQ1_BLK;
     case TYPE_Q1_0: return Q1_BLK;
+    case TYPE_Q8_0: return Q8_BLK;
     default: return 0;
     }
 }
-/* activation layout the format's kernel consumes: 0 = 2-bit interleave (PQ2_0/Q2_0), 1 = grouped */
-static int blk_nat(u32 t) { return t == TYPE_PTQ1_0 || t == TYPE_Q1_0; }
+/* activation layout the format's kernel consumes: 0 = 2-bit interleave (PQ2_0/Q2_0), 1 = grouped,
+ * 2 = natural element order (Q8_0) */
+static int blk_nat(u32 t) { return t == TYPE_Q8_0 ? 2 : (t == TYPE_PTQ1_0 || t == TYPE_Q1_0); }
 
 typedef struct {
     const u8 *data;
@@ -733,7 +739,8 @@ static void quant_row_ex(const float *x, i64 K, qblk_t *out, int nat, u32 *act_d
             for (int j = 0; j < 32; j++) {
                 int q = f_round(xs[j] * id);
                 int e = k * 32 + j;
-                if (nat) o->q[(j >> 3) * 32 + 8 * k + (j & 7)] = (i8)q;
+                if (nat == 2) o->q[e] = (i8)q;
+                else if (nat) o->q[(j >> 3) * 32 + 8 * k + (j & 7)] = (i8)q;
                 else o->q[(e & 3) * 32 + (e >> 2)] = (i8)q;
                 if (act_qs) act_qs[(b * 4 + k) * 32 + j] = (i8)q;
                 if ((j & 7) < 4) s0 += q; else s1 += q;
@@ -833,6 +840,14 @@ static int blk_code(const u8 *b, u32 type, int e) {
     return ((b[2 + e / 4] >> ((e % 4) * 2)) & 3) - 1;   /* PQ2_0 / Q2_0 */
 }
 static void dequant_row(const u8 *row, u32 type, i64 K, float *x) {
+    if (type == TYPE_Q8_0) {   /* ggml dequantize_row_q8_0 */
+        for (i64 s = 0; s < K / 32; s++) {
+            const u8 *sb = row + s * Q8_SUB;
+            const float d = f16_to_f32((u16)(sb[0] | (sb[1] << 8)));
+            for (int j = 0; j < 32; j++) x[s * 32 + j] = (float)(i8)sb[2 + j] * d;
+        }
+        return;
+    }
     const i64 bs = blk_bytes(type);
     for (i64 b = 0; b < K / 128; b++) {
         const u8 *wb = row + b * bs;
@@ -977,12 +992,13 @@ static void mm_nat_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, flo
                 float s = 0.0f;
                 for (int g = 0; g < 8; g++) {
                     int dot = 0;
+                    const int ebase = (g >> 1) * 32 + (g & 1) * 4;
                     for (int k = 0; k < 4; k++) {
                         int j = g * 4 + k;
-                        dot += (blk_code(wb, w->type, j) + 1) * (int)xb->q[j]
-                             + (blk_code(wb, w->type, 32 + j) + 1) * (int)xb->q[32 + j]
-                             + (blk_code(wb, w->type, 64 + j) + 1) * (int)xb->q[64 + j]
-                             + (blk_code(wb, w->type, 96 + j) + 1) * (int)xb->q[96 + j];
+                        dot += (blk_code(wb, w->type, ebase +      k) + 1) * (int)xb->q[j]
+                             + (blk_code(wb, w->type, ebase +  8 + k) + 1) * (int)xb->q[32 + j]
+                             + (blk_code(wb, w->type, ebase + 16 + k) + 1) * (int)xb->q[64 + j]
+                             + (blk_code(wb, w->type, ebase + 24 + k) + 1) * (int)xb->q[96 + j];
                     }
                     s += (float)dot * xb->sv[g] - xb->cv[g];
                 }
@@ -994,8 +1010,64 @@ static void mm_nat_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, flo
 }
 #endif
 
+/* out[t*ostride + r] = W[r] . x[t], W Q8_0 [K, M] (signed int8, no code bias), natural-layout
+ * activations (blk_nat 2): per 32-weight sub-block s, dw[s] * dx[s] * sum(w_i * x_i), the
+ * llama.cpp vec_dot_q8_0_q8_0 arithmetic. sv[2k] holds the activation sub-block scale dx[k]. */
+static void mm_q8_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
+                       i64 r0, i64 r1) {
+    const i64 nb = w->ne0 / 128;
+#if defined(__x86_64__)
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[BZ_TMAX];
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb * Q8_BLK;
+        for (i64 t = 0; t < T; t++) acc[t] = _mm256_setzero_ps();
+        for (i64 b = 0; b < nb; b++) {
+            const u8 *wb = wr + b * Q8_BLK;
+            __m256i wa[4], ws[4];
+            float dw[4];
+            for (int k = 0; k < 4; k++) {
+                const u8 *sb = wb + k * Q8_SUB;
+                dw[k] = f16_to_f32((u16)(sb[0] | (sb[1] << 8)));
+                ws[k] = _mm256_loadu_si256((const __m256i *)(sb + 2));
+                wa[k] = _mm256_sign_epi8(ws[k], ws[k]);   /* |w|, -128 -> 0x80 = 128 unsigned */
+            }
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb = xq + t * xstride + b;
+                for (int k = 0; k < 4; k++) {
+                    __m256i xv = _mm256_load_si256((const __m256i *)(xb->q + 32 * k));
+                    __m256i p = _mm256_maddubs_epi16(wa[k], _mm256_sign_epi8(xv, ws[k]));
+                    __m256 f = _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones));
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[k] * xb->sv[2 * k]), f, acc[t]);
+                }
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = hsum8(acc[t]);
+    }
+#else
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb * Q8_BLK;
+        for (i64 t = 0; t < T; t++) {
+            float acc = 0.0f;
+            for (i64 b = 0; b < nb; b++) {
+                const qblk_t *xb = xq + t * xstride + b;
+                for (int k = 0; k < 4; k++) {
+                    const u8 *sb = wr + b * Q8_BLK + k * Q8_SUB;
+                    int dot = 0;
+                    for (int j = 0; j < 32; j++) dot += (int)(i8)sb[2 + j] * (int)xb->q[32 * k + j];
+                    acc += f16_to_f32((u16)(sb[0] | (sb[1] << 8))) * xb->sv[2 * k] * (float)dot;
+                }
+            }
+            out[t * ostride + r] = acc;
+        }
+    }
+#endif
+}
+
 static void mm_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride, i64 r0, i64 r1) {
-    if (blk_nat(w->type)) mm_nat_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    if (w->type == TYPE_Q8_0) mm_q8_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    else if (blk_nat(w->type)) mm_nat_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else mm_pq2_rows(w, xq, xstride, T, out, ostride, r0, r1);
 }
 
@@ -1562,8 +1634,9 @@ static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
             REBASE_WT(L_eff.wqkv, L->off_wqkv);
             REBASE_WT(L_eff.wgate, L->off_wgate);
             REBASE_WT(L_eff.wout, L->off_wout);
-            REBASE_PTR(L_eff.alpha, L->off_alpha);
-            REBASE_PTR(L_eff.beta, L->off_beta);
+            /* Q8_0 alpha/beta are dequantised into the arena at init (off NONE): keep that copy */
+            if (L->off_alpha != BZ_OFF_NONE) REBASE_PTR(L_eff.alpha, L->off_alpha);
+            if (L->off_beta != BZ_OFF_NONE) REBASE_PTR(L_eff.beta, L->off_beta);
             REBASE_PTR(L_eff.conv, L->off_conv);
             REBASE_PTR(L_eff.dt, L->off_dt);
             REBASE_PTR(L_eff.ssm_a, L->off_ssm_a);
@@ -1999,6 +2072,28 @@ static void bz_reset_state(void) {
 static int g_gpu_only_kv = 0;
 void bz_set_gpu_only_kv(int on) { g_gpu_only_kv = on ? 1 : 0; }
 
+/* small F32 operand (DeltaNet alpha/beta) that a mixed-precision export stored as Q8_0:
+ * dequantise once into the arena (a resident copy; off stays NONE so tier hooks keep it) */
+static const float *get_layer_f32_q8(const char *name, i64 n, u64 *out_off, u64 *min_off, int *nonres) {
+    tinfo_t *t = find_t(name);
+    if (!t || t->type != TYPE_Q8_0) return get_layer_f32(name, n, out_off, min_off, nonres);
+    u64 cnt = 1;
+    for (u32 i = 0; i < t->nd; i++) {
+        if (t->ne[i] != 0 && cnt > UINT64_MAX / t->ne[i]) { g_err = E_SHAPE; return 0; }
+        cnt *= t->ne[i];
+    }
+    if (n < 0 || cnt != (u64)n || t->ne[0] % 128) { g_err = E_SHAPE; return 0; }
+    u64 tb = t_bytes(t);
+    if (t->off > UINT64_MAX - g_data_start || tb == UINT64_MAX) { g_err = E_PARTS; return 0; }
+    const u8 *p = file_ptr(g_data_start + t->off, tb);
+    if (!p) { g_err = E_PARTS; return 0; }
+    float *dst = (float *)ar_alloc(cnt * 4ULL);
+    if (!dst) { g_err = E_OOM; return 0; }
+    dequant_row(p, TYPE_Q8_0, (i64)cnt, dst);
+    if (out_off) *out_off = BZ_OFF_NONE;
+    return dst;
+}
+
 static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i64 ctx) {
     g_err = 0;
     g_eval_err = 0;
@@ -2060,6 +2155,7 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     M.fa_interval = 4;
     float y_ext = -1.0f, y_attn = 1.0f, y_bf = 32.0f, y_bs = 1.0f;
     int pre_ok = 1;
+    int awz_policy = 0;   /* awzeal QAT export (AitherBits): implicit Hadamard on PTQ1_0 tensors */
     for (u64 i = 0; i < nkv_u && !r.bad; i++) {
         u64 kl;
         const u8 *k = rd_str(&r, &kl);
@@ -2139,6 +2235,7 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
             }
         } else if (KEY("tokenizer.ggml.eos_token_id")) M.eos = (i32)rd_int(&r, t);
         else if (KEY("tokenizer.ggml.padding_token_id")) M.eot = (i32)rd_int(&r, t);
+        else if (KEY("awzeal.quant.policy")) { awz_policy = 1; rd_skip(&r, t); }
         else rd_skip(&r, t);
 #undef KEY
 #undef AKEY
@@ -2264,6 +2361,28 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
         }
         if (off != n_sign_vals) return E_FORMAT;
     }
+    /* awzeal QAT exports (awzeal.quant.policy, e.g. AitherBits dense-ptq1-kl-qat) carry only
+     * prism.hadamard.block_size: every PTQ1_0 weight was stored as W_rot = W H (normalised
+     * Sylvester H per block, no sign vector), every other matmul weight (Q8_0) is unrotated.
+     * Fold exactly the PTQ1_0 tensors with a unit sign vector per input width. GGUFs that carry
+     * an explicit prism.hadamard table (Bonsai 2 / 2.5) never take this path. */
+    if (awz_policy && !wnames && !inames && M.had_block > 0) {
+        if (M.had_block < 128 || M.had_block > 4096 || (M.had_block & (M.had_block - 1))) return E_FORMAT;
+        for (i64 j = 0; j < nt; j++) {
+            tinfo_t *ti = &g_ti[j];
+            if (ti->type != TYPE_PTQ1_0 || ti->nd != 2) continue;
+            const i64 width = (i64)ti->ne[0];
+            if (width <= 0 || width % M.had_block) return E_FORMAT;
+            ti->folded = 1;
+            if (sign_for(width)) continue;
+            if (M.n_sign >= 8) return E_FORMAT;
+            float *dst = (float *)ar_alloc((u64)width * 4);
+            if (!dst) return E_OOM;
+            for (i64 i = 0; i < width; i++) dst[i] = 1.0f;
+            M.sign[M.n_sign] = dst;
+            M.sign_w[M.n_sign++] = width;
+        }
+    }
 
     /* weights */
     const i64 E = M.n_embd, F = M.n_ff, H = M.n_head, HK = M.n_head_kv, D = M.head_dim;
@@ -2316,8 +2435,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
             L->wqkv = get_layer_w(tname((int)il, "attn_qkv.weight"), E, M.conv_ch, &L->off_wqkv, &min_off, &L->nonresident);
             L->wgate = get_layer_w(tname((int)il, "attn_gate.weight"), E, M.v_dim, &L->off_wgate, &min_off, &L->nonresident);
             L->wout = get_layer_w(tname((int)il, "ssm_out.weight"), M.v_dim, E, &L->off_wout, &min_off, &L->nonresident);
-            L->alpha = get_layer_f32(tname((int)il, "ssm_alpha.weight"), E * M.dt_rank, &L->off_alpha, &min_off, &L->nonresident);
-            L->beta = get_layer_f32(tname((int)il, "ssm_beta.weight"), E * M.dt_rank, &L->off_beta, &min_off, &L->nonresident);
+            L->alpha = get_layer_f32_q8(tname((int)il, "ssm_alpha.weight"), E * M.dt_rank, &L->off_alpha, &min_off, &L->nonresident);
+            L->beta = get_layer_f32_q8(tname((int)il, "ssm_beta.weight"), E * M.dt_rank, &L->off_beta, &min_off, &L->nonresident);
             L->conv = get_layer_f32(tname((int)il, "ssm_conv1d.weight"), M.conv_k * M.conv_ch, &L->off_conv, &min_off, &L->nonresident);
             L->dt = get_layer_f32(tname((int)il, "ssm_dt.bias"), M.dt_rank, &L->off_dt, &min_off, &L->nonresident);
             L->ssm_a = get_layer_f32(tname((int)il, "ssm_a"), M.dt_rank, &L->off_ssm_a, &min_off, &L->nonresident);
@@ -2362,7 +2481,7 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     if (g_err) return g_err;
     M.n_attn = na;
     M.n_rec = nr;
-    /* every matmul weight must be a block format (PQ2_0/Q2_0/PTQ1_0/Q1_0; F32 covers only alpha/beta),
+    /* every matmul weight must be a block format (PQ2_0/Q2_0/PTQ1_0/Q1_0/Q8_0; F32 or Q8_0 covers alpha/beta),
      * and every folded input width needs its sign vector */
     for (i64 il = 0; il < M.n_layer; il++) {
         layer_t *L = &M.L[il];

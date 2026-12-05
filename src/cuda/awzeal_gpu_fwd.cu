@@ -68,6 +68,13 @@ __global__ void k_dequant_to_f16(
         uint32_t b = (uint32_t)__ldg(qs + (lane >> 1));
         uint32_t nib = (lane & 1u) ? ((b >> 4) & 0xFu) : (b & 0xFu);
         store_4_s8_as_f16(out + lane * 4u, q1_nib_dp4a(nib), d0);
+    } else if (w_type == TYPE_Q8_0) {
+        /* TYPE_Q8_0: 4 x 34-byte sub-blocks per 128 weights; lane -> elements 4*lane..4*lane+3 */
+        const uint8_t *sb = (const uint8_t *)w_ptr + ((size_t)row * n_blk + blk) * 136u + (size_t)(lane >> 3) * 34u;
+        const uint16_t *sh = (const uint16_t *)sb;   /* 2-byte aligned */
+        float d0 = d1_f16(__ldg(sh));
+        uint32_t packed = ld_u32_align2(sh + 1u + (lane & 7u) * 2u);
+        store_4_s8_as_f16(out + lane * 4u, packed, d0);
     } else {
         /* TYPE_PTQ1_0: 28 bytes (7 uint32) -> 128 ternary weights */
         const uint32_t *wb = (const uint32_t *)w_ptr + ((size_t)row * n_blk + blk) * 7u;
@@ -599,6 +606,129 @@ __global__ void k_gqa_attn(
     o_buf[(size_t)h * D + i] = out_v;
 }
 
+/* Exact FP16 KV store (no 1.58-bit TurboQuant quantization; used for mixed Q8_0 models / AWZEAL_KV_FP16=1) */
+__global__ void k_qk_norm_rope_kv_f16(
+    float * __restrict__ q_buf, float * __restrict__ k_buf, const float * __restrict__ v_buf,
+    const float * __restrict__ q_norm, const float * __restrict__ k_norm,
+    __half * __restrict__ kc_f16, __half * __restrict__ vc_f16,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t KW,
+    uint32_t n_rot, const uint32_t * __restrict__ d_pos, uint32_t t_off, float eps, float rope_base,
+    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale
+) {
+    const uint32_t pos = *d_pos + t_off;
+    const uint32_t bid = blockIdx.x;
+    const uint32_t i   = threadIdx.x;
+    if (i >= D) return;
+
+    int is_k = (bid >= H);
+    uint32_t h = is_k ? (bid - H) : bid;
+    float *vec = is_k ? (k_buf + (size_t)h * D) : (q_buf + (size_t)h * QS);
+    const float *nw = is_k ? k_norm : q_norm;
+
+    __shared__ float s_v[256];
+    float val = vec[i];
+    double sq = (double)val * (double)val;
+    __shared__ double s_rms[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0u) s_rms[wid] = sq;
+    __syncthreads();
+    if (i == 0u) {
+        double tot = 0.0;
+        uint32_t nw_cnt = (D + 31u) >> 5;
+        for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
+        s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+    }
+    __syncthreads();
+    s_v[i] = (val * (float)s_rms[0]) * nw[i];
+    __syncthreads();
+
+    uint32_t half_r = n_rot >> 1;
+    if (i < half_r) {
+        double theta = (double)pos * pow((double)rope_base, -2.0 * (double)i / (double)n_rot);
+        float th = (float)theta, ms = 1.0f;
+        if (yarn) {
+            float ti = y_fs * th;
+            float orig = th;
+            th = ti;
+            ms = y_attn;
+            if (y_ext != 0.0f) {
+                float den = y_corr1 - y_corr0;
+                float y = ((float)i - y_corr0) / (den > 0.001f ? den : 0.001f);
+                float ramp = (1.0f - fminf(fmaxf(y, 0.0f), 1.0f)) * y_ext;
+                th = ti * (1.0f - ramp) + orig * ramp;
+                ms = y_mscale;
+            }
+        }
+        float sn = sinf(th) * ms, cs = cosf(th) * ms;
+        float x0 = s_v[i], x1 = s_v[i + half_r];
+        s_v[i] = x0 * cs - x1 * sn;
+        s_v[i + half_r] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+
+    vec[i] = s_v[i];
+    if (is_k) {
+        size_t head_idx = (size_t)pos * HK + h;
+        kc_f16[head_idx * D + i] = __float2half_rn(s_v[i]);
+        vc_f16[head_idx * D + i] = __float2half_rn(v_buf[(size_t)h * D + i]);
+    }
+}
+
+/* Online-Softmax GQA Attention over exact FP16 KV Cache */
+__global__ void k_gqa_attn_f16(
+    const float * __restrict__ q_buf,
+    const __half * __restrict__ kc_f16, const __half * __restrict__ vc_f16,
+    float * __restrict__ o_buf,
+    uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t KW,
+    const uint32_t * __restrict__ d_pos, uint32_t t_off, int dense
+) {
+    const uint32_t n_pos = *d_pos + t_off + 1u;
+    const uint32_t h  = blockIdx.x;
+    const uint32_t i  = threadIdx.x;
+    if (i >= D) return;
+
+    const uint32_t kh = h / (H / HK);
+    const float *q    = q_buf + (size_t)h * QS;
+    const float *gate = q + D;
+    const float kq_scale = rsqrtf((float)D);
+    const float q_i = q[i];
+
+    float m_max = -3.0e38f;
+    float l_sum = 0.0f;
+    float acc_o = 0.0f;
+
+    __shared__ float s_dot[8];
+    uint32_t lane = i & 31u, wid = i >> 5;
+    uint32_t nw = (D + 31u) >> 5;
+
+    for (uint32_t p = 0; p < n_pos; p++) {
+        size_t head_idx = (size_t)p * HK + kh;
+        float kv = __half2float(kc_f16[head_idx * D + i]);
+        float vv = __half2float(vc_f16[head_idx * D + i]);
+        float prod = kv * q_i;
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0u) s_dot[wid] = prod;
+        __syncthreads();
+        if (i == 0u) {
+            float tot = 0.0f;
+            for (uint32_t k = 0; k < nw; k++) tot += s_dot[k];
+            s_dot[0] = tot * kq_scale;
+        }
+        __syncthreads();
+        float s = s_dot[0];
+        float m_new = fmaxf(m_max, s);
+        float exp_old = expf(m_max - m_new);
+        float exp_cur = expf(s - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        acc_o = acc_o * exp_old + exp_cur * vv;
+        m_max = m_new;
+    }
+    float out_v = acc_o / l_sum;
+    if (!dense) out_v *= d_sigmoid(gate[i]);
+    o_buf[(size_t)h * D + i] = out_v;
+}
+
 /* ── GPU-Resident Model Context & Lifecycle ─────────────────────────────── */
 
 typedef struct {
@@ -644,7 +774,9 @@ typedef struct {
     /* Persistent GPU state: 1.58-bit Hadamarized Ternary TurboQuant KV Cache (7.76x smaller than FP16!) */
     uint8_t *d_kc_q, *d_vc_q;
     __half  *d_kc_s, *d_vc_s;
-    size_t   kv_q_bytes, kv_s_bytes, conv_bytes, ssm_bytes;
+    __half  *d_kc_f16, *d_vc_f16;
+    int      kv_fp16;
+    size_t   kv_q_bytes, kv_s_bytes, kv_f16_bytes, conv_bytes, ssm_bytes;
     float   *d_ssm, *d_conv;
     float   *d_ssm_bak, *d_conv_bak;
     /* Scratch buffers on GPU */
@@ -732,7 +864,7 @@ static void *upload_buf(const void *src, size_t bytes, const uint8_t *unified_ba
 }
 
 static size_t wt_bytes(const bz_wt_desc_t *w) {
-    size_t bb = (w->type == TYPE_PTQ1_0) ? 28u : ((w->type == TYPE_Q1_0) ? 18u : 34u);
+    size_t bb = (w->type == TYPE_PTQ1_0) ? 28u : ((w->type == TYPE_Q1_0) ? 18u : ((w->type == TYPE_Q8_0) ? 136u : 34u));
     return (size_t)w->ne1 * (size_t)(w->ne0 >> 7) * bb;
 }
 
@@ -916,23 +1048,41 @@ static int gpu_forward_full(
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, T, gm->d_v);
 
-            size_t slot_q_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
-            size_t slot_s_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
-            uint8_t *kc_q = gm->d_kc_q + slot_q_off;
-            __half  *kc_s = gm->d_kc_s + slot_s_off;
-            uint8_t *vc_q = gm->d_vc_q + slot_q_off;
-            __half  *vc_s = gm->d_vc_s + slot_s_off;
-            for (uint32_t t = 0; t < T; t++) {
-                k_qk_norm_rope_kv<<<H + HK, D, 0, gm->stream>>>(
-                    gm->d_big + (size_t)t * QW, gm->d_k + (size_t)t * KW, gm->d_v + (size_t)t * KW,
-                    L->q_norm, L->k_norm, kc_q, kc_s, vc_q, vc_s,
-                    H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, t, m->eps, m->rope_base,
-                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
-                );
-                k_gqa_attn<<<H, D, 0, gm->stream>>>(
-                    gm->d_big + (size_t)t * QW, kc_q, kc_s, vc_q, vc_s, gm->d_o + (size_t)t * OW,
-                    H, HK, D, QS, KW, gm->d_pos, t, m->dense
-                );
+            if (gm->kv_fp16) {
+                size_t slot_f16_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
+                __half *kc_f16 = gm->d_kc_f16 + slot_f16_off;
+                __half *vc_f16 = gm->d_vc_f16 + slot_f16_off;
+                for (uint32_t t = 0; t < T; t++) {
+                    k_qk_norm_rope_kv_f16<<<H + HK, D, 0, gm->stream>>>(
+                        gm->d_big + (size_t)t * QW, gm->d_k + (size_t)t * KW, gm->d_v + (size_t)t * KW,
+                        L->q_norm, L->k_norm, kc_f16, vc_f16,
+                        H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, t, m->eps, m->rope_base,
+                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                    );
+                    k_gqa_attn_f16<<<H, D, 0, gm->stream>>>(
+                        gm->d_big + (size_t)t * QW, kc_f16, vc_f16, gm->d_o + (size_t)t * OW,
+                        H, HK, D, QS, KW, gm->d_pos, t, m->dense
+                    );
+                }
+            } else {
+                size_t slot_q_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
+                size_t slot_s_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
+                uint8_t *kc_q = gm->d_kc_q + slot_q_off;
+                __half  *kc_s = gm->d_kc_s + slot_s_off;
+                uint8_t *vc_q = gm->d_vc_q + slot_q_off;
+                __half  *vc_s = gm->d_vc_s + slot_s_off;
+                for (uint32_t t = 0; t < T; t++) {
+                    k_qk_norm_rope_kv<<<H + HK, D, 0, gm->stream>>>(
+                        gm->d_big + (size_t)t * QW, gm->d_k + (size_t)t * KW, gm->d_v + (size_t)t * KW,
+                        L->q_norm, L->k_norm, kc_q, kc_s, vc_q, vc_s,
+                        H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, t, m->eps, m->rope_base,
+                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                    );
+                    k_gqa_attn<<<H, D, 0, gm->stream>>>(
+                        gm->d_big + (size_t)t * QW, kc_q, kc_s, vc_q, vc_s, gm->d_o + (size_t)t * OW,
+                        H, HK, D, QS, KW, gm->d_pos, t, m->dense
+                    );
+                }
             }
             gpu_prep_q8(gm, gm->d_o, OW, T, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, T, gm->d_att);
@@ -1063,20 +1213,34 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
             gpu_matmul(gm, L->wk, L->wk_t, KW, E, 1u, gm->d_k);
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, 1u, gm->d_v);
-            size_t slot_q_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
-            size_t slot_s_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
-            k_qk_norm_rope_kv<<<H + HK, D, 0, gm->stream>>>(
-                gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
-                gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
-                gm->d_vc_q + slot_q_off, gm->d_vc_s + slot_s_off,
-                H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, 0u, m->eps, m->rope_base,
-                m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
-            );
-            k_gqa_attn<<<H, D, 0, gm->stream>>>(
-                gm->d_big, gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
-                gm->d_vc_q + slot_q_off, gm->d_vc_s + slot_s_off, gm->d_o,
-                H, HK, D, QS, KW, gm->d_pos, 0u, m->dense
-            );
+            if (gm->kv_fp16) {
+                size_t slot_f16_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
+                k_qk_norm_rope_kv_f16<<<H + HK, D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    gm->d_kc_f16 + slot_f16_off, gm->d_vc_f16 + slot_f16_off,
+                    H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, 0u, m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                );
+                k_gqa_attn_f16<<<H, D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_kc_f16 + slot_f16_off, gm->d_vc_f16 + slot_f16_off, gm->d_o,
+                    H, HK, D, QS, KW, gm->d_pos, 0u, m->dense
+                );
+            } else {
+                size_t slot_q_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));
+                size_t slot_s_off = (size_t)L->slot * (size_t)m->ctx * (size_t)HK;
+                k_qk_norm_rope_kv<<<H + HK, D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
+                    gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
+                    gm->d_vc_q + slot_q_off, gm->d_vc_s + slot_s_off,
+                    H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, 0u, m->eps, m->rope_base,
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                );
+                k_gqa_attn<<<H, D, 0, gm->stream>>>(
+                    gm->d_big, gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
+                    gm->d_vc_q + slot_q_off, gm->d_vc_s + slot_s_off, gm->d_o,
+                    H, HK, D, QS, KW, gm->d_pos, 0u, m->dense
+                );
+            }
             gpu_prep_q8(gm, gm->d_o, OW, 1u, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, 1u, gm->d_att);
         }
@@ -1179,16 +1343,34 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     size_t alloc_slots = (size_t)n_slots + 1u; /* +1 dummy scratch slot for CUDA Graph batch padding */
 
     size_t KW = (size_t)(m->n_head_kv * m->head_dim);
+    /* Auto-enable exact FP16 KV for mixed Q8_0 models (e.g. AitherBits-4B) where 1.58-bit KV
+     * introduces ~3.5 logit drift on 4B; override with AWZEAL_KV_FP16=0/1. Bonsai 2.5 (PQ2_0) stays TQ-1.58b. */
+    int has_q8 = (m->output.type == TYPE_Q8_0);
+    for (int64_t il = 0; !has_q8 && il < m->n_layer; il++) {
+        if (m->L[il].rec) has_q8 = (m->L[il].wqkv.type == TYPE_Q8_0);
+        else has_q8 = (m->L[il].wq.type == TYPE_Q8_0);
+    }
+    const char *env_kv16 = getenv("AWZEAL_KV_FP16");
+    gm->kv_fp16 = env_kv16 ? (atoi(env_kv16) != 0) : has_q8;
+
     if (m->n_attn > 0) {
-        size_t kv_q_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)(m->n_head_kv * (m->head_dim >> 2));
-        size_t kv_s_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)m->n_head_kv * sizeof(__half);
-        cudaMalloc(&gm->d_kc_q, alloc_slots * kv_q_b);
-        cudaMalloc(&gm->d_vc_q, alloc_slots * kv_q_b);
-        cudaMalloc(&gm->d_kc_s, alloc_slots * kv_s_b);
-        cudaMalloc(&gm->d_vc_s, alloc_slots * kv_s_b);
-        gm->kv_q_bytes = kv_q_b;
-        gm->kv_s_bytes = kv_s_b;
-        total_vram += 2 * alloc_slots * (kv_q_b + kv_s_b);
+        if (gm->kv_fp16) {
+            size_t kv_f16_b = (size_t)m->n_attn * (size_t)m->ctx * KW * sizeof(__half);
+            cudaMalloc(&gm->d_kc_f16, alloc_slots * kv_f16_b);
+            cudaMalloc(&gm->d_vc_f16, alloc_slots * kv_f16_b);
+            gm->kv_f16_bytes = kv_f16_b;
+            total_vram += 2 * alloc_slots * kv_f16_b;
+        } else {
+            size_t kv_q_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)(m->n_head_kv * (m->head_dim >> 2));
+            size_t kv_s_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)m->n_head_kv * sizeof(__half);
+            cudaMalloc(&gm->d_kc_q, alloc_slots * kv_q_b);
+            cudaMalloc(&gm->d_vc_q, alloc_slots * kv_q_b);
+            cudaMalloc(&gm->d_kc_s, alloc_slots * kv_s_b);
+            cudaMalloc(&gm->d_vc_s, alloc_slots * kv_s_b);
+            gm->kv_q_bytes = kv_q_b;
+            gm->kv_s_bytes = kv_s_b;
+            total_vram += 2 * alloc_slots * (kv_q_b + kv_s_b);
+        }
     }
     if (m->n_rec > 0) {
         size_t conv_b = (size_t)m->n_rec * (size_t)(m->conv_k - 1) * (size_t)m->conv_ch * sizeof(float);
@@ -1312,18 +1494,21 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     hooks->gpu_forward = gpu_forward_full;
     hooks->gpu_reset   = gpu_reset_state;
     hooks->gpu_forward_argmax = gpu_forward_argmax;
-    fprintf(stderr, "[awzeal-cuda] v0.7 FULL-GPU-RESIDENT + TURBOQUANT-1.58B KV attached: %lld layers, %.2f GiB %s (KV=%.1f MB, 7.76x compressed)\n",
+    fprintf(stderr, "[awzeal-cuda] v0.7 FULL-GPU-RESIDENT + %s KV attached: %lld layers, %.2f GiB %s (KV=%.1f MB/slot)\n",
+            gm->kv_fp16 ? "FP16" : "TURBOQUANT-1.58B",
             (long long)m->n_layer, (double)total_vram / (1024.0 * 1024.0 * 1024.0),
             ub ? "ZERO-COPY UNIFIED" : "VRAM",
-            (double)(2 * (gm->kv_q_bytes + gm->kv_s_bytes)) / (1024.0 * 1024.0));
+            (double)(gm->kv_fp16 ? (2 * gm->kv_f16_bytes) : (2 * (gm->kv_q_bytes + gm->kv_s_bytes))) / (1024.0 * 1024.0));
     return 0;
 }
 
 /* AitherKVCache /slots save & restore (dumps compressed TurboQuant KV + DeltaNet state) */
 extern "C" size_t awzeal_cuda_state_size(void) {
     if (!g_gpu_model || !g_gpu_model->ready) return 0;
-    return 2 * (g_gpu_model->kv_q_bytes + g_gpu_model->kv_s_bytes)
-         + g_gpu_model->conv_bytes + g_gpu_model->ssm_bytes;
+    size_t kv_b = g_gpu_model->kv_fp16
+        ? (2 * g_gpu_model->kv_f16_bytes)
+        : (2 * (g_gpu_model->kv_q_bytes + g_gpu_model->kv_s_bytes));
+    return kv_b + g_gpu_model->conv_bytes + g_gpu_model->ssm_bytes;
 }
 
 extern "C" int awzeal_cuda_dump_state(uint8_t *dst, size_t cap) {
@@ -1333,7 +1518,10 @@ extern "C" int awzeal_cuda_dump_state(uint8_t *dst, size_t cap) {
     if (cap < need) return -2;
     cudaStreamSynchronize(gm->stream);
     size_t off = 0;
-    if (gm->kv_q_bytes) {
+    if (gm->kv_fp16 && gm->kv_f16_bytes) {
+        cudaMemcpy(dst + off, gm->d_kc_f16, gm->kv_f16_bytes, cudaMemcpyDeviceToHost); off += gm->kv_f16_bytes;
+        cudaMemcpy(dst + off, gm->d_vc_f16, gm->kv_f16_bytes, cudaMemcpyDeviceToHost); off += gm->kv_f16_bytes;
+    } else if (gm->kv_q_bytes) {
         cudaMemcpy(dst + off, gm->d_kc_q, gm->kv_q_bytes, cudaMemcpyDeviceToHost); off += gm->kv_q_bytes;
         cudaMemcpy(dst + off, gm->d_vc_q, gm->kv_q_bytes, cudaMemcpyDeviceToHost); off += gm->kv_q_bytes;
         cudaMemcpy(dst + off, gm->d_kc_s, gm->kv_s_bytes, cudaMemcpyDeviceToHost); off += gm->kv_s_bytes;
@@ -1349,7 +1537,10 @@ extern "C" int awzeal_cuda_load_state(const uint8_t *src, size_t len) {
     GpuModelCtx *gm = g_gpu_model;
     if (len < awzeal_cuda_state_size()) return -2;
     size_t off = 0;
-    if (gm->kv_q_bytes) {
+    if (gm->kv_fp16 && gm->kv_f16_bytes) {
+        cudaMemcpyAsync(gm->d_kc_f16, src + off, gm->kv_f16_bytes, cudaMemcpyHostToDevice, gm->stream); off += gm->kv_f16_bytes;
+        cudaMemcpyAsync(gm->d_vc_f16, src + off, gm->kv_f16_bytes, cudaMemcpyHostToDevice, gm->stream); off += gm->kv_f16_bytes;
+    } else if (gm->kv_q_bytes) {
         cudaMemcpyAsync(gm->d_kc_q, src + off, gm->kv_q_bytes, cudaMemcpyHostToDevice, gm->stream); off += gm->kv_q_bytes;
         cudaMemcpyAsync(gm->d_vc_q, src + off, gm->kv_q_bytes, cudaMemcpyHostToDevice, gm->stream); off += gm->kv_q_bytes;
         cudaMemcpyAsync(gm->d_kc_s, src + off, gm->kv_s_bytes, cudaMemcpyHostToDevice, gm->stream); off += gm->kv_s_bytes;

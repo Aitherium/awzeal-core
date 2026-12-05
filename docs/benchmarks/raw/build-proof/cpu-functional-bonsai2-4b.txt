@@ -1,0 +1,12 @@
+# 2026-12-05T02:15:38Z host=<build-host> uptime:  18:15:38 up  3:34,  1 user,  load average: 28.81, 27.96, 29.76
+# lib sha256: f0cb15791b3c5acff1fe2ae5396685db38a2408fea731f084bce00a4eb8b51b8  build/libawzeal_bonsai.so
+model       : /srv/aither-models/bonsai2-4b/Ternary-Bonsai-2-4B-PTQ1_0.gguf (905.56 MiB)
+backend     : CPU (zero-libc C) | layers=32 embd=2560 vocab=248320 ctx=4096
+cold_init   : 265.78 ms | host_arena_used=202.13 MiB
+output      : The capital of France is Paris.
+
+--- batch=1 metrics ---
+prefill     : 25 tok in 5159.78 ms (4.85 tok/s)
+ttft        : 5268.14 ms
+decode_b1   : 7 tok in 673.36 ms (10.40 tok/s)
+EXIT=0
