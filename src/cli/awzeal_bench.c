@@ -1,5 +1,7 @@
 /* awzeal_bench.c — Standalone zero-dependency C benchmark & parity CLI for awzeal.
- * Copyright 2026 Aitherium. SPDX-License-Identifier: Apache-2.0 (see LICENSE).
+ * Copyright 2026 Aitherium.
+ * SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
+ * (see LICENSE and docs/LICENSE-COMMERCIAL.md).
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

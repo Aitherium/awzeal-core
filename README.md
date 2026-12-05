@@ -2,9 +2,9 @@
 
 **A zero-PyTorch, zero-llama.cpp-runtime C/CUDA inference engine for ternary and hybrid (Gated DeltaNet + attention) language models, with co-resident vision, embeddings, speech and other modality kernels in one CUDA context.**
 
-Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). Every technique in the engine is also written up in [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md), so it stays free for everyone to use and nobody can patent it.
+From `v1.1` onward, `main` is dual-licensed under **`AGPL-3.0-or-later`** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)) **or** a **commercial license from Aitherium** (see [`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)). The tag **`v1.0.0`** stays available under **Apache-2.0** for good, as the permanent defensive-publication baseline. Every technique in the engine is also written up in [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md), so it stays free for everyone to use and nobody can patent it.
 
-> This repository was previously published as GPL-3.0 (`awzeal-core`). The copyright holder has relicensed the code to Apache-2.0 and added the rest of the engine: the server, scheduler, modality kernels, export tools and tests.
+> **Licensing history.** This repository was first published as GPL-3.0 (2026-12-01/02, `fe91713`, `9848b80`). It was then relicensed to Apache-2.0, and the rest of the engine was added (server, scheduler, modality kernels, export tools and tests) and released as **`v1.0.0`** (`f956fdb`). Work after `v1.0.0` on `main` is licensed **`AGPL-3.0-or-later` OR the Aitherium Commercial License**. The Apache-2.0 grant for `v1.0.0` cannot be revoked, and techniques D1–D18 stay public prior art.
 
 ## What's inside
 
@@ -136,4 +136,15 @@ The per-step curve is in [`qat_metrics.jsonl`](docs/benchmarks/raw/aitherbits-4b
 
 ## License
 
-Apache-2.0. Third-party notices are in [`NOTICE`](NOTICE) and [`third_party_licenses/`](third_party_licenses/).
+SPDX-License-Identifier: `AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial`
+
+| Version | License |
+|---|---|
+| `main` (`v1.1` and later) | **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)) **or** the **Aitherium Commercial License** ([`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)) |
+| tag `v1.0.0` (`f956fdb`) | **Apache-2.0**, kept permanently as the defensive-publication prior-art baseline |
+
+- **AGPL-3.0-or-later** is for open-source, research, academic and community use. Its copyleft covers both binary distribution and network use. If you distribute awzeal, or run a modified version as a hosted service such as an OpenAI-compatible API, you must offer the complete corresponding source of your version under AGPL-3.0 (section 13).
+- **Commercial license**: if you embed awzeal in a proprietary product or appliance, or run it as a closed-source hosted/SaaS service, you can avoid the AGPL-3.0 copyleft obligations by getting a commercial licence from **Aitherium** (`david@aitherium.com`). See [`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md).
+- **`v1.0.0` stays Apache-2.0.** Code you obtained at tag `v1.0.0` remains under Apache-2.0, including its express patent licence. The techniques D1–D18 in [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md) remain public prior art whatever the licence of later code.
+
+Third-party notices are in [`NOTICE`](NOTICE) and [`third_party_licenses/`](third_party_licenses/). The included MIT and Apache-2.0 upstream licences are compatible with AGPL-3.0.

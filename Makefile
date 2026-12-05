@@ -1,4 +1,4 @@
-# awzeal — zero-PyTorch C/CUDA inference engine (Apache-2.0)
+# awzeal — zero-PyTorch C/CUDA inference engine (AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial)
 #
 #   make cpu                          portable C core + bench CLI + nitrous (no CUDA needed)
 #   make cuda CUDA_ARCHS="120"        cuBLAS-only GPU libraries for RTX 5090 / RTX PRO 6000 (sm_120)

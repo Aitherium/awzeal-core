@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
 // Copyright 2026 Aitherium
 //
 // l3pin: reference implementation of selective last-level-cache (L3) layer

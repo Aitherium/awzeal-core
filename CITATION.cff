@@ -5,6 +5,8 @@ type: software
 authors:
   - name: "Aitherium"
     email: "david@aitherium.com"
+# This citation is for v1.0.0, the defensive-publication baseline, which is Apache-2.0.
+# main from v1.1 onward: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial (docs/LICENSE-COMMERCIAL.md).
 license: Apache-2.0
 repository-code: "https://github.com/Aitherium/awzeal-core"
 version: "1.0.0"

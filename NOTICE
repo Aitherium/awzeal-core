@@ -1,12 +1,18 @@
 awzeal
 Copyright 2026 Aitherium
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+From v1.1 onward, this product (the main branch) is dual-licensed under the GNU
+Affero General Public License v3.0 or later (see LICENSE) OR the Aitherium
+Commercial License (see docs/LICENSE-COMMERCIAL.md; contact david@aitherium.com).
+SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
+The tagged release v1.0.0 (commit f956fdb) was published under the Apache License,
+Version 2.0, and remains available under it.
 Earlier revisions of part of this code (src/portable, src/cuda/{awzeal_cuda_hooks,
 awzeal_gpu_fwd,awzeal_batch,awzeal_mmproj,awzeal_embed,awzeal_whisper,
 awzeal_worldmodel}.cu, src/cli/awzeal_bench.c) were published by the same copyright
 holder in this repository under GPL-3.0 on 2026-12-01/02. The copyright holder has
-relicensed all of its own code in this tree under Apache-2.0.
+relicensed all of its own code in this tree under Apache-2.0 for v1.0.0, and under
+AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial for main from v1.1 onward.
 
 This product contains material derived from, or written to be bit-compatible with,
 the third-party works listed below. Their license texts are reproduced in

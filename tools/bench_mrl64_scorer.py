@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
 # Copyright 2026 Aitherium
 """Micro-benchmark for the on-GPU MRL-64 KV-block scorer in libawzeal_embed.so (D4/D14).
 

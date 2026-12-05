@@ -3,13 +3,19 @@
 **Title:** Minimal-TCB ternary / hybrid-SSM neural inference engine: Hadamard-rotated 1.58-bit KV caches, barrier-free split-K decoding, single-launch multi-slot CUDA graphs, slot-preserving GPU-step preemption, single-context multimodal execution, semantic KV tiering, and last-level-cache layer pinning for CPU agent swarms.
 
 **Author / assignee:** Aitherium (David, Aitherium).
-**Licence of the accompanying code:** Apache License 2.0 (see `LICENSE`, `NOTICE`).
+**Licence of the accompanying code:** at tag `v1.0.0` (commit `f956fdb`, the publication baseline): Apache License 2.0, irrevocably. On `main` from `v1.1` onward: `AGPL-3.0-or-later` OR the Aitherium Commercial License (see `LICENSE`, `docs/LICENSE-COMMERCIAL.md`, `NOTICE`). The licence change does not affect this disclosure. See *Licensing and prior-art status* below.
 **Disclosure prepared:** 2026-12-05 (UTC).
 **Publication date:** the timestamp of the first public commit or tag of this repository that contains this file, and the publication timestamp of its archived copy (Zenodo DOI / Technical Disclosure Commons entry). Both are recorded in `CITATION.cff` once they are assigned.
 
 ## Purpose
 
-This document is a defensive publication. Its purpose is to put the techniques below into the public domain of prior art, so that no party (the author included) can obtain an exclusive patent right over them. Aitherium is not seeking patent protection for these techniques. Everything here is offered for anyone to use under Apache-2.0, which also carries an express patent licence from every contributor.
+This document is a defensive publication. Its purpose is to put the techniques below into the public domain of prior art, so that no party (the author included) can obtain an exclusive patent right over them. Aitherium is not seeking patent protection for these techniques. The code at tag `v1.0.0` is offered for anyone to use under Apache-2.0, which also carries an express patent licence from every contributor.
+
+### Licensing and prior-art status
+
+- **Tag `v1.0.0` (`f956fdb`) stays Apache-2.0 permanently.** It is the defensive-publication baseline. That grant, including its express patent licence, cannot be revoked. The tag will not be moved or rewritten.
+- **Techniques D1–D18 remain public prior art** from the publication date of this document. A defensive publication works through public disclosure, not through a software licence, so later licence changes do not affect it.
+- **`main` from `v1.1` onward** is dual-licensed under `AGPL-3.0-or-later` OR the Aitherium Commercial License (`docs/LICENSE-COMMERCIAL.md`). In practice it covers code that is new or changed after `v1.0.0`. Code identical to `v1.0.0` can still be taken under Apache-2.0 from that tag. Its purpose is to stop closed-source redistribution and closed hosted (SaaS) use of later engine work. It does not restrict use of the techniques described here.
 
 Each section has the same shape:
 
