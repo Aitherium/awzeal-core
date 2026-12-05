@@ -1,4 +1,4 @@
-# awzeal-core — Minimal-TCB C/CUDA Inference Core (GNU GPLv3)
+# awzeal — Minimal-TCB C/CUDA Inference Core (Apache-2.0)
 # Build CPU core + CLI:   make cpu
 # Build CUDA kernels:     make cuda CUDA_ARCH=sm_120
 # Build everything:       make all

@@ -2,7 +2,7 @@
 
 **Zero-PyTorch, zero-`llama.cpp`, minimal-TCB C/CUDA inference core (~516 KB of source, ~5.0 MB compiled across LLM + Vision + Embeddings + Whisper).**
 
-`awzeal-core` is the open-source (GNU GPLv3) bare-metal inference kernel underneath **AitherOS / awnix / awdk / awsh** — engineered to eliminate multi-gigabyte container bloat, duplicate CUDA contexts, per-token host logits copies, and long-context serial-barrier attention cliffs on workstation GPUs, unified-memory ARM64 systems, and 3D V-Cache CPUs.
+`awzeal-core` is the open-source (Apache-2.0) bare-metal inference kernel underneath **AitherOS / awnix / awdk / awsh** — engineered to eliminate multi-gigabyte container bloat, duplicate CUDA contexts, per-token host logits copies, and long-context serial-barrier attention cliffs on workstation GPUs, unified-memory ARM64 systems, and 3D V-Cache CPUs.
 
 ---
 
@@ -65,5 +65,5 @@ make cpu
 
 ## Ecosystem & Licensing (Open Kernel, Commercial Distribution)
 
-- **License:** `awzeal-core` is dual-licensed under **GNU GPLv3** (see [`LICENSE`](LICENSE)) for open-source, research, and community use, with **commercial licensing** available from **Aitherium** (`david@aitherium.com`) for proprietary redistribution or closed-source embedding.
+- **License:** `awzeal-core` is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)). It was previously published under a copyleft licence with a commercial option; the copyright holder (Aitherium) has relicensed it so anyone may use it, and its techniques are documented as a defensive publication.
 - **Full Sovereign Distribution:** `awzeal-core` is the open inference kernel bundled inside **awnix**, **AitherOS**, **awdk**, and **awsh** — which add the 3-Plane Kernel Boundary (slot-reserving GPU-step preemption, `AitherSecrets` Trust Kernel, Ed25519-signed `AWONT001` ontology slabs, `AitherKVCache` fleet orchestration, and multi-node mesh routing).
