@@ -22,6 +22,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import hmac
 import inspect
 import io
 import ipaddress
@@ -32,9 +33,11 @@ import os
 import queue
 import random
 import re
+import secrets
 import select
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -948,6 +951,7 @@ class WorldModelEngine:
     def __init__(self, persist_dir: str | None = None) -> None:
         self._lock = threading.RLock()
         self._dir = Path(persist_dir) if persist_dir else None
+        self._allowed_root = Path(persist_dir).resolve() if persist_dir else None
         self.residual_loaded = False
         self.state_dim = 0
         self.action_index: dict[str, int] = {}
@@ -4477,13 +4481,138 @@ _A2A_RPC_ALLOWED_METHODS: tuple[str, ...] = (
 _A2A_RPC_MAX_BODY_BYTES = 262144
 _A2A_RPC_MAX_TEXT_CHARS = 16384
 _A2A_RPC_MAX_RERANK_DOCS = 64
-_A2A_CORS_HEADERS: dict[str, str] = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization",
+_A2A_BASE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
+    "Vary": "Origin",
 }
 _A2A_AWSEAL_CACHE: dict[str, Any] = {"loaded": False, "priv": None, "pub_hex": None}
+
+_SLOT_ID_RE = re.compile(r"^[0-9]{1,4}$")
+_SLOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True only if host resolves syntactically to a loopback address."""
+    h = str(host or "").strip().lower().strip("[]")
+    if not h or h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _default_state_dir() -> Path:
+    """Return a user-private (0700) state directory for awzeal tokens, slots, and models."""
+    explicit = os.environ.get("AWZEAL_STATE_DIR", "").strip()
+    if explicit:
+        base = Path(explicit).expanduser()
+    elif os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "awzeal"
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        base = Path(xdg) / "awzeal"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base
+
+
+def _get_slot_dir() -> Path:
+    """Return a 0700 directory for KV-cache slot snapshots (never world-writable /tmp)."""
+    explicit = os.environ.get("AWZEAL_SLOTS_DIR", "").strip()
+    slot_dir = Path(explicit).expanduser() if explicit else (_default_state_dir() / "slots")
+    if slot_dir.is_symlink():
+        raise PermissionError("Refusing symlinked slots directory")
+    slot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(slot_dir, 0o700)
+    return slot_dir.resolve()
+
+
+def _resolve_api_token(
+    bind_host: str = "127.0.0.1",
+    explicit_token: str | None = None,
+    token_file: str | Path | None = None,
+) -> str | None:
+    """Resolve the Bearer API token.
+
+    - If explicit_token or AWZEAL_API_TOKEN is set, enforce it on all bindings.
+    - If bound to loopback (127.0.0.1 / ::1 / localhost) and no token is set, return None.
+    - If bound non-loopback (e.g. 0.0.0.0 or LAN/Tailnet IP) and no token is set,
+      auto-generate (or load) a 0600 random token file in the user state directory.
+    """
+    tok = (explicit_token or "").strip() or os.environ.get("AWZEAL_API_TOKEN", "").strip()
+    if tok:
+        return tok
+    if _is_loopback_host(bind_host):
+        return None
+
+    tpath_raw = token_file or os.environ.get("AWZEAL_API_TOKEN_FILE", "").strip()
+    tpath = Path(tpath_raw).expanduser() if tpath_raw else (_default_state_dir() / "api.token")
+    tpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        try:
+            os.chmod(tpath.parent, 0o700)
+        except OSError:
+            pass
+    if os.path.lexists(tpath):
+        if os.path.islink(tpath):
+            raise RuntimeError(f"Refusing symlinked API token file: {tpath}")
+        st = os.stat(tpath)
+        if os.name != "nt" and (st.st_mode & 0o077) != 0:
+            raise RuntimeError(f"Refusing API token file with insecure permissions: {tpath}")
+        existing = tpath.read_text(encoding="utf-8").strip()
+        if len(existing) >= 16:
+            return existing
+        raise RuntimeError(f"API token file is empty or too short: {tpath}")
+
+    generated = secrets.token_urlsafe(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(tpath), flags, 0o600)
+        try:
+            os.write(fd, (generated + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name != "nt":
+            os.chmod(tpath, 0o600)
+        return generated
+    except FileExistsError:
+        return _resolve_api_token(bind_host=bind_host, explicit_token=None, token_file=tpath)
+
+
+def _resolve_confined_path(raw_path: str, allowed_root: Path) -> Path:
+    """Resolve raw_path and verify it stays strictly within allowed_root via is_relative_to()."""
+    s = str(raw_path or "")
+    if not s or "\x00" in s:
+        raise PermissionError("invalid path")
+    root = allowed_root.resolve()
+    p = Path(s)
+    candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
+    if not candidate.is_relative_to(root):
+        raise PermissionError(f"path escapes allowed root directory: {root}")
+    return candidate
+
+
+def _a2a_cors_headers(origin: str | None, allowed_origins: set[str] | None = None) -> dict[str, str]:
+    """Build CORS headers for A2A endpoints without ever emitting wildcard '*'."""
+    headers = dict(_A2A_BASE_HEADERS)
+    if allowed_origins is None:
+        raw_env = os.environ.get("AWZEAL_A2A_ALLOWED_ORIGINS", "")
+        allowed = {o.strip() for o in raw_env.split(",") if o.strip() and o.strip() != "*"}
+    else:
+        allowed = {o.strip() for o in allowed_origins if o.strip() and o.strip() != "*"}
+    orig = (origin or "").strip()
+    if orig and orig in allowed:
+        headers["Access-Control-Allow-Origin"] = orig
+        headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        headers["Access-Control-Allow-Headers"] = "Content-Type, Accept, Authorization"
+    return headers
 
 
 def _a2a_extract_cartridges(p1_status: dict[str, Any]) -> tuple[list[str], int, int]:
@@ -4872,14 +5001,56 @@ def _a2a_handle_rpc(engine: Any, plane: Any, raw_bytes: bytes) -> dict[str, Any]
         return _a2a_rpc_error(req_id, -32603, f"Internal error: {exc}")
 
 
-def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane | None = None):
+def make_handler(
+    engine: AwzealBonsaiEngine,
+    control_plane: AwzealControlPlane | None = None,
+    *,
+    api_token: str | None = None,
+    bind_host: str = "127.0.0.1",
+    allowed_origins: set[str] | None = None,
+):
     plane = control_plane if control_plane is not None else AwzealControlPlane(engine)
+    resolved_token = _resolve_api_token(bind_host=bind_host, explicit_token=api_token)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30.0
+        _required_api_token = resolved_token
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
+
+        def _active_api_token(self) -> str | None:
+            if self._required_api_token:
+                return self._required_api_token
+            env_tok = os.environ.get("AWZEAL_API_TOKEN", "").strip()
+            return env_tok or None
+
+        def _require_auth(self, path_only: str) -> bool:
+            if path_only == "/health":
+                return True
+            expected = self._active_api_token()
+            if not expected:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if len(auth) < 8 or auth[:7].lower() != "bearer ":
+                self._send_json(
+                    401,
+                    {"error": {"message": "missing or malformed Authorization Bearer token", "type": "authentication_error"}},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+            provided = auth[7:].strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                self._send_json(
+                    401,
+                    {"error": {"message": "invalid API bearer token", "type": "authentication_error"}},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+            return True
+
+        def _cors_headers(self) -> dict[str, str]:
+            return _a2a_cors_headers(self.headers.get("Origin"), allowed_origins=allowed_origins)
 
         def _send_bytes(
             self,
@@ -4909,12 +5080,18 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
         def do_OPTIONS(self) -> None:
             path_only = self.path.split("?", 1)[0]
             if path_only in ("/a2a/rpc", "/.well-known/agent.json", "/.well-known/agent-card.json"):
-                self._send_bytes(204, "text/plain; charset=utf-8", b"", extra_headers=_A2A_CORS_HEADERS)
+                cors = self._cors_headers()
+                if self.headers.get("Origin") and "Access-Control-Allow-Origin" not in cors:
+                    self._send_json(403, {"error": "origin not allowed"}, extra_headers=cors)
+                    return
+                self._send_bytes(204, "text/plain; charset=utf-8", b"", extra_headers=cors)
                 return
             self._send_json(405, {"error": "method not allowed"})
 
         def do_GET(self) -> None:
             path_only, _, query_str = self.path.partition("?")
+            if not self._require_auth(path_only):
+                return
             if path_only == "/health":
                 compute_summary = plane.telemetry.health_summary()
                 fault_streak, poisoned_reason = _cuda_health_state()
@@ -5326,7 +5503,7 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                     ]
                 })
             elif path_only in ("/.well-known/agent.json", "/.well-known/agent-card.json"):
-                self._send_json(200, _a2a_build_agent_card(engine), extra_headers=_A2A_CORS_HEADERS)
+                self._send_json(200, _a2a_build_agent_card(engine), extra_headers=self._cors_headers())
             elif path_only == "/v1/models":
                 _aud = plane.audio_status()
                 _audio_ready = bool(_aud["ready"])
@@ -5534,6 +5711,9 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                 self._send_json(404, {"error": "not found"})
 
         def do_DELETE(self) -> None:
+            path_only = self.path.split("?", 1)[0]
+            if not self._require_auth(path_only):
+                return
             if self.path == "/v1/edits" or self.path == "/v1/edits/":
                 n = engine._edit_bank.delete(None)
                 self._send_json(200, {"deleted": n, "total_edits": engine._edit_bank.count()})
@@ -5550,26 +5730,29 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
 
         def do_POST(self) -> None:
             path_only = self.path.split("?", 1)[0]
+            if not self._require_auth(path_only):
+                return
             if path_only == "/a2a/rpc":
+                cors = self._cors_headers()
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
                 except ValueError:
                     self._send_json(
                         200,
                         _a2a_rpc_error(None, -32600, "Invalid Request: malformed Content-Length"),
-                        extra_headers=_A2A_CORS_HEADERS,
+                        extra_headers=cors,
                     )
                     return
                 if length < 0 or length > _A2A_RPC_MAX_BODY_BYTES:
                     self._send_json(
                         200,
                         _a2a_rpc_error(None, -32600, f"Invalid Request: body exceeds {_A2A_RPC_MAX_BODY_BYTES} bytes"),
-                        extra_headers=_A2A_CORS_HEADERS,
+                        extra_headers=cors,
                     )
                     return
                 raw = self.rfile.read(length) if length > 0 else b""
                 rpc_resp = _a2a_handle_rpc(engine, plane, raw)
-                self._send_json(200, rpc_resp, extra_headers=_A2A_CORS_HEADERS)
+                self._send_json(200, rpc_resp, extra_headers=cors)
                 return
 
             if path_only == "/v1/audio/transcriptions":
@@ -6382,10 +6565,25 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                     if emb_eng is None:
                         self._send_json(503, {"error": {"message": "ontology slab engine unavailable", "type": "service_unavailable"}})
                         return
+                    if "require_signature" in req and not bool(req.get("require_signature")):
+                        self._send_json(403, {"error": {"message": "caller-supplied require_signature=false is forbidden", "type": "forbidden"}})
+                        return
+                    if req.get("expected_pubkey_hex") is not None:
+                        self._send_json(403, {"error": {"message": "caller-supplied expected_pubkey_hex is forbidden", "type": "forbidden"}})
+                        return
                     tenant_id = str(req.get("tenant_id") or "").strip()
                     if not tenant_id:
                         self._send_json(400, {"error": {"message": "tenant_id is required", "type": "invalid_request_error"}})
                         return
+                    slab_dir_env = os.environ.get("AWZEAL_ONTOLOGY_SLAB_DIR", "").strip()
+                    allowed_slab_root = Path(
+                        slab_dir_env or getattr(emb_eng, "slab_dir", "/var/lib/awzeal/ontologies")
+                    ).resolve()
+                    safe_slab_path: str | None = None
+                    if req.get("slab_path") is not None:
+                        safe_slab_path = str(
+                            _resolve_confined_path(str(req["slab_path"]), allowed_slab_root)
+                        )
                     lane = resolve_embed_lane("ontology_resolve", headers=self.headers, body=req)
                     ok, _ = plane.embed_scheduler.acquire(lane)
                     if not ok:
@@ -6399,9 +6597,9 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                             top_k=int(req.get("top_k", 5)),
                             use_full=bool(req.get("use_full", False)),
                             clarify_max_dist=float(req.get("clarify_max_distance", DEFAULT_CLARIFY_MAX_DISTANCE)),
-                            slab_path=req.get("slab_path"),
-                            expected_pubkey_hex=req.get("expected_pubkey_hex"),
-                            require_signature=bool(req.get("require_signature", True)),
+                            slab_path=safe_slab_path,
+                            expected_pubkey_hex=None,
+                            require_signature=True,
                         )
                     finally:
                         plane.embed_scheduler.release()
@@ -6436,14 +6634,26 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                             persist=bool(req.get("persist", True)),
                         )
                     else:
-                        if req.get("dir"):
-                            engine._world_model._dir = Path(str(req["dir"]))
+                        if req.get("dir") is not None:
+                            wm_root_env = os.environ.get("AWZEAL_WORLD_MODEL_ROOT", "").strip()
+                            allowed_wm_root = (
+                                Path(wm_root_env).expanduser().resolve()
+                                if wm_root_env
+                                else (
+                                    getattr(engine._world_model, "_allowed_root", None)
+                                    or (_default_state_dir() / "world_models").resolve()
+                                )
+                            )
+                            confined_dir = _resolve_confined_path(str(req["dir"]), allowed_wm_root)
+                            engine._world_model._dir = confined_dir
                         engine._world_model.load_from_dir(engine._cuda_lib, engine._lock)
                         st = engine._world_model.status()
                     if req.get("transitions"):
                         engine._world_model.observe(list(req["transitions"]))
                         st = engine._world_model.status()
                     self._send_json(200, st)
+                except PermissionError as exc:
+                    self._send_json(403, {"error": {"message": str(exc), "type": "forbidden"}})
                 except ValueError as exc:
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 except Exception as exc:
@@ -6518,21 +6728,30 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                 return
             if self.path.startswith("/slots/"):
                 slot_part = self.path.split("?", 1)[0].split("/slots/", 1)[1]
-                try:
-                    slot_id = int(slot_part)
-                except ValueError:
+                if not _SLOT_ID_RE.fullmatch(slot_part):
                     self._send_json(400, {"error": f"invalid slot id: {slot_part}"})
                     return
+                slot_id = int(slot_part)
                 if slot_id < 0 or slot_id >= engine.num_slots:
                     self._send_json(404, {"error": f"slot {slot_id} out of range (0..{engine.num_slots - 1})"})
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 req = json.loads(raw.decode("utf-8")) if raw else {}
-                fname = Path(req.get("filename") or f"slot{slot_id}.aqkv").name
-                slot_dir = Path("/tmp/awzeal_slots")
-                slot_dir.mkdir(parents=True, exist_ok=True)
-                fpath = slot_dir / fname
+                raw_fname = req.get("filename")
+                fname = f"slot{slot_id}.aqkv" if raw_fname is None else str(raw_fname).strip()
+                if not _SLOT_FILENAME_RE.fullmatch(fname) or ".." in fname:
+                    self._send_json(400, {"error": f"invalid slot filename: {fname}"})
+                    return
+                try:
+                    slot_dir = _get_slot_dir()
+                    fpath = _resolve_confined_path(fname, slot_dir)
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                    return
+                if fpath.is_symlink():
+                    self._send_json(403, {"error": "refusing symlinked slot file"})
+                    return
                 if not (engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size")):
                     self._send_json(501, {"error": "cuda state hooks unavailable"})
                     return
@@ -6549,13 +6768,26 @@ def make_handler(engine: AwzealBonsaiEngine, control_plane: AwzealControlPlane |
                         if rc != 0:
                             self._send_json(500, {"error": f"dump failed rc={rc}"})
                             return
-                        fpath.write_bytes(buf.raw)
+                        tmp_path = slot_dir / f".{fname}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(str(tmp_path), flags, 0o600)
+                        try:
+                            os.write(fd, buf.raw)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        if os.name != "nt":
+                            os.chmod(tmp_path, 0o600)
+                        os.replace(tmp_path, fpath)
                         engine._slot_meta[slot_id] = {"id": slot_id, "state": "saved", "filename": fname, "bytes": sz}
                         self._send_json(200, {"status": "saved", "slot_id": slot_id, "filename": fname, "bytes": sz, "kv_format": "turboquant-ternary-1.58b"})
                         return
                     if "action=restore" in self.path:
-                        if not fpath.exists():
+                        if not fpath.exists() or fpath.is_symlink():
                             self._send_json(404, {"error": "slot snapshot not found"})
+                            return
+                        if os.name != "nt" and (os.stat(fpath).st_mode & 0o077) != 0:
+                            self._send_json(403, {"error": "refusing slot snapshot with insecure permissions"})
                             return
                         data = fpath.read_bytes()
                         buf = ctypes.create_string_buffer(data, len(data))
@@ -7818,7 +8050,9 @@ def main() -> int:
         f"max_slot_age_s={plane.scheduler.max_slot_age_s}",
         flush=True,
     )
-    handler_cls = make_handler(eng, control_plane=plane)
+    handler_cls = make_handler(eng, control_plane=plane, bind_host=a.host)
+    if getattr(handler_cls, "_required_api_token", None):
+        print("[awzeal-serve] API Bearer authentication ENABLED", flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), handler_cls)
     embed_srv = None
     if getattr(a, "embed_port", 0) and int(a.embed_port) != int(a.port):
