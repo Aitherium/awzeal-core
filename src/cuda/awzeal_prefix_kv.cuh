@@ -1,0 +1,472 @@
+/*
+ * awzeal_prefix_kv.cuh — Shared-Prefix KV Cache (block-hash radix + copy-on-write) for awzeal_qwen4_v2
+ *                        (AitherZeal-35B / Qwen4-35B-A3B "qwen4exp": 30 Gated-DeltaNet + 10 QSA attention layers)
+ *
+ * Problem: k=4 MCTS branches / k=4 swarm agents send the SAME 1-4k-token system/repo prefix. Without sharing,
+ *          every slot re-prefills it (k x GPU time) and stores k identical copies of the QSA KV pages.
+ *
+ * Hybrid-state design (both halves of the hybrid model are handled):
+ *   1. Full-attention QSA layers (KV cache): the engine already addresses KV through a per-slot page table
+ *      (64 tok/page, all 10 QSA layers + pooled indexer keys live in one physical page). Sharing therefore
+ *      needs ZERO kernel changes: a forked slot's page-table row points at the donor's physical pages for
+ *      logical pages [0, P/64) (read-only, refcounted), and every kernel reads [shared prefix | private tail]
+ *      transparently via d_page_table. If P is not page-aligned, the boundary page is copied (copy-on-write)
+ *      because the fork will write positions >= P into it.
+ *        Invariant: a slot only ever writes position `pos` (its decode/prefill cursor) and never rewinds,
+ *        so pages strictly below the cursor are immutable -> safe to share.
+ *   2. Gated-DeltaNet recurrent layers (+ conv1d tails, PLE dilated-conv history, QSA indexer raw-key pool
+ *      accumulator): this state is O(1) in sequence length (66.2 MB/slot) and is the exact summary of
+ *      tokens [0, P). It is snapshot-cloned device-to-device at the boundary P (4 cudaMemcpyAsync D2D on the
+ *      engine stream, ~0.1 ms), so the fork continues from the bit-identical recurrent state.
+ *
+ * Prefix cache ("block-hash radix"): detached snapshot entries keyed by the chained 64-bit hash of the
+ *   64-token blocks of the prefix (h_i = mix(h_{i-1}, block_i)), always page-aligned (P % 64 == 0). Lookup
+ *   walks the query's block chain and returns the DEEPEST entry whose hash AND tokens match (full token
+ *   compare -> collision-proof). Entries hold page references (refcount) + a private recurrent-state
+ *   snapshot; entries extending an earlier entry share all ancestor pages (radix-like page sharing).
+ *   Entries are fully detached from slots: evicting an entry or resetting a slot can never corrupt the other.
+ *
+ * Page refcounting: pages have an implicit first holder; `extra_ref[p]` counts additional holders
+ *   (forked slots / cache entries). ensure_slot_pages() is unchanged; q4_slot_reset() returns pages through
+ *   pkv_release_page(), which only frees a page when its last holder drops it.
+ *   Every KV writer (prefill chunk, B-row decode, spec-verify rows) additionally calls pkv_cow_range() on its
+ *   write range, so a page with another holder is copied before it can be written (defence in depth for
+ *   speculative rollback / any rewind below the fork boundary; counter: q4_pkv_cow_write_pages()).
+ *
+ * Kill switch: AWZEAL_PREFIX_KV=0 -> e->pkv stays NULL, every q4_pkv_* entry point returns -1 and
+ *   pkv_release_page() is byte-for-byte the legacy free-stack push.
+ * Env: AWZEAL_PKV_MAX_ENTRIES (default 4; each entry = 66.2 MB VRAM recurrent-state snapshot, allocated ONCE at
+ *      engine creation so the footprint is fixed and accounted for up front — no lazy cudaMalloc that could
+ *      silently spill into WDDM shared memory on WSL2 under VRAM pressure).
+ *
+ * Include point: inside awzeal_qwen4_v2.cu AFTER struct Q4Engine / ensure_slot_pages / run_forward_b and
+ * BEFORE the extern "C" API block (Q4Engine must carry a trailing `void *pkv;` field).
+ */
+#pragma once
+
+#define PKV_BLOCK          Q4_PAGE_SIZE   /* 64-token hash blocks == KV pages */
+extern "C" void q4_slot_reset(void *handle, int slot);   /* defined in the extern "C" block of awzeal_qwen4_v2.cu */
+#define PKV_MAX_ENTRIES_HARD 64
+
+struct PKVEntry {
+    int       used;
+    int       P;            /* prefix length in tokens (multiple of 64) */
+    int       n_pages;      /* P / 64 */
+    uint64_t  hash;         /* chained block hash of tokens [0, P) */
+    uint64_t  lru;
+    int32_t  *toks;         /* host copy [P] for collision-proof verification */
+    int32_t  *pages;        /* host [n_pages] physical page ids (each holds one ref) */
+    uint8_t  *d_state;      /* device snapshot: conv | ssm | ple | qsa_acc (pkv_state_bytes) */
+};
+
+struct PKVState {
+    int       max_entries;
+    int       max_pages;
+    int32_t  *extra_ref;    /* host [max_pages + 1] additional holders per physical page */
+    PKVEntry *ent;
+    uint64_t  tick;
+    /* stats */
+    long long n_forks, n_inserts, n_hits, n_misses, n_evicts, n_cow_pages, saved_tokens, shared_page_links;
+    long long n_cow_write_pages;   /* write-path CoW guard hits (pkv_cow_range); 0 under the never-rewind invariant */
+};
+
+/* ---- per-slot recurrent-state geometry (must mirror q4_create_v2 / q4_slot_reset) ---- */
+static const size_t PKV_CONV_F = (size_t)Q4_N_RECR * 3 * Q4_GDN_CH;
+static const size_t PKV_SSM_F  = (size_t)Q4_N_RECR * Q4_GDN_HV * Q4_GDN_S * Q4_GDN_S;
+static const size_t PKV_PLE_F  = (size_t)Q4_PLE_HIST * Q4_HC_DIM;
+static const size_t PKV_ACC_F  = (size_t)Q4_N_QSA * 4 * Q4_QSA_IDX_D;
+static inline size_t pkv_state_bytes(void) { return (PKV_CONV_F + PKV_SSM_F + PKV_PLE_F + PKV_ACC_F) * sizeof(float); }
+
+/* ---- per-physical-page KV geometry (all 10 QSA layers + pooled indexer keys) ---- */
+static inline size_t pkv_page_heads(void) { return (size_t)Q4_N_QSA * Q4_PAGE_SIZE * Q4_QSA_HKV; }
+static inline size_t pkv_page_bytes(const Q4Engine *e) {
+    return q4_kv_page_bytes_impl(e);   /* fp16 / tq2 / tq3 / k16v3 (single source of truth in awzeal_qwen4_v2.cu) */
+}
+
+static inline PKVState *pkv_of(const Q4Engine *e) { return (PKVState *)e->pkv; }
+
+static void pkv_init(Q4Engine *e) {
+    e->pkv = NULL;
+    const char *ev = getenv("AWZEAL_PREFIX_KV");
+    if (ev && ev[0] == '0') {
+        fprintf(stderr, "[awzeal-qwen4-v2] prefix-KV: disabled (AWZEAL_PREFIX_KV=0)\n");
+        return;
+    }
+    PKVState *s = (PKVState *)calloc(1, sizeof(PKVState));
+    if (!s) return;
+    int me = 4;
+    const char *mv = getenv("AWZEAL_PKV_MAX_ENTRIES");
+    if (mv && *mv) me = atoi(mv);
+    if (me < 0) me = 0;
+    if (me > PKV_MAX_ENTRIES_HARD) me = PKV_MAX_ENTRIES_HARD;
+    s->max_entries = me;
+    s->max_pages   = e->max_pages;
+    s->extra_ref   = (int32_t *)calloc((size_t)e->max_pages + 1, sizeof(int32_t));
+    s->ent         = (PKVEntry *)calloc((size_t)(me > 0 ? me : 1), sizeof(PKVEntry));
+    if (!s->extra_ref || !s->ent) { free(s->extra_ref); free(s->ent); free(s); return; }
+    for (int i = 0; i < me; i++) {   /* fixed snapshot arena */
+        if (cudaMalloc(&s->ent[i].d_state, pkv_state_bytes()) != cudaSuccess) {
+            cudaGetLastError();
+            s->ent[i].d_state = NULL;
+            fprintf(stderr, "[awzeal-qwen4-v2] prefix-KV: snapshot arena alloc stopped at %d/%d entries\n", i, me);
+            s->max_entries = me = i;
+            break;
+        }
+    }
+    e->pkv = s;
+    fprintf(stderr, "[awzeal-qwen4-v2] prefix-KV: enabled (CoW shared pages + DeltaNet snapshot clone, max_entries=%d, %.1f MB/entry)\n",
+            me, pkv_state_bytes() / 1048576.0);
+}
+
+static void pkv_destroy(Q4Engine *e) {
+    PKVState *s = pkv_of(e);
+    if (!s) return;
+    if (s->ent) {
+        for (int i = 0; i < s->max_entries; i++) {
+            free(s->ent[i].toks);
+            free(s->ent[i].pages);
+            if (s->ent[i].d_state) cudaFree(s->ent[i].d_state);
+        }
+        free(s->ent);
+    }
+    free(s->extra_ref);
+    free(s);
+    e->pkv = NULL;
+}
+
+/* Refcount-aware page return (used by q4_slot_reset). Legacy behaviour when prefix-KV is off. */
+static inline void pkv_release_page(Q4Engine *e, int32_t phys) {
+    PKVState *s = pkv_of(e);
+    if (s && phys >= 0 && phys < e->max_pages && s->extra_ref[phys] > 0) {
+        s->extra_ref[phys]--;   /* another holder (fork / cache entry) keeps it alive */
+        return;
+    }
+    e->free_pages[e->free_top++] = phys;
+}
+
+static inline void pkv_addref(Q4Engine *e, int32_t phys) {
+    PKVState *s = pkv_of(e);
+    if (phys >= 0 && phys < e->max_pages) s->extra_ref[phys]++;
+}
+
+/* Device-to-device copy of ONE physical KV page (all QSA layers, K+V(+scales), pooled indexer keys). */
+static void pkv_copy_page(Q4Engine *e, int32_t dst, int32_t src) {
+    cudaStream_t st = e->stream;
+    const size_t h = pkv_page_heads();
+    if (e->kv_quant == Q4_KV_FMT_K16V3) {   /* exact FP16 K + tq3 V (96 B codes + 8 group scales / head) */
+        const size_t vb = h * Q4_QSA_HD3B, vn = h * Q4_QSA_TQ3_G;
+        cudaMemcpyAsync(e->d_kv_k16 + (size_t)dst * h * Q4_QSA_HD, e->d_kv_k16 + (size_t)src * h * Q4_QSA_HD, h * Q4_QSA_HD * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_vq + (size_t)dst * vb, e->d_kv_vq + (size_t)src * vb, vb, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_vs + (size_t)dst * vn, e->d_kv_vs + (size_t)src * vn, vn * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+    } else if (e->kv_quant >= 1) {   /* tq2 (64 B + 1 scale / head) or tq3 (96 B + 8 group scales / head) */
+        const size_t qb = h * q4_kvq_head_bytes(e), sn = h * q4_kvs_head_count(e);
+        cudaMemcpyAsync(e->d_kv_kq + (size_t)dst * qb, e->d_kv_kq + (size_t)src * qb, qb, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_vq + (size_t)dst * qb, e->d_kv_vq + (size_t)src * qb, qb, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_ks + (size_t)dst * sn, e->d_kv_ks + (size_t)src * sn, sn * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_vs + (size_t)dst * sn, e->d_kv_vs + (size_t)src * sn, sn * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+    } else {
+        cudaMemcpyAsync(e->d_kv_k16 + (size_t)dst * h * Q4_QSA_HD, e->d_kv_k16 + (size_t)src * h * Q4_QSA_HD, h * Q4_QSA_HD * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(e->d_kv_v16 + (size_t)dst * h * Q4_QSA_HD, e->d_kv_v16 + (size_t)src * h * Q4_QSA_HD, h * Q4_QSA_HD * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+    }
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
+    cudaMemcpyAsync(e->d_pool_k + (size_t)dst * pk, e->d_pool_k + (size_t)src * pk, pk * sizeof(__half), cudaMemcpyDeviceToDevice, st);
+}
+
+/* Recurrent-state transfer. dir: 0 = slot->slot, 1 = slot->buffer, 2 = buffer->slot */
+static void pkv_state_xfer(Q4Engine *e, int dir, int src_slot, int dst_slot, uint8_t *buf) {
+    cudaStream_t st = e->stream;
+    float *arr[4] = { e->d_gdn_conv, e->d_gdn_ssm, e->d_ple_hist, e->d_qsa_k_raw_acc };
+    const size_t n[4] = { PKV_CONV_F, PKV_SSM_F, PKV_PLE_F, PKV_ACC_F };
+    size_t off = 0;
+    for (int i = 0; i < 4; i++) {
+        size_t nb = n[i] * sizeof(float);
+        if (dir == 0)      cudaMemcpyAsync(arr[i] + (size_t)dst_slot * n[i], arr[i] + (size_t)src_slot * n[i], nb, cudaMemcpyDeviceToDevice, st);
+        else if (dir == 1) cudaMemcpyAsync(buf + off, arr[i] + (size_t)src_slot * n[i], nb, cudaMemcpyDeviceToDevice, st);
+        else               cudaMemcpyAsync(arr[i] + (size_t)dst_slot * n[i], buf + off, nb, cudaMemcpyDeviceToDevice, st);
+        off += nb;
+    }
+}
+
+/* Map shared prefix pages into dst slot's page table. dst must be empty (reset).
+ * Full pages [0, P/64) are shared (refcount++); a partial boundary page (P % 64) is copied-on-write.
+ * Returns number of shared pages, or <0 on error. */
+static int pkv_map_prefix(Q4Engine *e, const int32_t *src_pages, int P, int dst_slot) {
+    PKVState *s = pkv_of(e);
+    int n_full = P / Q4_PAGE_SIZE;
+    int partial = (P % Q4_PAGE_SIZE) ? 1 : 0;
+    int need = n_full + partial;
+    if (need > e->max_lpages) return -2;
+    if (partial && e->free_top < 1) return -3;
+    int32_t *hrow = e->h_page_table + (size_t)dst_slot * e->max_lpages;
+    for (int lp = 0; lp < n_full; lp++) {
+        hrow[lp] = src_pages[lp];
+        pkv_addref(e, src_pages[lp]);
+    }
+    s->shared_page_links += n_full;
+    if (partial) {
+        int32_t np = e->free_pages[--e->free_top];
+        pkv_copy_page(e, np, src_pages[n_full]);
+        hrow[n_full] = np;
+        s->n_cow_pages++;
+    }
+    e->slot_pages[dst_slot] = need;
+    if (need > 0) {
+        cudaMemcpyAsync(e->d_page_table + (size_t)dst_slot * e->max_lpages, hrow,
+                        (size_t)need * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    }
+    return n_full;
+}
+
+/* Write-path copy-on-write guard (unified build: prefix-KV + speculative decoding).
+ * Called right after ensure_slot_pages() by EVERY KV writer (q4_prefill_chunk, q4_batch_decode[_sampled],
+ * spec verify rows) for the logical write range [lo_pos, hi_pos] of `slot`. Any physical page in that range that
+ * still has another holder (extra_ref > 0: a forked sibling, the donor, or a radix cache entry) is copied to a
+ * fresh private page first and the slot's page-table entry is repointed, so a writer can NEVER mutate a shared
+ * read-only prefix page, even if a caller rewinds below the fork boundary (spec rollback past P, a stale
+ * start_pos, a multi-turn rewind). Under the normal invariant (writes only at positions >= P, boundary page
+ * already CoW'd at fork) the loop finds nothing to do: cost = (hi-lo)/64+1 host int loads, zero GPU work.
+ * Returns pages copied (>= 0) or -3 when the free stack is empty. No-op when prefix-KV is disabled. */
+static int pkv_cow_range(Q4Engine *e, int slot, int lo_pos, int hi_pos) {
+#ifdef PKV_NO_COW_GUARD
+    (void)e; (void)slot; (void)lo_pos; (void)hi_pos;   /* counterfactual test build only */
+    return 0;
+#else
+    PKVState *s = pkv_of(e);
+    if (!s || slot < 0 || slot >= e->n_slots) return 0;
+    if (lo_pos < 0) lo_pos = 0;
+    int lp0 = lo_pos / Q4_PAGE_SIZE, lp1 = hi_pos / Q4_PAGE_SIZE;
+    if (lp1 >= e->slot_pages[slot]) lp1 = e->slot_pages[slot] - 1;
+    int32_t *hrow = e->h_page_table + (size_t)slot * e->max_lpages;
+    int n = 0;
+    for (int lp = lp0; lp <= lp1; lp++) {
+        const int32_t ph = hrow[lp];
+        if (ph < 0 || ph >= e->max_pages || s->extra_ref[ph] <= 0) continue;   /* private page: write in place */
+        if (e->free_top < 1) return -3;
+        if (n == 0) cudaStreamSynchronize(e->stream);   /* rare path: drain queued page-table H2D before editing */
+        const int32_t np = e->free_pages[--e->free_top];
+        pkv_copy_page(e, np, ph);                        /* stream-ordered: copy lands before the write kernels */
+        s->extra_ref[ph]--;                              /* this slot drops its hold; the other holders keep ph */
+        hrow[lp] = np;
+        cudaMemcpyAsync(e->d_page_table + (size_t)slot * e->max_lpages + lp, hrow + lp, sizeof(int32_t),
+                        cudaMemcpyHostToDevice, e->stream);
+        s->n_cow_write_pages++;
+        n++;
+    }
+    return n;
+#endif
+}
+
+/* Chained 64-bit hash over 64-token blocks (splitmix64-style mixing). */
+static inline uint64_t pkv_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 27; h *= 0x94D049BB133111EBull; h ^= h >> 33;
+    return h;
+}
+static inline uint64_t pkv_hash_block(uint64_t prev, const int32_t *t) {
+    uint64_t h = pkv_mix(prev, 0xA17E5EEDull);
+    for (int i = 0; i < PKV_BLOCK; i++) h = pkv_mix(h, (uint64_t)(uint32_t)t[i]);
+    return h;
+}
+
+static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
+    if (!en->used) return;
+    for (int i = 0; i < en->n_pages; i++) pkv_release_page(e, en->pages[i]);
+    free(en->toks); free(en->pages);
+    uint8_t *keep = en->d_state;      /* arena buffer stays allocated for reuse (stream-ordered reuse is safe) */
+    memset(en, 0, sizeof(*en));
+    en->d_state = keep;
+}
+
+extern "C" {
+
+int q4_pkv_enabled(void *handle) { return pkv_of((Q4Engine *)handle) ? 1 : 0; }
+
+/* Fork: dst slot continues from src slot's state at boundary P (src must have processed exactly P tokens,
+ * i.e. its cursor is at P, and must not have been reset). src keeps running; both share pages [0, P/64). */
+int q4_pkv_fork(void *handle, int src_slot, int dst_slot, int P) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (!s) return -1;
+    if (src_slot < 0 || src_slot >= e->n_slots || dst_slot < 0 || dst_slot >= e->n_slots || src_slot == dst_slot) return -4;
+    if (P <= 0 || ((P + Q4_PAGE_SIZE - 1) / Q4_PAGE_SIZE) > e->slot_pages[src_slot]) return -5;
+    q4_slot_reset(handle, dst_slot);   /* refcount-aware; zeroes dst state */
+    const int32_t *srow = e->h_page_table + (size_t)src_slot * e->max_lpages;
+    int rc = pkv_map_prefix(e, srow, P, dst_slot);
+    if (rc < 0) return rc;
+    pkv_state_xfer(e, 0, src_slot, dst_slot, NULL);
+    q4_df2_pkv_fork_hook(e, src_slot, dst_slot);
+    s->n_forks++;
+    s->saved_tokens += P;
+    return rc;
+}
+
+/* Insert a detached prefix entry from `slot`, whose cursor must be exactly at P (P % 64 == 0) and whose
+ * first P tokens are toks[0..P). Returns entry id (>=0) or <0. Re-inserting an identical prefix is a no-op. */
+int q4_pkv_insert(void *handle, int slot, const int32_t *toks, int P) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (!s) return -1;
+    if (s->max_entries <= 0) return -6;
+    if (slot < 0 || slot >= e->n_slots) return -4;
+    if (P <= 0 || (P % Q4_PAGE_SIZE) != 0 || P / Q4_PAGE_SIZE > e->slot_pages[slot]) return -5;
+    uint64_t h = 0;
+    for (int b = 0; b < P / PKV_BLOCK; b++) h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
+    for (int i = 0; i < s->max_entries; i++) {
+        PKVEntry *en = &s->ent[i];
+        if (en->used && en->P == P && en->hash == h && !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+            en->lru = ++s->tick;
+            return i;
+        }
+    }
+    int victim = -1;
+    for (int i = 0; i < s->max_entries; i++) if (!s->ent[i].used) { victim = i; break; }
+    if (victim < 0) {
+        uint64_t best = ~0ull;
+        for (int i = 0; i < s->max_entries; i++) if (s->ent[i].lru < best) { best = s->ent[i].lru; victim = i; }
+        pkv_entry_free(e, &s->ent[victim]);
+        s->n_evicts++;
+    }
+    PKVEntry *en = &s->ent[victim];
+    uint8_t *d = en->d_state;
+    if (!d) return -7;
+    en->toks  = (int32_t *)malloc((size_t)P * sizeof(int32_t));
+    en->pages = (int32_t *)malloc((size_t)(P / Q4_PAGE_SIZE) * sizeof(int32_t));
+    if (!en->toks || !en->pages) { free(en->toks); free(en->pages); en->toks = NULL; en->pages = NULL; return -8; }
+    memcpy(en->toks, toks, (size_t)P * sizeof(int32_t));
+    en->n_pages = P / Q4_PAGE_SIZE;
+    const int32_t *srow = e->h_page_table + (size_t)slot * e->max_lpages;
+    for (int i = 0; i < en->n_pages; i++) { en->pages[i] = srow[i]; pkv_addref(e, srow[i]); }
+    en->d_state = d;
+    pkv_state_xfer(e, 1, slot, -1, d);
+    q4_df2_pkv_save_hook(e, victim, slot);
+    en->P = P; en->hash = h; en->used = 1; en->lru = ++s->tick;
+    s->n_inserts++;
+    return victim;
+}
+
+/* Longest cached page-aligned prefix of toks[0..n) with P <= max_P. Returns P (0 = miss), *out_entry = id. */
+int q4_pkv_lookup(void *handle, const int32_t *toks, int n, int max_P, int *out_entry) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (out_entry) *out_entry = -1;
+    if (!s) return -1;
+    if (max_P > n) max_P = n;
+    int best_P = 0, best_i = -1;
+    uint64_t h = 0;
+    for (int b = 0; (b + 1) * PKV_BLOCK <= max_P; b++) {
+        h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
+        const int P = (b + 1) * PKV_BLOCK;
+        for (int i = 0; i < s->max_entries; i++) {
+            PKVEntry *en = &s->ent[i];
+            if (en->used && en->P == P && en->hash == h && !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+                best_P = P; best_i = i;
+            }
+        }
+    }
+    if (best_i >= 0) s->n_hits++; else s->n_misses++;
+    if (out_entry) *out_entry = best_i;
+    return best_P;
+}
+
+/* Restore entry into dst slot (reset first): shared prefix pages + recurrent snapshot. Returns P or <0. */
+int q4_pkv_restore(void *handle, int entry, int dst_slot) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (!s) return -1;
+    if (entry < 0 || entry >= s->max_entries || !s->ent[entry].used) return -9;
+    if (dst_slot < 0 || dst_slot >= e->n_slots) return -4;
+    PKVEntry *en = &s->ent[entry];
+    q4_slot_reset(handle, dst_slot);
+    int rc = pkv_map_prefix(e, en->pages, en->P, dst_slot);
+    if (rc < 0) return rc;
+    pkv_state_xfer(e, 2, -1, dst_slot, en->d_state);
+    q4_df2_pkv_restore_hook(e, entry, dst_slot);
+    en->lru = ++s->tick;
+    s->saved_tokens += en->P;
+    return en->P;
+}
+
+int q4_pkv_evict(void *handle, int entry) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (!s) return -1;
+    if (entry < 0) { for (int i = 0; i < s->max_entries; i++) if (s->ent[i].used) { pkv_entry_free(e, &s->ent[i]); s->n_evicts++; } return 0; }
+    if (entry >= s->max_entries || !s->ent[entry].used) return -9;
+    pkv_entry_free(e, &s->ent[entry]);
+    s->n_evicts++;
+    return 0;
+}
+
+/* out[16]: enabled, max_entries, live_entries, snapshot_bytes, extra_page_refs, forks, inserts, hits, misses,
+ *          evicts, cow_pages, saved_tokens, shared_page_links, used_pages, total_pages, page_bytes */
+void q4_pkv_stats(void *handle, long long *out) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    memset(out, 0, 16 * sizeof(long long));
+    out[13] = e->max_pages - e->free_top; out[14] = e->max_pages; out[15] = (long long)pkv_page_bytes(e);
+    if (!s) return;
+    long long live = 0, refs = 0;
+    for (int i = 0; i < s->max_entries; i++) live += s->ent[i].used;
+    for (int p = 0; p < e->max_pages; p++) refs += s->extra_ref[p];
+    out[0] = 1; out[1] = s->max_entries; out[2] = live; out[3] = (long long)s->max_entries * (long long)pkv_state_bytes(); out[4] = refs;
+    out[5] = s->n_forks; out[6] = s->n_inserts; out[7] = s->n_hits; out[8] = s->n_misses; out[9] = s->n_evicts;
+    out[10] = s->n_cow_pages; out[11] = s->saved_tokens; out[12] = s->shared_page_links;
+}
+
+/* Introspection for tests: copy slot's page-table row (returns slot_pages) / refcount of a physical page. */
+int q4_pkv_slot_pages(void *handle, int slot, int32_t *out, int max_n) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (slot < 0 || slot > e->n_slots) return -4;
+    int n = e->slot_pages[slot] < max_n ? e->slot_pages[slot] : max_n;
+    memcpy(out, e->h_page_table + (size_t)slot * e->max_lpages, (size_t)n * sizeof(int32_t));
+    return e->slot_pages[slot];
+}
+int q4_pkv_page_refs(void *handle, int phys) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = pkv_of(e);
+    if (phys < 0 || phys >= e->max_pages) return -1;
+    return 1 + (s ? s->extra_ref[phys] : 0);
+}
+
+/* Write-path CoW guard hits since engine creation (unified build regression counter). */
+long long q4_pkv_cow_write_pages(void *handle) {
+    PKVState *s = pkv_of((Q4Engine *)handle);
+    return s ? s->n_cow_write_pages : -1;
+}
+
+/* Test introspection: FNV-1a 64 over the FULL device contents of one physical KV page (every QSA layer's K+V
+ * (+tq2/tq3 scales) and the pooled indexer keys). Synchronizes the engine stream. Returns 0 on bad page id. */
+unsigned long long q4_pkv_page_hash(void *handle, int phys) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (phys < 0 || phys >= e->max_pages) return 0ull;
+    cudaStreamSynchronize(e->stream);
+    const size_t h = pkv_page_heads();
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
+    const void *src[5]; size_t nb[5]; int ns = 0;
+    if (e->kv_quant == Q4_KV_FMT_K16V3) {
+        src[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD;  nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
+        src[ns] = e->d_kv_vq  + (size_t)phys * h * Q4_QSA_HD3B; nb[ns++] = h * Q4_QSA_HD3B;
+        src[ns] = e->d_kv_vs  + (size_t)phys * h * Q4_QSA_TQ3_G; nb[ns++] = h * Q4_QSA_TQ3_G * sizeof(__half);
+    } else if (e->kv_quant >= 1) {
+        const size_t qb = h * q4_kvq_head_bytes(e), sn = h * q4_kvs_head_count(e);
+        src[ns] = e->d_kv_kq + (size_t)phys * qb; nb[ns++] = qb;
+        src[ns] = e->d_kv_vq + (size_t)phys * qb; nb[ns++] = qb;
+        src[ns] = e->d_kv_ks + (size_t)phys * sn; nb[ns++] = sn * sizeof(__half);
+        src[ns] = e->d_kv_vs + (size_t)phys * sn; nb[ns++] = sn * sizeof(__half);
+    } else {
+        src[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD; nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
+        src[ns] = e->d_kv_v16 + (size_t)phys * h * Q4_QSA_HD; nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
+    }
+    src[ns] = e->d_pool_k + (size_t)phys * pk; nb[ns++] = pk * sizeof(__half);
+    unsigned long long hv = 0xcbf29ce484222325ull;
+    for (int i = 0; i < ns; i++) {
+        uint8_t *buf = (uint8_t *)malloc(nb[i]);
+        if (!buf) return 0ull;
+        cudaMemcpy(buf, src[i], nb[i], cudaMemcpyDeviceToHost);
+        for (size_t j = 0; j < nb[i]; j++) { hv ^= buf[j]; hv *= 0x100000001b3ull; }
+        free(buf);
+    }
+    return hv;
+}
+
+} /* extern "C" */

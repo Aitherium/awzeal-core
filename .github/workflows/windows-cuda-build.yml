@@ -1,0 +1,74 @@
+name: Windows Native Build (MSVC + CUDA)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "SM architectures (semicolon-separated)"
+        default: "89;120"
+
+jobs:
+  windows-cpu-and-lora-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip numpy pytest
+
+      - name: Build native Windows CPU DLL (MSVC cl.exe)
+        shell: pwsh
+        run: .\tools\build_windows.ps1 -CpuOnly -OutDir build-win
+
+      - name: Run LoRA GGUF, converter & trainer unit tests
+        run: python -m pytest -q tests/test_awzeal_lora_logprobs.py
+
+      - name: Upload Windows CPU artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: awzeal-win64-cpu
+          path: |
+            build-win/libawzeal_bonsai.dll
+            build-win/libawzeal_bonsai.lib
+
+  windows-cuda-dll:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.9 (compiler only, no driver)
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: "12.9.0"
+          sub-packages: '["nvcc", "cublas_dev", "cudart"]'
+
+      - name: Build native Windows libawzeal_qwen4_v2.dll (sm_89 + sm_120)
+        shell: pwsh
+        run: |
+          $archs = "${{ github.event.inputs.cuda_archs || '89;120' }}"
+          .\tools\build_windows.ps1 -CudaArchs $archs -OutDir build-win
+
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          Get-FileHash build-win\*.dll -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content build-win\SHA256SUMS.txt
+          Get-Content build-win\SHA256SUMS.txt
+
+      - name: Upload Windows CUDA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: awzeal-win64-cuda12.9
+          path: |
+            build-win/libawzeal_bonsai.dll
+            build-win/libawzeal_qwen4_v2.dll
+            build-win/SHA256SUMS.txt

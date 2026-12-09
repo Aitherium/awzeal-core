@@ -6,7 +6,8 @@ Drives pure-CUDA libawzeal_qwen4_v2.so (sm_120 RTX 5090 / sm_121 DGX Spark):
   - Multi-slot continuous batching (B = 1..16 concurrent users in ONE GPU forward pass + bucketed CUDA Graphs)
   - Priority-preemptible chunked prefill (64-token slices -> interactive requests jump ahead of long prefills)
   - Shared Paged KV Pool (64 tokens/page) with Hadamarized 1.58-bit TurboQuant KV (3.20 GiB @ 1,048,576 ctx!)
-    or lossless FP16 KV (--kv-quant fp16)
+    or lossless FP16 KV (--kv-quant fp16), or 3-bit register-fused tq3 KV (--kv-cache tq3 / AWZEAL_KV_BITS=3),
+    or exact-FP16-K + 3-bit-V k16v3 KV (--kv-cache k16v3; 12.81 GiB @ 1M)
   - Native Qwen4 QSA Sparse Indexer (4x pooled keys, top_k=2048) -> O(1) attention decode up to 1,048,576 tokens
   - Zero runtime dependencies beyond Python 3.11 stdlib (+ optional numpy for fast high-temp sampling)
 """
@@ -22,7 +23,9 @@ import os
 import queue
 import random
 import re
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -33,30 +36,95 @@ from typing import Any, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from awzeal_qwen4_engine import Qwen4Tokenizer, format_qwen4_messages, parse_gguf
+try:
+    from awzeal_qwen4_engine import (
+        Qwen4MultimodalPrefill,
+        VisionUnavailableError,
+        build_qwen4_multimodal_prefill,
+        message_contains_vision_input,
+    )
+except ImportError:  # pragma: no cover - backward compat with older engine copies
+    Qwen4MultimodalPrefill = Any  # type: ignore[misc,assignment]
+    build_qwen4_multimodal_prefill = None  # type: ignore[assignment]
+
+    class VisionUnavailableError(ValueError):  # type: ignore[no-redef]
+        pass
+
+    def message_contains_vision_input(msg: object) -> bool:
+        if not isinstance(msg, dict):
+            return False
+        if isinstance(msg.get("images"), list) and msg["images"]:
+            return True
+        content = msg.get("content")
+        if not isinstance(content, list):
+            return False
+        for part in content:
+            if isinstance(part, dict):
+                pt = str(part.get("type") or "").strip().lower()
+                if pt in ("image_url", "image", "input_image", "video_url", "video", "input_video") or "image_url" in part or "image" in part:
+                    return True
+        return False
+try:  # dynexp helper (older engine modules lack it -> fixed 256)
+    from awzeal_qwen4_engine import gguf_expert_count
+except ImportError:  # pragma: no cover
+    def gguf_expert_count(meta, tensors=None, default=256):  # type: ignore[misc]
+        return int(meta.get("qwen4exp.expert_count", default))
+from awzeal_prefix_kv import PrefixKV
 
 _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
 _VOCAB = 248320
 _MASK64 = (1 << 64) - 1
 
+_FEATURE_BITS = (("moe_coalesced", 1), ("prefix_kv", 2), ("spec_api", 4), ("det_topk", 8), ("lb2b_kernels", 16),
+                 ("prefill_race_fix", 32), ("pkv_cow_write_guard", 64), ("spec_ready", 128), ("lb2b_loaded", 256),
+                 ("lb2_v3_kernels", 512), ("lb2_hybrid_loaded", 1024), ("mtp_ready", 2048),
+                 ("mmproj_api", 4096), ("vision_ready", 8192), ("dflash2_ready", 16384))
+
+
+def _engine_features(engine: Any) -> dict[str, Any]:
+    """Feature report of the loaded engine library (unified lib exports q4_unified_features; others are inferred)."""
+    lib = engine.lib
+    if hasattr(lib, "q4_unified_features"):
+        lib.q4_unified_features.argtypes = [ctypes.c_void_p]
+        lib.q4_unified_features.restype = ctypes.c_int
+        bits = int(lib.q4_unified_features(engine.handle))
+        out: dict[str, Any] = {k: bool(bits & b) for k, b in _FEATURE_BITS}
+        out["unified"] = True
+        out["bits"] = bits
+        out["n_experts"] = int(getattr(engine, "n_experts", 256))
+        return out
+    return {"unified": False, "prefix_kv_api": hasattr(lib, "q4_pkv_enabled"), "spec_api": hasattr(lib, "q4_spec_step")}
+
 
 def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
     reasoning_parts: list[str] = []
     cleaned = text
+
+    def _keep_think(m: re.Match) -> str:
+        part = m.group(1).strip()
+        if part:
+            reasoning_parts.append(part)
+        return ""
+
+    cleaned = _THINK_BLOCK_RE.sub(_keep_think, cleaned)
+    low_clean = cleaned.lower()
+    end_idx = low_clean.find("</think>")
+    start_idx = low_clean.find("<think>")
+    if end_idx != -1 and (start_idx == -1 or end_idx < start_idx):
+        # Prompt-opened `<think>\n` block where the generated text begins inside `<think>` and closes with `</think>`.
+        part = cleaned[:end_idx].strip()
+        if part:
+            reasoning_parts.append(part)
+        cleaned = cleaned[end_idx + len("</think>"):]
+    elif start_idx != -1 and "</think>" not in low_clean:
+        part = cleaned[start_idx + len("<think>"):].strip()
+        if part:
+            reasoning_parts.append(part)
+        cleaned = cleaned[:start_idx]
+
+    tool_calls: list[dict[str, Any]] = []
     if parse_tools:
-        def _keep_think(m: re.Match) -> str:
-            part = m.group(1).strip()
-            if part:
-                reasoning_parts.append(part)
-            return ""
-        cleaned = _THINK_BLOCK_RE.sub(_keep_think, cleaned)
-        if "<think>" in cleaned and "</think>" not in cleaned:
-            idx = cleaned.find("<think>")
-            part = cleaned[idx + len("<think>"):].strip()
-            if part:
-                reasoning_parts.append(part)
-            cleaned = cleaned[:idx]
-        tool_calls: list[dict[str, Any]] = []
         def _keep_tc(m: re.Match) -> str:
             raw = m.group(1).strip()
             try:
@@ -75,9 +143,8 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
             except Exception:
                 pass
             return m.group(0)
-        cleaned = _TOOL_CALL_RE.sub(_keep_tc, cleaned).strip()
-        return cleaned, "\n\n".join(reasoning_parts).strip(), tool_calls
-    return text, "", []
+        cleaned = _TOOL_CALL_RE.sub(_keep_tc, cleaned)
+    return cleaned.strip() if (reasoning_parts or tool_calls) else cleaned, "\n\n".join(reasoning_parts).strip(), tool_calls
 
 
 def _sample_from_logits(logits_ptr, row_idx: int, greedy_id: int, temperature: float, top_p: float) -> int:
@@ -140,6 +207,15 @@ def _sample_from_logits(logits_ptr, row_idx: int, greedy_id: int, temperature: f
         return cands[-1][1]
 
 
+# KV formats: name -> q4_create_v2 kv_quant id. Exact device bytes per physical 64-token page (all 10 QSA layers incl. the
+# pooled FP16 indexer keys, 40 KiB/page): fp16 = 1280 KiB K+V + 40; tq2 = 165 + 40; tq3 = 280 + 40; k16v3 = K 640 + V 140 + 40 = 820.
+# The engine's q4_kv_page_bytes() is cross-checked against this table at startup.
+KV_FORMATS = {"fp16": 0, "tq2": 1, "tq3": 2, "k16v3": 3}
+KV_PAGE_BYTES = {0: 1320 * 1024, 1: 205 * 1024, 2: 320 * 1024, 3: 820 * 1024}
+KV_KV_FORMATS = {"fp16": ("fp16", "fp16"), "tq2": ("tq2-1.58b", "tq2-1.58b"), "tq3": ("tq3-3b", "tq3-3b"),
+                 "k16v3": ("fp16-exact", "tq3-3b")}
+
+
 class AwzealQwen4V2Engine:
     def __init__(
         self,
@@ -151,9 +227,24 @@ class AwzealQwen4V2Engine:
         kv_quant: str = "tq2",
         vram_headroom_gib: float = 0.45,
         ple_in_ram: bool = True,
+        mtp_gguf: str = "",
+        mmproj_path: str = "",
+        dflash2_path: str = "",
+        dflash2_quant: int = -1,
     ) -> None:
         t0 = time.perf_counter()
         self.gguf_path = gguf_path
+        resolved_mmproj = (mmproj_path or os.environ.get("AWZEAL_MMPROJ", "")).strip()
+        self.mmproj_path: Optional[str] = None
+        self.mmproj_ready: bool = False
+        self.mmproj_vram_bytes: int = 0
+        self.mm_patch: int = 16
+        self.mm_merge: int = 2
+        self.mm_proj_dim: int = 2048
+        self.mm_img_size: int = 768
+        self.mm_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
+        self.mm_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
+        self._mmproj_lock = threading.Lock()
         self.meta, self.tensors, self.data_off = parse_gguf(gguf_path)
         assert self.meta.get("general.architecture") == "qwen4exp"
 
@@ -169,6 +260,7 @@ class AwzealQwen4V2Engine:
                 self.stop_ids.add(self.tok.tok_to_id[s_tok])
 
         self.ple_eos = int(self.meta["qwen4exp.ple.eos_token_id"])
+        self.ple_image_token_id = int(self.meta.get("qwen4exp.ple.image_token_id", 248056))
         self.ple_ngram = int(self.meta["qwen4exp.ple.ngram_size"])
         self.ple_per_gram = int(self.meta["qwen4exp.ple.heads_per_ngram"])
         self.ple_mults = tuple(int(x) for x in self.meta["qwen4exp.ple.layer_multipliers"])
@@ -211,6 +303,87 @@ class AwzealQwen4V2Engine:
         self.lib.q4_sample_last_gpu.restype = ctypes.c_int32
         self.lib.q4_get_vram.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
         self.lib.q4_get_logits.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
+        self._lora_adapters: List[dict[str, Any]] = []
+        self._lora_default_scales: dict[int, float] = {}
+        self.lora_supported = hasattr(self.lib, "q4_lora_register")
+        if self.lora_supported:
+            self.lib.q4_lora_register.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_float, ctypes.c_int]
+            self.lib.q4_lora_register.restype = ctypes.c_int
+            self.lib.q4_lora_set_tensor.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            self.lib.q4_lora_set_tensor.restype = ctypes.c_int
+            self.lib.q4_lora_set_slot_scale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+            self.lib.q4_lora_set_slot_scale.restype = ctypes.c_int
+            self.lib.q4_lora_clear_slot.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.lib.q4_lora_clear_slot.restype = ctypes.c_int
+            self.lib.q4_lora_slot_has_active.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.lib.q4_lora_slot_has_active.restype = ctypes.c_int
+        self.logprobs_supported = hasattr(self.lib, "q4_get_logits_topk")
+        if self.logprobs_supported:
+            self.lib.q4_get_logits_topk.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float),
+                ctypes.c_int32, ctypes.POINTER(ctypes.c_float),
+            ]
+            self.lib.q4_get_logits_topk.restype = ctypes.c_int
+        if hasattr(self.lib, "q4_prefill_mm_chunk"):
+            self.lib.q4_prefill_mm_chunk.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int,
+            ]
+            self.lib.q4_prefill_mm_chunk.restype = ctypes.c_int32
+            self.lib.q4_set_slot_rope_delta.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32]
+            self.lib.q4_set_slot_rope_delta.restype = None
+        if hasattr(self.lib, "q4_mmproj_load"):
+            self.lib.q4_mmproj_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.lib.q4_mmproj_load.restype = ctypes.c_int
+            self.lib.q4_mmproj_free.argtypes = [ctypes.c_void_p]
+            self.lib.q4_mmproj_free.restype = None
+            self.lib.q4_mmproj_ready.argtypes = [ctypes.c_void_p]
+            self.lib.q4_mmproj_ready.restype = ctypes.c_int
+            self.lib.q4_mmproj_vram_bytes.argtypes = [ctypes.c_void_p]
+            self.lib.q4_mmproj_vram_bytes.restype = ctypes.c_size_t
+            self.lib.q4_mmproj_dims.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            self.lib.q4_mmproj_dims.restype = ctypes.c_int
+            self.lib.q4_mmproj_encode_rgb.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            self.lib.q4_mmproj_encode_rgb.restype = ctypes.c_int
+
+        if resolved_mmproj:
+            if not os.path.isfile(resolved_mmproj):
+                raise FileNotFoundError(f"--mmproj file not found: {resolved_mmproj}")
+            if not (hasattr(self.lib, "q4_mmproj_load") and hasattr(self.lib, "q4_prefill_mm_chunk")):
+                raise RuntimeError(
+                    f"{os.path.basename(lib_path)} was built without native mmproj vision symbols "
+                    "(rebuild libawzeal_qwen4_v2_unified.so)"
+                )
 
         self._fd = os.open(gguf_path, os.O_RDONLY)
         self._mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_COPY)
@@ -221,11 +394,41 @@ class AwzealQwen4V2Engine:
         self.lib.q4_get_vram(ctypes.byref(free_b), ctypes.byref(total_b))
         weights_bytes = sum(nb for name, (_, _, _, nb) in self.tensors.items() if name != "per_layer_token_embd.weight")
         self.exp_type = int(self.tensors.get("blk.0.ffn_gate_exps.weight", (None, 12, 0, 0))[1])
-        self.kv_quant_str = "fp16" if kv_quant.lower() == "fp16" else "tq2"
-        kv_quant_int = 0 if self.kv_quant_str == "fp16" else 1
-        bytes_per_page = (1320 * 1024) if kv_quant_int == 0 else (205 * 1024)
+        # KV format: fp16 (0) | tq2 = Hadamarized 1.58-bit (1) | tq3 = Hadamarized 3-bit register-fused (2)
+        #            | k16v3 = exact FP16 K + Hadamarized 3-bit V (3)
+        self.kv_quant_str = kv_quant.lower() if kv_quant.lower() in KV_FORMATS else "tq2"
+        kv_quant_int = KV_FORMATS[self.kv_quant_str]
+        if kv_quant_int >= 2 and not hasattr(self.lib, "q4_kv_format"):
+            raise RuntimeError(f"{os.path.basename(lib_path)} has no {self.kv_quant_str} KV kernels (use libawzeal_qwen4_v2_kv3*.so)")
+        bytes_per_page = KV_PAGE_BYTES[kv_quant_int]
         # Per-slot GDN+PLE state = ~64 MiB + shared B=16 activation scratch ~85 MiB
         state_overhead = (n_slots + 1) * (66 * 1024 * 1024) + (110 * 1024 * 1024)
+        if (hasattr(self.lib, "q4_pkv_enabled") or "pkv" in os.path.basename(lib_path)) \
+                and os.environ.get("AWZEAL_PREFIX_KV", "1") != "0":
+            state_overhead += int(os.environ.get("AWZEAL_PKV_MAX_ENTRIES", "4")) * 66179072
+        if hasattr(self.lib, "q4_spec_step") and os.environ.get("AWZEAL_SPEC", "1") != "0":
+            # speculative verify checkpoints: (K-1) x one slot's recurrent state, allocated by q4_spec_init later
+            _dr = os.environ.get("AWZEAL_SPEC_DRAFTER", "sam").strip().lower()
+            _dk = "16" if _dr == "dflash2_copy" else ("8" if _dr in ("dflash2", "dflash2_dcut") else "7")
+            spec_k = max(2, min(16, int(os.environ.get("AWZEAL_SPEC_K", _dk))))
+            state_overhead += (spec_k - 1) * 66179072
+        self.mtp_gguf_path = mtp_gguf or os.environ.get("AWZEAL_MTP_GGUF", "").strip()
+        self.mtp_info: Optional[dict[str, Any]] = None
+        if self.mtp_gguf_path and os.path.exists(self.mtp_gguf_path):
+            state_overhead += os.path.getsize(self.mtp_gguf_path) + (n_slots + 1) * (24 * 1024 * 1024) + (32 * 1024 * 1024)
+        self.dflash2_path = (dflash2_path or os.environ.get("AWZEAL_DFLASH2_PATH", "")).strip()
+        self.dflash2_quant = (
+            int(dflash2_quant) if int(dflash2_quant) >= 0 else int(os.environ.get("AWZEAL_DFLASH2_QUANT", "0"))
+        )
+        self.dflash2_info: Optional[dict[str, Any]] = None
+        if self.dflash2_path and os.path.exists(self.dflash2_path):
+            df2_est = (560 * 1024 * 1024) if self.dflash2_quant == 1 else os.path.getsize(self.dflash2_path)
+            state_overhead += df2_est + (n_slots + 1) * (11 * 1024 * 1024) + (48 * 1024 * 1024)
+        if resolved_mmproj:
+            mm_file_sz = os.path.getsize(resolved_mmproj)
+            q8_res = os.environ.get("AWZEAL_MMPROJ_Q8_RESIDENT", "0") == "1"
+            mm_est = (mm_file_sz + 96 * 1024 * 1024) if (q8_res and mm_file_sz < 750 * 1024 * 1024) else (max(mm_file_sz, 900 * 1024 * 1024) + 96 * 1024 * 1024)
+            state_overhead += mm_est
         headroom = int(vram_headroom_gib * 1024**3)
         avail_for_kv = max(64 * 1024 * 1024, free_b.value - weights_bytes - state_overhead - headroom)
         max_fit_pages = max(16, int(avail_for_kv // bytes_per_page))
@@ -248,7 +451,35 @@ class AwzealQwen4V2Engine:
             f"{desired_pages*bytes_per_page/1024**3:.2f} GiB) | max_ctx={self.max_ctx:,}",
             flush=True,
         )
+        self.lib.q4_create_v2.restype = ctypes.c_void_p
         self.handle = self.lib.q4_create_v2(self.max_ctx, n_slots, desired_pages, kv_quant_int, eps, rope_base)
+        if not self.handle:
+            raise RuntimeError(f"q4_create_v2 failed (KV pool of {desired_pages*bytes_per_page/1024**3:.2f} GiB, kv={self.kv_quant_str}); "
+                               "see the [awzeal-qwen4-v2] FATAL line on stderr")
+        if hasattr(self.lib, "q4_kv_page_bytes"):   # the engine's own byte count must match the table the sizing used
+            self.lib.q4_kv_page_bytes.restype = ctypes.c_size_t
+            self.lib.q4_kv_page_bytes.argtypes = [ctypes.c_void_p]
+            _pb = int(self.lib.q4_kv_page_bytes(self.handle))
+            if _pb != bytes_per_page:
+                if os.environ.get("AWZEAL_ALLOW_SLICE_KV") == "1" and _pb > 0 and bytes_per_page % _pb == 0:
+                    bytes_per_page = _pb
+                else:
+                    raise RuntimeError(f"KV page bytes mismatch for {self.kv_quant_str}: engine={_pb} python-table={bytes_per_page}")
+        self.kv_bytes_per_page = bytes_per_page
+
+        # dynexp: bind the routed-expert count from GGUF metadata BEFORE any tensor upload (fail closed on old libs)
+        self.n_experts = gguf_expert_count(self.meta, self.tensors)
+        if hasattr(self.lib, "q4_set_n_experts"):
+            self.lib.q4_set_n_experts.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.lib.q4_set_n_experts.restype = ctypes.c_int
+            rc_ne = int(self.lib.q4_set_n_experts(self.handle, self.n_experts))
+            if rc_ne != 0:
+                raise RuntimeError(f"engine rejected expert_count={self.n_experts} (rc={rc_ne})")
+        elif self.n_experts != 256:
+            raise RuntimeError(f"{os.path.basename(lib_path)} is fixed-256-expert; GGUF has expert_count={self.n_experts} "
+                               "(use libawzeal_qwen4_v2_dynexp.so)")
+        if self.n_experts != 256:
+            print(f"[awzeal-qwen4-v2] dynexp: {self.n_experts} routed experts/layer", flush=True)
 
         # Preload PLE into DDR5 RAM (0 B VRAM!)
         _, _, ple_off, ple_nbytes = self.tensors["per_layer_token_embd.weight"]
@@ -297,14 +528,115 @@ class AwzealQwen4V2Engine:
                     loaded_layers.add(il)
                     print(f"[awzeal-qwen4-v2] loaded through layer {il+1}/40 ({gpu_bytes/1024**3:.2f} GiB GPU, {time.perf_counter()-t0:.1f}s)", flush=True)
 
+        if self.dflash2_path:
+            from awzeal_spec_verify import load_dflash2_safetensors
+            self.dflash2_info = load_dflash2_safetensors(
+                self.lib, self.handle, self.dflash2_path, quant_mode=self.dflash2_quant,
+            )
+            gpu_bytes += int(self.dflash2_info["weight_bytes"])
+            print(f"[awzeal-qwen4-v2] DFlash2 draft head loaded: {os.path.basename(self.dflash2_path)} "
+                  f"({self.dflash2_info['weight_mib']} MiB = {self.dflash2_info['weight_gib']} GiB, "
+                  f"quant_mode={self.dflash2_info['quant_mode']}, {self.dflash2_info['load_s']}s)", flush=True)
         rc = self.lib.q4_capture_graph(self.handle)
         self.graph_captured = (rc == 0)
+        if self.mtp_gguf_path:
+            from awzeal_spec_verify import load_mtp_gguf
+            self.mtp_info = load_mtp_gguf(self.lib, self.handle, self.mtp_gguf_path)
+            gpu_bytes += int(self.mtp_info["weight_bytes"])
+            print(f"[awzeal-qwen4-v2] MTP draft head loaded: {os.path.basename(self.mtp_gguf_path)} "
+                  f"({self.mtp_info['weight_mib']} MiB = {self.mtp_info['weight_gib']} GiB, "
+                  f"{self.mtp_info['tensors_loaded']} tensors)", flush=True)
+        if resolved_mmproj:
+            self.attach_mmproj(resolved_mmproj)
         self.load_s = time.perf_counter() - t0
         self.gpu_bytes = gpu_bytes
+        mm_note = f" | mmproj={os.path.basename(self.mmproj_path)} ({self.mmproj_vram_bytes/1024**2:.1f} MiB)" if self.mmproj_ready and self.mmproj_path else ""
         print(
             f"[awzeal-qwen4-v2] READY in {self.load_s:.2f}s | gpu_weights={gpu_bytes/1024**3:.2f} GiB | "
-            f"slots={n_slots} | kv={self.kv_quant_str} ({desired_pages*64:,} tok) | cuda_graphs={self.graph_captured}",
+            f"slots={n_slots} | kv={self.kv_quant_str} ({desired_pages*64:,} tok) | cuda_graphs={self.graph_captured}{mm_note}",
             flush=True,
+        )
+
+    def attach_mmproj(self, mmproj_path: str) -> None:
+        rc = int(self.lib.q4_mmproj_load(self.handle, mmproj_path.encode("utf-8")))
+        if rc != 0:
+            raise RuntimeError(f"q4_mmproj_load failed rc={rc} for {mmproj_path}")
+        p = ctypes.c_int(16)
+        m = ctypes.c_int(2)
+        d = ctypes.c_int(2048)
+        sz = ctypes.c_int(768)
+        mean3 = (ctypes.c_float * 3)()
+        std3 = (ctypes.c_float * 3)()
+        if int(
+            self.lib.q4_mmproj_dims(
+                self.handle, ctypes.byref(p), ctypes.byref(m), ctypes.byref(d), ctypes.byref(sz), mean3, std3
+            )
+        ) == 0:
+            self.mm_patch = int(p.value)
+            self.mm_merge = int(m.value)
+            self.mm_proj_dim = int(d.value)
+            self.mm_img_size = int(sz.value)
+            self.mm_mean = (float(mean3[0]), float(mean3[1]), float(mean3[2]))
+            self.mm_std = (float(std3[0]), float(std3[1]), float(std3[2]))
+        self.mmproj_vram_bytes = int(self.lib.q4_mmproj_vram_bytes(self.handle))
+        self.mmproj_path = mmproj_path
+        self.mmproj_ready = True
+
+    def encode_image_rgb(self, chw: Any, width: int, height: int) -> tuple[Any, int, int]:
+        if not self.mmproj_ready:
+            raise VisionUnavailableError("Engine has no `mmproj` vision projector loaded.")
+        nx_exp = width // (self.mm_patch * self.mm_merge)
+        ny_exp = height // (self.mm_patch * self.mm_merge)
+        n_vis_exp = nx_exp * ny_exp
+        out_buf = (ctypes.c_float * (n_vis_exp * self.mm_proj_dim))()
+        c_nx, c_ny = ctypes.c_int(0), ctypes.c_int(0)
+        chw_ptr = int(chw.ctypes.data) if hasattr(chw, "ctypes") else ctypes.addressof(chw)
+        with self._mmproj_lock:
+            n_vis = int(
+                self.lib.q4_mmproj_encode_rgb(
+                    self.handle,
+                    ctypes.c_void_p(chw_ptr),
+                    int(width),
+                    int(height),
+                    ctypes.c_void_p(ctypes.addressof(out_buf)),
+                    ctypes.byref(c_nx),
+                    ctypes.byref(c_ny),
+                )
+            )
+        if n_vis != n_vis_exp:
+            raise RuntimeError(f"q4_mmproj_encode_rgb failed rc={n_vis} (expected {n_vis_exp})")
+        return out_buf, int(c_nx.value), int(c_ny.value)
+
+    def prepare_multimodal_messages(
+        self,
+        messages: List[dict],
+        *,
+        enable_thinking: bool = False,
+        tools: Optional[List[dict]] = None,
+    ) -> Qwen4MultimodalPrefill:
+        if not self.mmproj_ready:
+            raise VisionUnavailableError(
+                "Vision input (`image_url`) is not supported because this engine has no `mmproj` loaded."
+            )
+        if build_qwen4_multimodal_prefill is None:
+            raise RuntimeError("build_qwen4_multimodal_prefill unavailable in awzeal_qwen4_engine")
+        max_pixels = int(os.environ.get("AWZEAL_MMPROJ_MAX_PIXELS", "1048576"))
+        min_pixels = int(os.environ.get("AWZEAL_MMPROJ_MIN_PIXELS", "8192"))
+        return build_qwen4_multimodal_prefill(
+            messages,
+            self.tok,
+            self.encode_image_rgb,
+            enable_thinking=enable_thinking,
+            tools=tools,
+            max_ctx=self.max_ctx,
+            patch=self.mm_patch,
+            merge=self.mm_merge,
+            proj_dim=self.mm_proj_dim,
+            mean=self.mm_mean,
+            std=self.mm_std,
+            ple_image_token_id=self.ple_image_token_id,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
         )
 
     def ple_rows_for_step(self, hist: List[int]) -> List[int]:
@@ -373,6 +705,125 @@ class AwzealQwen4V2Engine:
         return int(u.value), int(t.value)
 
 
+    def load_lora_adapter(self, gguf_path: str) -> dict[str, Any]:
+        """Load a LoRA GGUF adapter onto GPU. Default scale is ALWAYS 0.0 (never applied unless requested)."""
+        if not self.lora_supported:
+            raise RuntimeError("Loaded libawzeal_qwen4_v2.so does not export q4_lora_* symbols")
+        from awzeal_lora_gguf import load_lora_gguf
+
+        adapter = load_lora_gguf(gguf_path, validate_qwen4_dims=False)
+        aid = len(self._lora_adapters)
+        rc = int(self.lib.q4_lora_register(
+            self.handle, aid, os.path.basename(gguf_path).encode("utf-8"),
+            ctypes.c_float(adapter.alpha), int(adapter.rank),
+        ))
+        if rc != 0:
+            raise RuntimeError(f"q4_lora_register failed (rc={rc}) for {gguf_path}")
+        uploaded = 0
+        for pair in adapter.pairs:
+            a_ptr = pair.lora_a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            b_ptr = pair.lora_b.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            rc = int(self.lib.q4_lora_set_tensor(
+                self.handle, aid, pair.layer, pair.target_id,
+                a_ptr, b_ptr, pair.in_dim, pair.out_dim, pair.rank,
+            ))
+            if rc != 0:
+                raise RuntimeError(
+                    f"q4_lora_set_tensor failed (rc={rc}) for blk.{pair.layer}.{pair.target_name}"
+                )
+            uploaded += 1
+        meta = {
+            "id": aid,
+            "path": adapter.path,
+            "architecture": adapter.architecture,
+            "alpha": adapter.alpha,
+            "rank": adapter.rank,
+            "n_tensors": uploaded,
+            "scale": 0.0,
+        }
+        self._lora_adapters.append(meta)
+        self._lora_default_scales[aid] = 0.0
+        print(
+            f"[awzeal-qwen4-v2] LoRA id={aid} loaded: {os.path.basename(gguf_path)} "
+            f"(rank={adapter.rank}, alpha={adapter.alpha}, pairs={uploaded}, default_scale=0.0)",
+            flush=True,
+        )
+        return dict(meta)
+
+    def list_lora_adapters(self) -> List[dict[str, Any]]:
+        out = []
+        for m in self._lora_adapters:
+            row = dict(m)
+            row["scale"] = float(self._lora_default_scales.get(m["id"], 0.0))
+            out.append(row)
+        return out
+
+    def set_default_lora_scales(self, items: List[dict[str, Any]]) -> List[dict[str, Any]]:
+        valid_ids = {m["id"] for m in self._lora_adapters}
+        for item in items:
+            if not isinstance(item, dict) or "id" not in item:
+                continue
+            aid = int(item["id"])
+            if aid not in valid_ids:
+                raise ValueError(f"Unknown LoRA adapter id {aid}")
+            self._lora_default_scales[aid] = float(item.get("scale", 0.0))
+        return self.list_lora_adapters()
+
+    def resolve_request_lora(self, req_lora: Any) -> dict[int, float]:
+        """Resolve effective non-zero {adapter_id: scale} for a request. Default is always 0.0 unless set."""
+        scales = {aid: s for aid, s in self._lora_default_scales.items() if abs(s) > 1e-8}
+        if isinstance(req_lora, list):
+            scales = {}
+            valid_ids = {m["id"] for m in self._lora_adapters}
+            for item in req_lora:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                aid = int(item["id"])
+                if aid not in valid_ids:
+                    raise ValueError(f"Unknown LoRA adapter id {aid}")
+                sc = float(item.get("scale", 0.0))
+                if abs(sc) > 1e-8:
+                    scales[aid] = sc
+        return scales
+
+    def apply_slot_lora(self, slot: int, scales: dict[int, float]) -> None:
+        if not self.lora_supported:
+            return
+        self.lib.q4_lora_clear_slot(self.handle, int(slot))
+        for aid, sc in scales.items():
+            if abs(sc) > 1e-8:
+                self.lib.q4_lora_set_slot_scale(self.handle, int(slot), int(aid), ctypes.c_float(float(sc)))
+
+    def read_topk_logprobs(self, row: int, k: int, chosen_id: int) -> Optional[dict[str, Any]]:
+        if not self.logprobs_supported:
+            return None
+        kk = max(1, min(int(k or 5), 20))
+        ids = (ctypes.c_int32 * kk)()
+        lps = (ctypes.c_float * kk)()
+        chosen_lp = ctypes.c_float(0.0)
+        rc = int(self.lib.q4_get_logits_topk(
+            self.handle, int(row), kk, ids, lps, ctypes.c_int32(int(chosen_id)), ctypes.byref(chosen_lp),
+        ))
+        if rc != 0:
+            return None
+        top_list = []
+        for j in range(kk):
+            tid = int(ids[j])
+            if tid < 0:
+                continue
+            top_list.append({
+                "token": self.tok.decode([tid]),
+                "token_id": tid,
+                "logprob": round(float(lps[j]), 6),
+            })
+        return {
+            "token": self.tok.decode([int(chosen_id)]) if chosen_id >= 0 else "",
+            "token_id": int(chosen_id),
+            "logprob": round(float(chosen_lp.value), 6),
+            "top_logprobs": top_list,
+        }
+
+
 @dataclass
 class _GenRequest:
     req_id: str
@@ -385,6 +836,7 @@ class _GenRequest:
     stop_strs: List[str]
     out_q: queue.Queue = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    t_submit: float = 0.0
 
     # Runtime slot state (owned exclusively by scheduler thread)
     slot: int = -1
@@ -398,17 +850,53 @@ class _GenRequest:
     t_decode_start: float = 0.0
     decode_steps: int = 0
     finish_reason: str = "length"
+    reclaimed: int = 0
+    has_vision: bool = False
+    vis_embd_buf: Any = None
+    ext_row_ids: Optional[List[int]] = None
+    pos_thw_flat: Optional[List[int]] = None
+    rope_delta: int = 0
+    vision_encode_ms: float = 0.0
+    vision_tokens: int = 0
+    lora_scales: dict[int, float] = field(default_factory=dict)
+    want_logprobs: bool = False
+    top_logprobs: int = 0
+    token_logprobs: List[dict[str, Any]] = field(default_factory=list)
+
+
+def _is_interactive(req: _GenRequest) -> bool:
+    return req.priority <= 0
 
 
 class _ContinuousBatchScheduler:
-    """Dedicated single-GPU scheduler: priority-preemptible chunked prefill + multi-slot batch decode."""
+    """Single-GPU scheduler: bounded interleaved chunked prefill + interactive-priority admission + batched decode.
 
-    PREFILL_SLICE_INTERACTIVE = 64
-    PREFILL_SLICE_BG_WHILE_DECODE = 16
-    PREFILL_STRIDE_INTERACTIVE = 8   # run 8 decode steps per 16-tok bg prefill slice -> keeps interactive ~40+ tok/s!
-    PREFILL_STRIDE_BG = 4            # run 4 decode steps per 32-tok bg prefill slice
+    Every scheduler tick issues AT MOST ONE bounded prefill chunk (never a whole long prompt in one
+    blocking call), followed by one batched decode step for every active stream:
+      * Interactive (priority 0) prefill always runs first, in `prefill_chunk`-token chunks, with one
+        decode step between chunks so live streams never freeze.
+      * Background prefill shares GPU time with active decode through a deficit/credit budget
+        (`bg_prefill_share`, or the lower `bg_prefill_share_interactive` while an interactive stream is
+        decoding) and uses smaller `prefill_chunk_busy` chunks to bound inter-token stalls.
+      * Among background prefills: shortest-remaining-first with aging, so a 14k-token prompt never
+        blocks a 1k-token one for minutes, and no long prompt starves.
+      * `interactive_slots` slots are never handed to background requests; an interactive arrival that
+        finds no free slot also reclaims a background slot whose prefill has not started yet.
+      * Requests whose client disconnected are cancelled between chunks (no zombie 14k prefills).
+    """
 
-    def __init__(self, engine: AwzealQwen4V2Engine, model_id: str, extra_aliases: List[str]) -> None:
+    def __init__(
+        self,
+        engine: AwzealQwen4V2Engine,
+        model_id: str,
+        extra_aliases: List[str],
+        prefill_chunk: int = 128,
+        prefill_chunk_busy: int = 32,
+        interactive_slots: int = 1,
+        bg_prefill_share: float = 0.5,
+        bg_prefill_share_interactive: float = 0.2,
+        prefill_aging_tps: float = 64.0,
+    ) -> None:
         self.engine = engine
         self.model_id = model_id
         self.extra_aliases = [a.strip() for a in extra_aliases if a.strip() and a.strip() != model_id]
@@ -417,21 +905,45 @@ class _ContinuousBatchScheduler:
         self.last_single_tps = 0.0
         self.last_batch_tps = 0.0
         self.last_batch_size = 0
+        self.last_prefill_tps = 0.0
+
+        self.prefill_chunk = max(1, int(prefill_chunk))
+        self.prefill_chunk_busy = max(1, min(int(prefill_chunk_busy), self.prefill_chunk))
+        self.interactive_slots = max(0, min(int(interactive_slots), engine.n_slots - 1))
+        self.bg_prefill_share = min(0.95, max(0.05, float(bg_prefill_share)))
+        self.bg_prefill_share_interactive = min(0.95, max(0.05, float(bg_prefill_share_interactive)))
+        self.prefill_aging_tps = max(0.0, float(prefill_aging_tps))
+        self._bg_credit = 0.0
+        self.stats: dict[str, Any] = {
+            "prefill_chunks": 0,
+            "prefill_tokens": 0,
+            "prefill_gpu_s": 0.0,
+            "decode_steps": 0,
+            "decode_gpu_s": 0.0,
+            "slot_reclaims": 0,
+            "cancelled_pending": 0,
+            "cancelled_prefill": 0,
+            "cancelled_decode": 0,
+            "max_tick_gpu_s": 0.0,
+        }
 
         self._cv = threading.Condition()
         self._pending: List[tuple[int, int, _GenRequest]] = []
         self._seq_counter = 0
         self._free_slots: List[int] = list(range(engine.n_slots))
+        self._slot_owner: List[Optional[_GenRequest]] = [None] * engine.n_slots
         self._slot_info: List[dict[str, Any]] = [
-            {"id": i, "is_processing": False, "pos": 0, "n_ctx": engine.max_ctx}
+            {"id": i, "is_processing": False, "pos": 0, "n_ctx": engine.max_ctx, "state": "idle", "priority": None, "n_prompt": 0}
             for i in range(engine.n_slots)
         ]
         self._prefilling: List[_GenRequest] = []
         self._decoding: List[_GenRequest] = []
         self._stop_ev = threading.Event()
+        self._pkv = PrefixKV(engine.lib, engine.handle)
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
+    # ------------------------------------------------------------------ submission / introspection
     def submit(
         self,
         prompt_text: str,
@@ -440,6 +952,9 @@ class _ContinuousBatchScheduler:
         top_p: float,
         stop: Optional[List[str]],
         priority: int = 1,
+        lora_scales: Optional[dict[int, float]] = None,
+        want_logprobs: bool = False,
+        top_logprobs: int = 0,
     ) -> _GenRequest:
         prompt_ids = self.engine.tok.encode(prompt_text)
         if not prompt_ids:
@@ -459,6 +974,46 @@ class _ContinuousBatchScheduler:
                 temperature=temperature,
                 top_p=top_p,
                 stop_strs=stop_strs,
+                t_submit=time.perf_counter(),
+                lora_scales=dict(lora_scales or {}),
+                want_logprobs=bool(want_logprobs),
+                top_logprobs=max(0, min(int(top_logprobs or 0), 20)),
+            )
+            heapq.heappush(self._pending, (priority, self._seq_counter, req))
+            self._cv.notify()
+        return req
+
+    def submit_multimodal(
+        self,
+        mm_prefill: Qwen4MultimodalPrefill,
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float,
+        stop: Optional[List[str]],
+        priority: int = 1,
+    ) -> _GenRequest:
+        prompt_ids = list(mm_prefill.prompt_ids)
+        max_new = min(max_new_tokens, max(1, self.engine.max_ctx - len(prompt_ids) - 1))
+        stop_strs = [s for s in (stop or []) if s]
+        with self._cv:
+            self._seq_counter += 1
+            req = _GenRequest(
+                req_id=uuid.uuid4().hex[:12],
+                priority=priority,
+                seq_no=self._seq_counter,
+                prompt_ids=prompt_ids,
+                max_new_tokens=max_new,
+                temperature=temperature,
+                top_p=top_p,
+                stop_strs=stop_strs,
+                t_submit=time.perf_counter(),
+                has_vision=bool(mm_prefill.vision_tokens > 0),
+                vis_embd_buf=mm_prefill.vis_embd_buf,
+                ext_row_ids=mm_prefill.ext_row_ids,
+                pos_thw_flat=mm_prefill.pos_thw_flat,
+                rope_delta=int(mm_prefill.rope_delta),
+                vision_encode_ms=float(mm_prefill.vision_encode_ms),
+                vision_tokens=int(mm_prefill.vision_tokens),
             )
             heapq.heappush(self._pending, (priority, self._seq_counter, req))
             self._cv.notify()
@@ -467,18 +1022,59 @@ class _ContinuousBatchScheduler:
     def slots_snapshot(self) -> List[dict[str, Any]]:
         return [dict(s) for s in self._slot_info]
 
+    def scheduler_status(self) -> dict[str, Any]:
+        pending = [e[2] for e in list(self._pending)]
+        prefilling = list(self._prefilling)
+        decoding = list(self._decoding)
+        st = dict(self.stats)
+        st["prefill_gpu_s"] = round(st["prefill_gpu_s"], 2)
+        st["decode_gpu_s"] = round(st["decode_gpu_s"], 2)
+        st["max_tick_gpu_s"] = round(st["max_tick_gpu_s"], 3)
+        return {
+            "policy": "interleaved-chunked-prefill/v1",
+            "prefill_chunk": self.prefill_chunk,
+            "prefill_chunk_busy": self.prefill_chunk_busy,
+            "interactive_slots": self.interactive_slots,
+            "bg_prefill_share": self.bg_prefill_share,
+            "bg_prefill_share_interactive": self.bg_prefill_share_interactive,
+            "prefill_aging_tps": self.prefill_aging_tps,
+            "pending_interactive": sum(1 for r in pending if _is_interactive(r)),
+            "pending_background": sum(1 for r in pending if not _is_interactive(r)),
+            "prefilling": [
+                {"slot": r.slot, "priority": r.priority, "pos": r.prefill_pos, "n_prompt": len(r.prompt_ids)}
+                for r in prefilling
+            ],
+            "decoding": len(decoding),
+            "decoding_interactive": sum(1 for r in decoding if _is_interactive(r)),
+            "last_prefill_tps": self.last_prefill_tps,
+            "stats": st,
+            "prefix_kv": self._pkv.engine_stats(),
+            "engine_features": _engine_features(self.engine),
+        }
+
+    # ------------------------------------------------------------------ slot bookkeeping
+    def _release_slot(self, req: _GenRequest) -> None:
+        if req.slot < 0:
+            return
+        slot = req.slot
+        self.engine.lib.q4_slot_reset(self.engine.handle, slot)
+        info = self._slot_info[slot]
+        info["is_processing"] = False
+        info["pos"] = 0
+        info["state"] = "idle"
+        info["priority"] = None
+        info["n_prompt"] = 0
+        self._slot_owner[slot] = None
+        self._free_slots.append(slot)
+        req.slot = -1
+
     def _finish_req(self, req: _GenRequest, reason: Optional[str] = None) -> None:
         if reason:
             req.finish_reason = reason
         dec_s = max(1e-6, (time.perf_counter() - req.t_decode_start) if req.t_decode_start > 0 else 1e-6)
         dec_steps = max(1, req.decode_steps)
         tps = round(dec_steps / dec_s, 2)
-        if req.slot >= 0:
-            self.engine.lib.q4_slot_reset(self.engine.handle, req.slot)
-            self._slot_info[req.slot]["is_processing"] = False
-            self._slot_info[req.slot]["pos"] = 0
-            self._free_slots.append(req.slot)
-            req.slot = -1
+        self._release_slot(req)
         self.requests_served += 1
         req.out_q.put(
             (
@@ -491,6 +1087,10 @@ class _ContinuousBatchScheduler:
                     "decode_tps": tps,
                     "finish_reason": req.finish_reason,
                     "text": req.emitted,
+                    "vision_encode_ms": round(req.vision_encode_ms, 2),
+                    "vision_tokens": req.vision_tokens,
+                    "token_logprobs": list(req.token_logprobs) if req.want_logprobs else None,
+                    "lora_applied": [{"id": aid, "scale": sc} for aid, sc in sorted(req.lora_scales.items())],
                 },
             )
         )
@@ -518,31 +1118,193 @@ class _ContinuousBatchScheduler:
             return True
         return False
 
+    def _reclaim_slot_for_interactive(self) -> bool:
+        """Give an interactive arrival a slot held by a background request that has not started prefill.
+
+        The victim has no KV pages / recurrent state yet, so it is simply re-queued at its original
+        (priority, seq) position: zero lost work, zero state corruption.
+        """
+        cands = [r for r in self._prefilling if not _is_interactive(r) and r.prefill_pos == 0]
+        if not cands:
+            return False
+        victim = max(cands, key=lambda r: r.seq_no)
+        self._prefilling.remove(victim)
+        self._release_slot(victim)
+        victim.reclaimed += 1
+        heapq.heappush(self._pending, (victim.priority, victim.seq_no, victim))
+        self.stats["slot_reclaims"] += 1
+        return True
+
     def _admit_pending(self) -> None:
         with self._cv:
-            while self._pending and self._free_slots:
-                _, _, req = heapq.heappop(self._pending)
+            while self._pending:
+                prio, _, req = self._pending[0]
                 if req.cancelled.is_set():
+                    heapq.heappop(self._pending)
+                    self.stats["cancelled_pending"] += 1
                     req.out_q.put(("done", {"prompt_tokens": len(req.prompt_ids), "completion_tokens": 0, "finish_reason": "cancelled", "text": ""}))
                     continue
+                interactive = prio <= 0
+                if not self._free_slots:
+                    if interactive and self._reclaim_slot_for_interactive():
+                        continue
+                    break
+                if not interactive:
+                    bg_busy = sum(1 for o in self._slot_owner if o is not None and not _is_interactive(o))
+                    if bg_busy >= self.engine.n_slots - self.interactive_slots:
+                        break  # keep the reserved interactive slot(s) free
                 # Check KV page headroom before admitting long prompts when pool is nearly full
                 used_p, tot_p = self.engine.kv_stats()
                 need_p = (len(req.prompt_ids) + 63) // 64 + 1
                 if (self._decoding or self._prefilling) and (tot_p - used_p) < need_p:
-                    # Wait until an active slot frees pages
-                    heapq.heappush(self._pending, (req.priority, req.seq_no, req))
-                    break
+                    break  # wait until an active slot frees pages
+                heapq.heappop(self._pending)
                 slot = self._free_slots.pop(0)
                 req.slot = slot
                 req.t_prefill_start = time.perf_counter()
                 self.engine.lib.q4_slot_reset(self.engine.handle, slot)
-                self._slot_info[slot]["is_processing"] = True
-                self._slot_info[slot]["pos"] = 0
+                self.engine.apply_slot_lora(slot, req.lora_scales)
+                self._slot_owner[slot] = req
+                info = self._slot_info[slot]
+                info["is_processing"] = True
+                info["pos"] = 0
+                info["state"] = "prefill"
+                info["priority"] = req.priority
+                info["n_prompt"] = len(req.prompt_ids)
+                # Requests with an active LoRA adapter bypass base Prefix-KV cache so base states stay uncontaminated.
+                p_hit = 0 if req.lora_scales else self._pkv.admit(req, self._prefilling)
+                if p_hit:
+                    info["pos"] = p_hit
                 self._prefilling.append(req)
-            # Keep prefilling ordered by priority (interactive first!)
-            if len(self._prefilling) > 1:
-                self._prefilling.sort(key=lambda r: (r.priority, r.seq_no))
 
+    def _prune_cancelled(self) -> None:
+        if self._prefilling:
+            keep: List[_GenRequest] = []
+            for r in self._prefilling:
+                if r.cancelled.is_set():
+                    self.stats["cancelled_prefill"] += 1
+                    self._finish_req(r, "cancelled")
+                else:
+                    keep.append(r)
+            self._prefilling = keep
+        if self._decoding:
+            alive: List[_GenRequest] = []
+            for r in self._decoding:
+                if r.cancelled.is_set():
+                    self.stats["cancelled_decode"] += 1
+                    self._finish_req(r, "cancelled")
+                else:
+                    alive.append(r)
+            self._decoding = alive
+
+    def _pick_prefill(self) -> Optional[_GenRequest]:
+        if not self._prefilling:
+            return None
+        # prefix-KV followers wait for their leader's shared-prefix snapshot; leaders of interactive followers
+        # are prefilled at interactive priority (never slower than prefilling the follower itself)
+        cands = [r for r in self._prefilling if self._pkv.runnable(r, self._prefilling)]
+        if not cands:
+            return None
+        boost = self._pkv.leader_of_waiting(self._prefilling)
+        inter = [r for r in cands if _is_interactive(r) or r in boost]
+        if inter:
+            return min(inter, key=lambda r: r.seq_no)
+        now = time.perf_counter()
+        aging = self.prefill_aging_tps
+        return min(
+            cands,
+            key=lambda r: ((len(r.prompt_ids) - r.prefill_pos) - aging * (now - r.t_submit), r.seq_no),
+        )
+
+    # ------------------------------------------------------------------ GPU work units
+    def _run_prefill_chunk(self, req: _GenRequest, chunk: int, rng_counter: int) -> tuple[float, int]:
+        """Run ONE bounded prefill chunk for req. Returns (gpu_seconds, rng_counter)."""
+        eng = self.engine
+        lib = eng.lib
+        rem = len(req.prompt_ids) - req.prefill_pos
+        take = self._pkv.clamp(req, min(chunk, rem))
+        sub_ids = req.prompt_ids[req.prefill_pos:req.prefill_pos + take]
+        ple_flat = eng.ple_rows_for_slice(req.hist, sub_ids)
+        is_last = 1 if (req.prefill_pos + take == len(req.prompt_ids)) else 0
+        tok_arr = (ctypes.c_int32 * take)(*sub_ids)
+        ple_arr = (ctypes.c_int32 * len(ple_flat))(*ple_flat)
+        t0 = time.perf_counter()
+        if req.has_vision and req.ext_row_ids is not None and req.pos_thw_flat is not None:
+            p0 = req.prefill_pos
+            sub_ext = req.ext_row_ids[p0 : p0 + take]
+            sub_thw = req.pos_thw_flat[3 * p0 : 3 * (p0 + take)]
+            ext_arr = (ctypes.c_int32 * take)(*sub_ext)
+            thw_arr = (ctypes.c_int32 * (3 * take))(*sub_thw)
+            vis_ptr = (
+                ctypes.cast(req.vis_embd_buf, ctypes.POINTER(ctypes.c_float))
+                if req.vis_embd_buf is not None
+                else ctypes.POINTER(ctypes.c_float)()
+            )
+            greedy = int(
+                lib.q4_prefill_mm_chunk(
+                    eng.handle,
+                    req.slot,
+                    tok_arr,
+                    vis_ptr,
+                    ext_arr,
+                    thw_arr,
+                    p0,
+                    take,
+                    eng.ple_ptr,
+                    ple_arr,
+                    is_last,
+                )
+            )
+        else:
+            greedy = int(
+                lib.q4_prefill_chunk(
+                    eng.handle, req.slot, tok_arr, req.prefill_pos, take,
+                    eng.ple_ptr, ple_arr, is_last,
+                )
+            )
+        dt = time.perf_counter() - t0
+        self.stats["prefill_chunks"] += 1
+        self.stats["prefill_tokens"] += take
+        self.stats["prefill_gpu_s"] += dt
+        self.last_prefill_tps = round(take / max(dt, 1e-6), 1)
+        if greedy < -50:
+            self._prefilling.remove(req)
+            req.out_q.put(("error", f"KV page pool exhausted (rc={greedy})"))
+            self._finish_req(req, "error")
+            return dt, rng_counter
+        req.hist.extend(sub_ids)
+        req.prefill_pos += take
+        if not req.lora_scales:
+            self._pkv.after_chunk(req)
+        self._slot_info[req.slot]["pos"] = req.prefill_pos
+        if is_last:
+            if req.has_vision and hasattr(lib, "q4_set_slot_rope_delta"):
+                lib.q4_set_slot_rope_delta(eng.handle, req.slot, int(req.rope_delta))
+                req.vis_embd_buf = None
+                req.ext_row_ids = None
+                req.pos_thw_flat = None
+            req.prefill_s = time.perf_counter() - req.t_prefill_start
+            self._prefilling.remove(req)
+            if req.temperature > 1e-5:
+                rng_counter = (rng_counter + 0x9E3779B97F4A7C15) & _MASK64
+                first_tok = int(lib.q4_sample_last_gpu(eng.handle, req.temperature, req.top_p, rng_counter))
+            else:
+                first_tok = greedy
+            if req.want_logprobs:
+                lp_entry = eng.read_topk_logprobs(0, req.top_logprobs or 5, first_tok)
+                if lp_entry is not None:
+                    req.token_logprobs.append(lp_entry)
+            req.t_decode_start = time.perf_counter()
+            if self._emit_token(req, first_tok):
+                self._finish_req(req)
+            else:
+                req.next_tok = first_tok
+                req.hist.append(first_tok)
+                self._slot_info[req.slot]["state"] = "decode"
+                self._decoding.append(req)
+        return dt, rng_counter
+
+    # ------------------------------------------------------------------ main loop
     def _run_loop(self) -> None:
         eng = self.engine
         lib = eng.lib
@@ -557,95 +1319,34 @@ class _ContinuousBatchScheduler:
         c_ple_b = (ctypes.c_int32 * (max_b * eng.ple_n_heads))()
         rng_counter = int(time.time_ns()) & ((1 << 64) - 1)
 
-        decode_since_bg_prefill = 0
         while not self._stop_ev.is_set():
             self._admit_pending()
+            self._prune_cancelled()
             if not self._prefilling and not self._decoding:
+                self._bg_credit = 0.0
                 with self._cv:
                     if not self._pending:
                         self._cv.wait(timeout=0.05)
                 continue
 
-            # 1. Priority-preempting chunked prefill:
-            #    - Interactive (prio==0) prefill runs immediately (64-tok chunks)
-            #    - Background (prio>0) prefill yields to active interactive decode (only 16 toks every 8 decode steps!)
-            run_prefill_now = False
-            prefill_slice = self.PREFILL_SLICE_INTERACTIVE
-            if self._prefilling:
-                top_pf = self._prefilling[0]
-                has_interactive_decode = any(r.priority == 0 for r in self._decoding)
-                if not self._decoding or top_pf.priority == 0:
-                    run_prefill_now = True
-                    prefill_slice = self.PREFILL_SLICE_INTERACTIVE
-                elif has_interactive_decode:
-                    if decode_since_bg_prefill >= self.PREFILL_STRIDE_INTERACTIVE:
-                        run_prefill_now = True
-                        prefill_slice = self.PREFILL_SLICE_BG_WHILE_DECODE
-                        decode_since_bg_prefill = 0
-                else:
-                    if decode_since_bg_prefill >= self.PREFILL_STRIDE_BG:
-                        run_prefill_now = True
-                        prefill_slice = 32
-                        decode_since_bg_prefill = 0
+            tick_gpu_s = 0.0
+            # 1. At most ONE bounded prefill chunk per tick.
+            pf = self._pick_prefill()
+            if pf is not None:
+                if _is_interactive(pf) or not self._decoding:
+                    dt, rng_counter = self._run_prefill_chunk(pf, self.prefill_chunk, rng_counter)
+                    tick_gpu_s += dt
+                    if not self._decoding:
+                        self._bg_credit = 0.0
+                elif self._bg_credit >= 0.0:
+                    dt, rng_counter = self._run_prefill_chunk(pf, self.prefill_chunk_busy, rng_counter)
+                    tick_gpu_s += dt
+                    self._bg_credit -= dt
 
-            if run_prefill_now and self._prefilling:
-                req = self._prefilling[0]
-                if req.cancelled.is_set():
-                    self._prefilling.pop(0)
-                    self._finish_req(req, "cancelled")
-                else:
-                    rem = len(req.prompt_ids) - req.prefill_pos
-                    take = min(prefill_slice, rem)
-                    sub_ids = req.prompt_ids[req.prefill_pos:req.prefill_pos + take]
-                    ple_flat = eng.ple_rows_for_slice(req.hist, sub_ids)
-                    is_last = 1 if (req.prefill_pos + take == len(req.prompt_ids)) else 0
-
-                    tok_arr = (ctypes.c_int32 * take)(*sub_ids)
-                    ple_arr = (ctypes.c_int32 * len(ple_flat))(*ple_flat)
-                    greedy = int(
-                        lib.q4_prefill_chunk(
-                            eng.handle, req.slot, tok_arr, req.prefill_pos, take,
-                            eng.ple_ptr, ple_arr, is_last,
-                        )
-                    )
-                    if greedy < -50:
-                        self._prefilling.pop(0)
-                        req.out_q.put(("error", f"KV page pool exhausted (rc={greedy})"))
-                        self._finish_req(req, "error")
-                    else:
-                        req.hist.extend(sub_ids)
-                        req.prefill_pos += take
-                        self._slot_info[req.slot]["pos"] = req.prefill_pos
-                        if is_last:
-                            req.prefill_s = time.perf_counter() - req.t_prefill_start
-                            self._prefilling.pop(0)
-                            if req.temperature > 1e-5:
-                                rng_counter = (rng_counter + 0x9E3779B97F4A7C15) & _MASK64
-                                first_tok = int(lib.q4_sample_last_gpu(eng.handle, req.temperature, req.top_p, rng_counter))
-                            else:
-                                first_tok = greedy
-                            req.t_decode_start = time.perf_counter()
-                            done = self._emit_token(req, first_tok)
-                            if done:
-                                self._finish_req(req)
-                            else:
-                                req.next_tok = first_tok
-                                req.hist.append(first_tok)
-                                self._decoding.append(req)
-
-            # 2. Step ALL active decoding slots TOGETHER in ONE batched GPU launch!
+            # 2. Step ALL active decoding slots TOGETHER in ONE batched GPU launch (interactive first).
             if self._decoding:
-                # Prune cancelled first
-                alive: List[_GenRequest] = []
-                for r in self._decoding:
-                    if r.cancelled.is_set():
-                        self._finish_req(r, "cancelled")
-                    else:
-                        alive.append(r)
-                self._decoding = alive
-
-            if self._decoding:
-                # Prioritize interactive slots if > max_b (16)
+                if len(self._decoding) > max_b:
+                    self._decoding.sort(key=lambda r: (r.priority, r.seq_no))
                 batch = self._decoding[:max_b]
                 B = len(batch)
                 for bi, r in enumerate(batch):
@@ -667,6 +1368,9 @@ class _ContinuousBatchScheduler:
                     eng.ple_ptr, c_ple_b, c_temps, c_top_ps, c_seeds, c_out,
                 )
                 step_s = max(1e-6, time.perf_counter() - t_step0)
+                tick_gpu_s += step_s
+                self.stats["decode_steps"] += 1
+                self.stats["decode_gpu_s"] += step_s
                 if rc != 0:
                     for r in list(batch):
                         self._decoding.remove(r)
@@ -678,8 +1382,15 @@ class _ContinuousBatchScheduler:
                     self.last_single_tps = round(1.0 / step_s, 2)
                 self.last_batch_tps = round(B / step_s, 2)
                 self.last_batch_size = B
-                if self._prefilling:
-                    decode_since_bg_prefill += 1
+
+                # Background prefill earns GPU-time credit while decode runs (deficit round-robin).
+                if any(not _is_interactive(r) for r in self._prefilling):
+                    share = (
+                        self.bg_prefill_share_interactive
+                        if any(_is_interactive(r) for r in self._decoding)
+                        else self.bg_prefill_share
+                    )
+                    self._bg_credit = min(1.0, self._bg_credit + step_s * share / (1.0 - share))
 
                 still_alive: List[_GenRequest] = []
                 for bi, r in enumerate(batch):
@@ -693,6 +1404,8 @@ class _ContinuousBatchScheduler:
                         r.hist.append(tok_id)
                         still_alive.append(r)
                 self._decoding = still_alive + self._decoding[max_b:]
+            if tick_gpu_s > self.stats["max_tick_gpu_s"]:
+                self.stats["max_tick_gpu_s"] = tick_gpu_s
 
 
 def _make_handler(sched: _ContinuousBatchScheduler):
@@ -701,6 +1414,28 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[awzeal-qwen4-v2] {self.address_string()} - {fmt % args}\n")
+
+        def _client_gone(self) -> bool:
+            """True if the peer closed its socket (FIN/RST) -- probed without consuming any bytes."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except (BlockingIOError, InterruptedError):
+                return False
+            except OSError:
+                return True
+
+        def _next_event(self, req: _GenRequest) -> Optional[tuple[str, Any]]:
+            """Wait for the next scheduler event; cancel the request (and return None) if the client left."""
+            while True:
+                try:
+                    return req.out_q.get(timeout=0.5)
+                except queue.Empty:
+                    if self._client_gone():
+                        req.cancelled.set()
+                        return None
 
         def _send_json(self, code: int, payload: Any) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -724,9 +1459,21 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "engine": "awzeal-qwen4-v2",
                         "model": sched.model_id,
                         "gguf": os.path.basename(eng.gguf_path),
+                        "mmproj": (
+                            os.path.basename(eng.mmproj_path)
+                            if bool(getattr(eng, "mmproj_ready", False)) and getattr(eng, "mmproj_path", None)
+                            else None
+                        ),
+                        "vision": bool(getattr(eng, "mmproj_ready", False)),
+                        "mmproj_vram_mib": round(getattr(eng, "mmproj_vram_bytes", 0) / (1024 * 1024), 1),
                         "exp_type": eng.exp_type,
                         "gpu_exp_layers": eng.gpu_exp_layers,
                         "gpu_weights_gib": round(eng.gpu_bytes / 1024**3, 3),
+                        "mtp_ready": bool(getattr(eng, "mtp_info", None)),
+                        "mtp_weights_gib": getattr(eng, "mtp_info", {}).get("weight_gib", 0.0) if getattr(eng, "mtp_info", None) else 0.0,
+                        "dflash2_ready": bool(getattr(eng, "dflash2_info", None)),
+                        "dflash2_weights_gib": getattr(eng, "dflash2_info", {}).get("weight_gib", 0.0) if getattr(eng, "dflash2_info", None) else 0.0,
+                        "dflash2_quant_mode": getattr(eng, "dflash2_info", {}).get("quant_mode", 0) if getattr(eng, "dflash2_info", None) else None,
                         "ple_ram_gib": round(len(eng._ple_buf or b"") / 1024**3, 3),
                         "ple_vram_bytes": 0,
                         "cuda_graph": eng.graph_captured,
@@ -734,6 +1481,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "n_slots": eng.n_slots,
                         "active_slots": active_slots,
                         "kv_quant": eng.kv_quant_str,
+                        "kv_k_format": KV_KV_FORMATS[eng.kv_quant_str][0],
+                        "kv_v_format": KV_KV_FORMATS[eng.kv_quant_str][1],
+                        "kv_bytes_per_page": eng.kv_bytes_per_page,
+                        "kv_bytes_per_token": eng.kv_bytes_per_page // 64,
+                        "kv_pool_gib": round(tot_p * eng.kv_bytes_per_page / 1024**3, 3),
+                        "kv_gib_at_1m_ctx": round(16384 * eng.kv_bytes_per_page / 1024**3, 3),
                         "kv_pages_used": used_p,
                         "kv_pages_total": tot_p,
                         "kv_tokens_capacity": tot_p * 64,
@@ -745,8 +1498,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "last_batch_size": sched.last_batch_size,
                         "requests_served": sched.requests_served,
                         "uptime_s": round(time.time() - sched.started_at, 1),
+                        "scheduler": sched.scheduler_status(),
                     },
                 )
+                return
+            if path in ("/v1/scheduler/status", "/scheduler"):
+                self._send_json(200, {**sched.scheduler_status(), "slots": sched.slots_snapshot()})
                 return
             if path in ("/v1/models", "/models"):
                 ids = [sched.model_id, *sched.extra_aliases]
@@ -764,6 +1521,9 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             if path == "/slots":
                 self._send_json(200, sched.slots_snapshot())
                 return
+            if path == "/lora-adapters":
+                self._send_json(200, eng.list_lora_adapters())
+                return
             if path == "/props":
                 self._send_json(
                     200,
@@ -771,6 +1531,9 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "model_alias": sched.model_id,
                         "total_slots": eng.n_slots,
                         "default_generation_settings": {"n_ctx": eng.max_ctx},
+                        "lora_supported": eng.lora_supported,
+                        "logprobs_supported": eng.logprobs_supported,
+                        "prefix_kv_cache": "bypassed_when_lora_active",
                     },
                 )
                 return
@@ -778,7 +1541,20 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path not in ("/v1/chat/completions", "/chat/completions"):
+            if path == "/lora-adapters":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b"[]"
+                try:
+                    items = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(items, list):
+                        raise ValueError("Expected JSON list of {id, scale} objects")
+                    updated = eng.set_default_lora_scales(items)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, updated)
+                return
+            if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
                 self._send_json(404, {"error": f"Unknown path: {path}"})
                 return
 
@@ -790,8 +1566,23 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            try:
+                lora_scales = eng.resolve_request_lora(body.get("lora"))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            want_logprobs = bool(body.get("logprobs")) or bool(body.get("top_logprobs"))
+            top_logprobs = int(body.get("top_logprobs") or (body.get("logprobs") if isinstance(body.get("logprobs"), int) and not isinstance(body.get("logprobs"), bool) else 5))
+
+            is_raw_completion = path in ("/v1/completions", "/completions")
             messages = body.get("messages") or []
-            if not isinstance(messages, list) or not messages:
+            raw_prompt = body.get("prompt")
+            if is_raw_completion:
+                if not isinstance(raw_prompt, str) or not raw_prompt:
+                    self._send_json(400, {"error": "prompt string is required"})
+                    return
+            elif not isinstance(messages, list) or not messages:
                 self._send_json(400, {"error": "messages list is required"})
                 return
 
@@ -808,19 +1599,115 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             # Interactive priority detection (matches AitherOS MicroScheduler headers)
             hp = (self.headers.get("X-Priority") or "").lower()
             hcp = (self.headers.get("X-Caller-Priority") or "").strip()
-            bp = str(body.get("priority") or "").lower()
-            prio = 0 if (hp in ("critical", "interactive", "high") or hcp == "0" or bp in ("critical", "interactive")) else 2
+            raw_bp = body.get("priority")
+            bp = "" if raw_bp is None else str(raw_bp).strip().lower()  # int 0 (vLLM-style) counts too
+            prio = 0 if (
+                hp in ("critical", "interactive", "high", "user")
+                or hcp == "0"
+                or bp in ("critical", "interactive", "high", "user", "0")
+            ) else 2
 
-            prompt_text = format_qwen4_messages(messages, enable_thinking=enable_thinking, tools=tools)
+            has_vision = any(message_contains_vision_input(m) for m in messages)
+            mmproj_loaded = bool(getattr(sched.engine, "mmproj_ready", False))
+            if has_vision and not mmproj_loaded:
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "code": "vision_unavailable",
+                            "type": "invalid_request_error",
+                            "message": (
+                                f"Model '{sched.model_id}' on engine 'awzeal-qwen4-v2' has no `mmproj` vision projector loaded; "
+                                "refusing to silently strip `image_url` input."
+                            ),
+                        }
+                    },
+                )
+                return
+
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
-            req = sched.submit(prompt_text, max_tokens, temperature, top_p, stop, priority=prio)
+            if has_vision:
+                try:
+                    mm_prefill = sched.engine.prepare_multimodal_messages(
+                        messages,
+                        enable_thinking=enable_thinking,
+                        tools=tools,
+                    )
+                except VisionUnavailableError as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "code": "vision_unavailable",
+                                "type": "invalid_request_error",
+                                "message": str(exc),
+                            }
+                        },
+                    )
+                    return
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "code": "invalid_image_input",
+                                "type": "invalid_request_error",
+                                "message": str(exc),
+                            }
+                        },
+                    )
+                    return
+                except Exception as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "error": {
+                                "code": "vision_encode_failed",
+                                "type": "server_error",
+                                "message": str(exc),
+                            }
+                        },
+                    )
+                    return
+                req = sched.submit_multimodal(mm_prefill, max_tokens, temperature, top_p, stop, priority=prio)
+            else:
+                if is_raw_completion:
+                    prompt_text = str(raw_prompt)
+                else:
+                    try:
+                        prompt_text = format_qwen4_messages(
+                            messages,
+                            enable_thinking=enable_thinking,
+                            tools=tools,
+                            allow_vision=False,
+                        )
+                    except VisionUnavailableError as exc:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "code": "vision_unavailable",
+                                    "type": "invalid_request_error",
+                                    "message": str(exc),
+                                }
+                            },
+                        )
+                        return
+                req = sched.submit(
+                    prompt_text, max_tokens, temperature, top_p, stop,
+                    priority=prio, lora_scales=lora_scales,
+                    want_logprobs=want_logprobs, top_logprobs=top_logprobs,
+                )
 
             if not stream:
                 stats: dict[str, Any] = {}
                 err_msg: Optional[str] = None
                 while True:
-                    kind, payload = req.out_q.get()
+                    ev = self._next_event(req)
+                    if ev is None:
+                        return  # client disconnected -> request cancelled, slot freed between chunks
+                    kind, payload = ev
                     if kind == "error":
                         err_msg = str(payload)
                     elif kind == "done":
@@ -838,14 +1725,22 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 if parsed_calls:
                     msg_obj["tool_calls"] = parsed_calls
                     finish_reason = "tool_calls"
+                choice_obj: dict[str, Any] = (
+                    {"index": 0, "text": raw_text, "finish_reason": finish_reason}
+                    if is_raw_completion
+                    else {"index": 0, "message": msg_obj, "finish_reason": finish_reason}
+                )
+                if stats.get("token_logprobs") is not None:
+                    choice_obj["logprobs"] = {"content": stats["token_logprobs"]}
                 self._send_json(
                     200,
                     {
                         "id": cid,
-                        "object": "chat.completion",
+                        "object": "text_completion" if is_raw_completion else "chat.completion",
                         "created": created,
                         "model": sched.model_id,
-                        "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish_reason}],
+                        "choices": [choice_obj],
+                        "lora_applied": stats.get("lora_applied") or [],
                         "usage": {
                             "prompt_tokens": stats.get("prompt_tokens", 0),
                             "completion_tokens": stats.get("completion_tokens", 0),
@@ -855,6 +1750,14 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                             "prompt_ms": stats.get("prefill_ms", 0.0),
                             "predicted_ms": stats.get("decode_ms", 0.0),
                             "predicted_per_second": stats.get("decode_tps", 0.0),
+                            **(
+                                {
+                                    "vision_encode_ms": stats.get("vision_encode_ms", 0.0),
+                                    "vision_tokens": stats.get("vision_tokens", 0),
+                                }
+                                if stats.get("vision_tokens", 0) > 0
+                                else {}
+                            ),
                         },
                     },
                 )
@@ -871,7 +1774,11 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             full_streamed: List[str] = []
             client_gone = False
             while True:
-                kind, payload = req.out_q.get()
+                ev = self._next_event(req)
+                if ev is None:
+                    client_gone = True
+                    break
+                kind, payload = ev
                 if kind == "delta":
                     full_streamed.append(payload)
                     chunk = {
@@ -931,6 +1838,14 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     "prompt_ms": stats.get("prefill_ms", 0.0),
                     "predicted_ms": stats.get("decode_ms", 0.0),
                     "predicted_per_second": stats.get("decode_tps", 0.0),
+                    **(
+                        {
+                            "vision_encode_ms": stats.get("vision_encode_ms", 0.0),
+                            "vision_tokens": stats.get("vision_tokens", 0),
+                        }
+                        if stats.get("vision_tokens", 0) > 0
+                        else {}
+                    ),
                 },
             }
             try:
@@ -942,9 +1857,24 @@ def _make_handler(sched: _ContinuousBatchScheduler):
     return Handler
 
 
+def _select_scheduler_cls(engine: Any) -> type:
+    """Unified engine (libawzeal_qwen4_v2_unified.so / _spec.so): speculative scheduler when the library exports
+    q4_spec_* and AWZEAL_SPEC != 0 (verify width AWZEAL_SPEC_K, default 4). Plain libraries keep the base scheduler.
+    Prefix-KV hooks live in the base scheduler's admit / pick / prefill methods, so SpecScheduler inherits them."""
+    cls = _ContinuousBatchScheduler
+    if (os.environ.get("AWZEAL_SPEC", "1") != "0" and hasattr(engine.lib, "q4_spec_step")
+            and not hasattr(cls, "_spec_try_step")):
+        sys.modules.setdefault("awzeal_qwen4_v2_serve", sys.modules[__name__])  # one module identity for subclassing
+        from awzeal_qwen4_v2_spec_serve import SpecScheduler
+        cls = SpecScheduler
+    return cls
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="awzeal-qwen4-v2 high-concurrency 1M-QSA OpenAI server")
     ap.add_argument("--gguf", default="/models/Qwen4-35B-A3B-PTQ1_0-MoTE.gguf")
+    ap.add_argument("--mmproj", default=os.environ.get("AWZEAL_MMPROJ", ""),
+                    help="optional GGUF vision projector (mmproj-Qwen4-35B-A3B-{Q8_0,F16}.gguf; env AWZEAL_MMPROJ)")
     ap.add_argument("--lib", default="/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so")
     ap.add_argument("--model-id", default="aitherzeal-35b")
     ap.add_argument("--extra-aliases", default="")
@@ -953,9 +1883,35 @@ def main() -> int:
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--n-slots", type=int, default=4)
     ap.add_argument("--max-pages", type=int, default=0, help="0 = auto-size from live free VRAM")
-    ap.add_argument("--kv-quant", default="tq2", choices=["tq2", "fp16"])
+    _kv_bits_env = {"16": "fp16", "2": "tq2", "3": "tq3", "k16v3": "k16v3"}.get(os.environ.get("AWZEAL_KV_BITS", "").strip(), "tq2")
+    ap.add_argument("--kv-quant", "--kv-cache", dest="kv_quant", default=_kv_bits_env, choices=["tq2", "tq3", "k16v3", "fp16"],
+                    help="KV cache format (env AWZEAL_KV_BITS=16|2|3|k16v3 sets the default): tq3 = 3-bit register-fused K+V; "
+                         "k16v3 = exact FP16 K + 3-bit V (recovers fp16 look-alike-distractor recall; 820 KiB/page = 12.81 GiB @ 1M)")
     ap.add_argument("--vram-headroom-gib", type=float, default=0.45)
     ap.add_argument("--no-ple-ram", action="store_true")
+    ap.add_argument("--mtp-gguf", default=os.environ.get("AWZEAL_MTP_GGUF", ""),
+                    help="Optional .mtp.gguf 1-layer PTQ1_0 Eagle/MTP draft head (~0.25 GiB) for drafter=mtp")
+    ap.add_argument("--dflash2-path", default=os.environ.get("AWZEAL_DFLASH2_PATH", ""),
+                    help="Optional RadixArk DFlash2 model.safetensors (~0.74 GiB BF16 / 0.51 GiB Q8_0) for drafter=dflash2_copy")
+    ap.add_argument("--dflash2-quant", type=int, default=int(os.environ.get("AWZEAL_DFLASH2_QUANT", "0")),
+                    help="DFlash2 weight precision: 0=BF16 (fastest, exact), 1=on-load Q8_0 (-230 MiB VRAM)")
+    ap.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("AWZEAL_PREFILL_CHUNK", "128")),
+                    help="max prompt tokens per prefill call when no stream is decoding (one chunk per scheduler tick)")
+    ap.add_argument("--prefill-chunk-busy", type=int, default=int(os.environ.get("AWZEAL_PREFILL_CHUNK_BUSY", "32")),
+                    help="max background prompt tokens per prefill call while streams are decoding")
+    ap.add_argument("--interactive-slots", type=int, default=int(os.environ.get("AWZEAL_INTERACTIVE_SLOTS", "1")),
+                    help="slots never given to background requests (reserved for X-Priority: interactive)")
+    ap.add_argument("--bg-prefill-share", type=float, default=float(os.environ.get("AWZEAL_BG_PREFILL_SHARE", "0.5")),
+                    help="GPU-time share of background prefill while background streams decode")
+    ap.add_argument("--bg-prefill-share-interactive", type=float,
+                    default=float(os.environ.get("AWZEAL_BG_PREFILL_SHARE_INTERACTIVE", "0.2")),
+                    help="GPU-time share of background prefill while an interactive stream decodes")
+    ap.add_argument("--prefill-aging-tps", type=float, default=float(os.environ.get("AWZEAL_PREFILL_AGING_TPS", "64")),
+                    help="shortest-remaining-first aging: tokens of priority credit per second waited")
+    ap.add_argument("--lora", action="append", default=[],
+                    help="Optional LoRA adapter GGUF path (repeatable; always initialized at scale=0.0)")
+    ap.add_argument("--lora-init-without-apply", action="store_true",
+                    help="Compatibility flag with llama.cpp (awzeal always defaults LoRA scale to 0.0)")
     args = ap.parse_args()
 
     engine = AwzealQwen4V2Engine(
@@ -967,9 +1923,28 @@ def main() -> int:
         kv_quant=args.kv_quant,
         vram_headroom_gib=args.vram_headroom_gib,
         ple_in_ram=(not args.no_ple_ram),
+        mtp_gguf=args.mtp_gguf,
+        mmproj_path=args.mmproj,
+        dflash2_path=args.dflash2_path,
+        dflash2_quant=args.dflash2_quant,
     )
+    for lora_path in (args.lora or []):
+        engine.load_lora_adapter(lora_path)
     extra_aliases = [s.strip() for s in args.extra_aliases.split(",") if s.strip()]
-    sched = _ContinuousBatchScheduler(engine, args.model_id, extra_aliases)
+    sched_cls = _select_scheduler_cls(engine)
+    print(f"[awzeal-qwen4-v2] engine features: {json.dumps(_engine_features(engine))} "
+          f"(AWZEAL_MOE_COALESCED={os.environ.get('AWZEAL_MOE_COALESCED', '1')}, "
+          f"AWZEAL_PREFIX_KV={os.environ.get('AWZEAL_PREFIX_KV', '1')}, AWZEAL_SPEC={os.environ.get('AWZEAL_SPEC', '1')}, "
+          f"AWZEAL_SPEC_K={os.environ.get('AWZEAL_SPEC_K', '7')}, scheduler={sched_cls.__name__})", flush=True)
+    sched = sched_cls(
+        engine, args.model_id, extra_aliases,
+        prefill_chunk=args.prefill_chunk,
+        prefill_chunk_busy=args.prefill_chunk_busy,
+        interactive_slots=args.interactive_slots,
+        bg_prefill_share=args.bg_prefill_share,
+        bg_prefill_share_interactive=args.bg_prefill_share_interactive,
+        prefill_aging_tps=args.prefill_aging_tps,
+    )
     srv = ThreadingHTTPServer((args.host, args.port), _make_handler(sched))
     def _on_sigterm(_signum, _frame):
         sched._stop_ev.set()
@@ -977,7 +1952,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
     print(
         f"[awzeal-qwen4-v2] Listening on http://{args.host}:{args.port} "
-        f"(model={args.model_id}, slots={engine.n_slots}, max_ctx={engine.max_ctx:,}, kv={engine.kv_quant_str})",
+        f"(model={args.model_id}, slots={engine.n_slots}, max_ctx={engine.max_ctx:,}, kv={engine.kv_quant_str}, "
+        f"prefill_chunk={sched.prefill_chunk}/{sched.prefill_chunk_busy}, interactive_slots={sched.interactive_slots})",
         flush=True,
     )
     try:
