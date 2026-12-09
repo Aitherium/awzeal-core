@@ -1878,7 +1878,7 @@ def main() -> int:
     ap.add_argument("--lib", default="/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so")
     ap.add_argument("--model-id", default="aitherzeal-35b")
     ap.add_argument("--extra-aliases", default="")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8126)
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--n-slots", type=int, default=4)
