@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Native Windows (MSVC + CUDA 12.x) build for awzeal-core without WSL.
+    Native Windows (MinGW GCC for portable C core + MSVC/CUDA 12.x for libawzeal_qwen4_v2.dll) build without WSL.
     Resolves Issue #3 (official Windows build target for RTX 40/50 series).
 .EXAMPLE
     .\tools\build_windows.ps1 -CudaArchs "89;120" -OutDir build-win
@@ -9,7 +9,8 @@
 param(
     [string]$CudaArchs = "89;120",
     [string]$OutDir = "build-win",
-    [switch]$CpuOnly
+    [switch]$CpuOnly,
+    [switch]$CudaOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,7 +18,30 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $OutPath = Join-Path $RepoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $OutPath | Out-Null
 
-# Locate cl.exe (Visual Studio 2022 Build Tools / Enterprise / Community)
+if (-not $CudaOnly) {
+    $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue
+    if (-not $gcc -and (Test-Path "C:\msys64\mingw64\bin\gcc.exe")) {
+        $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+        $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue
+    }
+    if (-not $gcc) {
+        throw "gcc.exe (MinGW-w64) not found for src/portable/bonsai.c; pass -CudaOnly to build CUDA DLL with MSVC only."
+    }
+    Write-Host "[awzeal-win] Building portable CPU core (libawzeal_bonsai.dll) with $($gcc.Source)..."
+    & $gcc.Source -O3 -mavx2 -mfma -mf16c -Wall -Wno-unused-function -shared `
+        -I"$RepoRoot\src" `
+        -o "$OutPath\libawzeal_bonsai.dll" `
+        "$RepoRoot\src\portable\bonsai.c" -lm -lpthread
+    if ($LASTEXITCODE -ne 0) { throw "gcc failed building libawzeal_bonsai.dll" }
+}
+
+if ($CpuOnly) {
+    Get-ChildItem $OutPath -Include *.dll | Format-Table Name, Length -AutoSize
+    Write-Host "[awzeal-win] CpuOnly complete: $OutPath\libawzeal_bonsai.dll"
+    exit 0
+}
+
+# Locate MSVC cl.exe (Visual Studio 2022) for nvcc host compiler
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
@@ -36,17 +60,6 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
 }
 
-Write-Host "[awzeal-win] Building portable CPU core (libawzeal_bonsai.dll)..."
-& cl.exe /O2 /LD /D_CRT_SECURE_NO_WARNINGS /I"$RepoRoot\src" `
-    "$RepoRoot\src\portable\bonsai.c" `
-    "/Fe:$OutPath\libawzeal_bonsai.dll" "/Fo:$OutPath\"
-if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building libawzeal_bonsai.dll" }
-
-if ($CpuOnly) {
-    Write-Host "[awzeal-win] CpuOnly requested — done: $OutPath\libawzeal_bonsai.dll"
-    exit 0
-}
-
 $nvcc = Get-Command nvcc.exe -ErrorAction SilentlyContinue
 if (-not $nvcc) {
     throw "nvcc.exe not found on PATH. Install CUDA Toolkit 12.8+ or pass -CpuOnly."
@@ -58,8 +71,11 @@ foreach ($a in ($CudaArchs -split '[,;\s]+' | Where-Object { $_ })) {
     $gencode += "arch=compute_$a,code=sm_$a"
 }
 
+$defFile = Join-Path $RepoRoot "tools\awzeal_qwen4_v2.def"
 Write-Host "[awzeal-win] Building libawzeal_qwen4_v2.dll (CUDA_ARCHS=$CudaArchs)..."
-& $nvcc.Source -O3 --shared -Xcompiler "/MD /O2 /D_CRT_SECURE_NO_WARNINGS" `
+& $nvcc.Source -O3 --shared `
+    -Xcompiler "/MD /O2 /D_CRT_SECURE_NO_WARNINGS /wd4244 /wd4267 /wd4305" `
+    -Xlinker "/DEF:$defFile" `
     @gencode `
     -I"$RepoRoot\src" -I"$RepoRoot\src\cuda" `
     -DAWZEAL_PREFIX_KV_BUILD=1 -DAWZEAL_DET_TOPK=1 `

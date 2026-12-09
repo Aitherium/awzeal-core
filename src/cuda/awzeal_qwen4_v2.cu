@@ -28,6 +28,9 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

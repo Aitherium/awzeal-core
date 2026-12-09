@@ -1651,7 +1651,9 @@ static inline cudaError_t mtp_sync_stream_fast(MtpCtx *mc, cudaStream_t st) {
             cudaError_t q = cudaEventQuery(mc->done_ev);
             if (q == cudaSuccess) return cudaSuccess;
             if (q != cudaErrorNotReady) return q;
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            _mm_pause();
+#elif defined(__x86_64__)
             __builtin_ia32_pause();
 #elif defined(__aarch64__)
             asm volatile("yield" ::: "memory");
