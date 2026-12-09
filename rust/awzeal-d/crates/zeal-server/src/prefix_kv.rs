@@ -1,0 +1,378 @@
+//! Shared-Prefix KV Cache host policy matching `awzeal_prefix_kv.py`.
+//!
+//! Coordinates radix lookup/restore, snapshot boundary planning, chunk clamping,
+//! and in-flight leader/follower deduplication on the dedicated GPU scheduler thread.
+
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub const PKV_PAGE: usize = 64;
+
+#[derive(Debug, Default, Clone)]
+pub struct PrefixKvReqState {
+    pub snaps: BTreeSet<usize>,
+    pub wait_leader: Option<(u64, usize)>, // (leader_seq_no, shared_boundary_pos)
+    pub cached_tokens: usize,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PrefixKvPolicyStats {
+    pub hits: u64,
+    pub hit_tokens: u64,
+    pub followers: u64,
+    pub follower_fallbacks: u64,
+    pub inserts: u64,
+    pub insert_fail: u64,
+}
+
+pub trait PrefixKvOps {
+    fn pkv_enabled(&self) -> bool;
+    fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)>;
+    fn pkv_restore(&mut self, entry_id: i32, slot: usize) -> i32;
+    fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize) -> i32;
+    fn pkv_stats(&self) -> Option<[i64; 16]>;
+}
+
+pub struct PrefillView<'a> {
+    pub seq_no: u64,
+    pub slot: Option<usize>,
+    pub is_interactive: bool,
+    pub has_vision: bool,
+    pub prefill_pos: usize,
+    pub prompt_ids: &'a [i32],
+    pub pkv_wait: Option<(u64, usize)>,
+}
+
+pub fn lcp_len(a: &[i32], b: &[i32]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + PKV_PAGE <= n && a[i..i + PKV_PAGE] == b[i..i + PKV_PAGE] {
+        i += PKV_PAGE;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+pub struct PrefixKvPolicy {
+    pub enabled: bool,
+    pub min_tokens: usize,
+    pub stats: PrefixKvPolicyStats,
+}
+
+impl PrefixKvPolicy {
+    pub fn new(enabled: bool, min_tokens: usize) -> Self {
+        Self {
+            enabled,
+            min_tokens: min_tokens.max(PKV_PAGE),
+            stats: PrefixKvPolicyStats::default(),
+        }
+    }
+
+    fn last_boundary(n: usize) -> usize {
+        if n <= 1 {
+            return 0;
+        }
+        ((n - 1) / PKV_PAGE) * PKV_PAGE
+    }
+
+    /// Attempt lookup + restore for a request at its current `prefill_pos`.
+    /// Returns restored prefix length (0 on miss).
+    pub fn try_restore<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        prompt_ids: &[i32],
+        prefill_pos: &mut usize,
+        hist: &mut Vec<i32>,
+        state: &mut PrefixKvReqState,
+    ) -> usize {
+        if !self.enabled || prompt_ids.len() <= PKV_PAGE {
+            return 0;
+        }
+        let max_p = prompt_ids.len() - 1;
+        let Some((p, ent)) = backend.pkv_lookup(&prompt_ids[..max_p], max_p) else {
+            return 0;
+        };
+        if p <= *prefill_pos {
+            return 0;
+        }
+        let rp = backend.pkv_restore(ent, slot);
+        if rp as usize != p {
+            return 0;
+        }
+        *prefill_pos = p;
+        state.cached_tokens = p;
+        hist.clear();
+        hist.extend_from_slice(&prompt_ids[..p]);
+        state.wait_leader = None;
+        state.snaps.retain(|&s| s > p);
+        self.stats.hits += 1;
+        self.stats.hit_tokens += p as u64;
+        p
+    }
+
+    /// Called immediately after slot assignment & reset.
+    /// Returns `(restored_tokens, optional (leader_seq_no, boundary_to_add_on_leader))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        req_seq: u64,
+        slot: usize,
+        has_vision: bool,
+        prompt_ids: &[i32],
+        prefill_pos: &mut usize,
+        hist: &mut Vec<i32>,
+        state: &mut PrefixKvReqState,
+        other_prefilling: &[PrefillView<'_>],
+    ) -> (usize, Option<(u64, usize)>) {
+        state.snaps.clear();
+        state.wait_leader = None;
+        state.cached_tokens = 0;
+
+        if !self.enabled || has_vision {
+            return (0, None);
+        }
+        let n = prompt_ids.len();
+        if n <= self.min_tokens {
+            return (0, None);
+        }
+        let own = Self::last_boundary(n);
+        if own >= self.min_tokens {
+            state.snaps.insert(own);
+        }
+
+        let restored = self.try_restore(backend, slot, prompt_ids, prefill_pos, hist, state);
+        if restored > 0 {
+            return (restored, None);
+        }
+
+        // In-flight dedupe: follow a leader still before the shared page boundary
+        let mut best: Option<(u64, usize)> = None;
+        for lead in other_prefilling {
+            if lead.seq_no == req_seq || lead.slot.is_none() || lead.has_vision {
+                continue;
+            }
+            let shared = lcp_len(prompt_ids, lead.prompt_ids).min(n - 1);
+            let pb = (shared / PKV_PAGE) * PKV_PAGE;
+            if pb < self.min_tokens || lead.prefill_pos > pb {
+                continue;
+            }
+            if best.map(|(_, bpb)| pb > bpb).unwrap_or(true) {
+                best = Some((lead.seq_no, pb));
+            }
+        }
+        if let Some((lead_seq, pb)) = best {
+            state.wait_leader = Some((lead_seq, pb));
+            self.stats.followers += 1;
+            return (0, Some((lead_seq, pb)));
+        }
+        (0, None)
+    }
+
+    /// Check whether a prefilling request can advance now; resolves waiting followers cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_runnable<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        prompt_ids: &[i32],
+        prefill_pos: &mut usize,
+        hist: &mut Vec<i32>,
+        state: &mut PrefixKvReqState,
+        all_prefilling: &[PrefillView<'_>],
+    ) -> bool {
+        let Some((lead_seq, pb)) = state.wait_leader else {
+            return true;
+        };
+        if let Some(lead) = all_prefilling.iter().find(|v| v.seq_no == lead_seq) {
+            if lead.slot.is_some() && lead.prefill_pos < pb {
+                return false;
+            }
+        }
+        // Leader reached boundary, passed without snapshot, or vanished -> try restore or fallback
+        state.wait_leader = None;
+        if *prefill_pos == 0 {
+            let r = self.try_restore(backend, slot, prompt_ids, prefill_pos, hist, state);
+            if r == 0 {
+                self.stats.follower_fallbacks += 1;
+            }
+        }
+        true
+    }
+
+    /// Leader seq_nos that have an interactive follower waiting on them.
+    pub fn leaders_of_waiting_interactive(all_prefilling: &[PrefillView<'_>]) -> Vec<u64> {
+        let mut out = Vec::new();
+        for v in all_prefilling {
+            if v.is_interactive {
+                if let Some((lead_seq, _)) = v.pkv_wait {
+                    if !out.contains(&lead_seq) {
+                        out.push(lead_seq);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Clamp chunk size so leader lands exactly on its next planned snapshot boundary.
+    pub fn clamp(&self, state: &PrefixKvReqState, prefill_pos: usize, take: usize) -> usize {
+        if !self.enabled || state.snaps.is_empty() {
+            return take;
+        }
+        if let Some(&nxt) = state.snaps.range((prefill_pos + 1)..).next() {
+            if prefill_pos + take > nxt {
+                return nxt - prefill_pos;
+            }
+        }
+        take
+    }
+
+    /// Snapshot KV + recurrent state if `prefill_pos` just landed on a planned boundary.
+    pub fn after_chunk<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        prompt_ids: &[i32],
+        prefill_pos: usize,
+        state: &mut PrefixKvReqState,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if state.snaps.remove(&prefill_pos) {
+            let rc = backend.pkv_insert(slot, &prompt_ids[..prefill_pos], prefill_pos);
+            if rc >= 0 {
+                self.stats.inserts += 1;
+            } else {
+                self.stats.insert_fail += 1;
+            }
+        }
+    }
+
+    pub fn stats_json<B: PrefixKvOps + ?Sized>(&self, backend: &B) -> Value {
+        if !self.enabled {
+            return json!({ "enabled": false });
+        }
+        let mut obj = serde_json::Map::new();
+        if let Some(buf) = backend.pkv_stats() {
+            const KEYS: [&str; 16] = [
+                "enabled",
+                "max_entries",
+                "live_entries",
+                "snapshot_arena_bytes",
+                "extra_page_refs",
+                "forks",
+                "inserts",
+                "hits",
+                "misses",
+                "evicts",
+                "cow_pages",
+                "saved_tokens",
+                "shared_page_links",
+                "used_pages",
+                "total_pages",
+                "page_bytes",
+            ];
+            for (k, v) in KEYS.iter().zip(buf.iter()) {
+                obj.insert((*k).to_string(), json!(*v));
+            }
+        } else {
+            obj.insert("enabled".into(), json!(true));
+        }
+        obj.insert("policy_hits".into(), json!(self.stats.hits));
+        obj.insert("policy_hit_tokens".into(), json!(self.stats.hit_tokens));
+        obj.insert("policy_followers".into(), json!(self.stats.followers));
+        obj.insert(
+            "policy_follower_fallbacks".into(),
+            json!(self.stats.follower_fallbacks),
+        );
+        obj.insert("policy_inserts".into(), json!(self.stats.inserts));
+        obj.insert("policy_insert_fail".into(), json!(self.stats.insert_fail));
+        obj.insert("min_tokens".into(), json!(self.min_tokens));
+        Value::Object(obj)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyPkv {
+        stored: Option<(Vec<i32>, usize)>,
+    }
+    impl PrefixKvOps for DummyPkv {
+        fn pkv_enabled(&self) -> bool {
+            true
+        }
+        fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)> {
+            if let Some((ref toks, p)) = self.stored {
+                if p <= max_p && ids.len() >= p && ids[..p] == toks[..p] {
+                    return Some((p, 0));
+                }
+            }
+            None
+        }
+        fn pkv_restore(&mut self, _entry_id: i32, _slot: usize) -> i32 {
+            self.stored.as_ref().map(|(_, p)| *p as i32).unwrap_or(0)
+        }
+        fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize) -> i32 {
+            self.stored = Some((ids[..p].to_vec(), p));
+            0
+        }
+        fn pkv_stats(&self) -> Option<[i64; 16]> {
+            None
+        }
+    }
+
+    #[test]
+    fn pkv_clamps_inserts_and_restores_on_second_request() {
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let mut backend = DummyPkv { stored: None };
+        let prompt: Vec<i32> = (0..150).collect();
+
+        let mut pos1 = 0;
+        let mut hist1 = Vec::new();
+        let mut st1 = PrefixKvReqState::default();
+        let (hit1, _) = pkv.admit(
+            &mut backend,
+            1,
+            0,
+            false,
+            &prompt,
+            &mut pos1,
+            &mut hist1,
+            &mut st1,
+            &[],
+        );
+        assert_eq!(hit1, 0);
+        // Last boundary before 150 is 128; chunk of 150 must clamp to 128!
+        assert_eq!(pkv.clamp(&st1, 0, 150), 128);
+        pos1 = 128;
+        pkv.after_chunk(&mut backend, 0, &prompt, pos1, &mut st1);
+        assert_eq!(pkv.stats.inserts, 1);
+
+        // Second request with same 128-token prefix restores immediately!
+        let mut pos2 = 0;
+        let mut hist2 = Vec::new();
+        let mut st2 = PrefixKvReqState::default();
+        let (hit2, _) = pkv.admit(
+            &mut backend,
+            2,
+            1,
+            false,
+            &prompt,
+            &mut pos2,
+            &mut hist2,
+            &mut st2,
+            &[],
+        );
+        assert_eq!(hit2, 128);
+        assert_eq!(pos2, 128);
+        assert_eq!(st2.cached_tokens, 128);
+        assert_eq!(pkv.stats.hits, 1);
+    }
+}

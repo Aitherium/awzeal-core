@@ -1,0 +1,15 @@
+[package]
+name = "zeal-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zero-Python Rust Plane 1 FFI, mmap GGUF/SafeTensors loader, Qwen4 BPE tokenizer, PLE hasher, and fast host sampler for AitherZeal (libawzeal_qwen4_v2.so)"
+
+[dependencies]
+aho-corasick = "1"
+libc = "0.2"
+libloading = "0.8"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

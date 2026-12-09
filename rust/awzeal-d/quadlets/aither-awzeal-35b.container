@@ -1,0 +1,59 @@
+# X-Aither-GpuManaged=1 -- GPU model lane managed by awmodels / model_lifecycle; no [Install] on purpose (GBP004)
+# Drop-in zero-Python Plane 1 replacement for /etc/containers/systemd/aither-awzeal-35b.container
+# License: GPL-3.0-only / Commercial (paired with Aitherium/awzeal-core)
+#
+# Replaces `python3 /opt/awzeal/awzeal_qwen4_v2_serve.py` with native Rust `/opt/awzeal/bin/awzeal-d`
+# while preserving exact port (:8126), network alias (aither-awzeal-35b), model aliases,
+# DFlash2 + Prefix-KV + MMProj env vars, and zero Plane 2/3 state.
+
+[Unit]
+Description=AitherOS AitherZeal-35B v2 (awzeal-d native Rust Plane 1 :8126)
+Documentation=https://github.com/Aitherium/awzeal-core
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/aither-a2f-base:cuda12.9-trt10.13
+ContainerName=aither-awzeal-35b
+Exec=/opt/awzeal/bin/awzeal-d --host 0.0.0.0 --port 8126 --max-ctx 131072 --n-slots 8 --interactive-slots 2 --max-pages 2048 --kv-quant tq2 --model-id aitherzeal-35b --extra-aliases aitherzeal-35b-v2,aitherzeal-35b-v2-256e,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b --gguf /models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
+SecurityLabelDisable=true
+AddDevice=nvidia.com/gpu=all
+
+# Networking (in-network DNS for aither-opsd/MicroScheduler + host loopback/LAN)
+PublishPort=0.0.0.0:8126:8126
+Network=aither-network.network
+NetworkAlias=aither-awzeal-35b
+
+# Volumes (native Rust binary + precompiled SM_120 CUDA .so + 23.55 GB GGUF on native ext4)
+Volume=/opt/awzeal:/opt/awzeal:ro
+Volume=/srv/aither-models/aitherzeal-35b:/models:ro
+Volume=/var/lib/aither/awzeal-usage:/var/lib/awzeal-usage:rw
+
+# Environment (zero Python variables required)
+Environment=RUST_LOG=info
+Environment=AITHER_DOCKER_MODE=true
+Environment=AITHER_SERVICE=awzeal35b
+Environment=AITHERAWZEAL35B_PORT=8126
+Environment=AWZEAL_MMPROJ=/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
+Environment=AWZEAL_DFLASH2_PATH=/models/dflash2/aitherzeal-35b-dflash2-v2-kl.safetensors
+Environment=AWZEAL_DFLASH2_QUANT=1
+Environment=AWZEAL_SPEC_DRAFTER=dflash2_copy
+Environment=AWZEAL_SPEC_K=10
+Environment=AWZEAL_PKV_MAX_ENTRIES=4
+Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/awzeal/out-bonsai
+
+# Resource headroom (13.11 GiB DDR5 PLE preload + ext4 page cache + 8-slot runtime)
+PodmanArgs=--cgroups=split --memory=26g --cpus=8
+
+HealthCmd=curl -sf --max-time 3 http://127.0.0.1:8126/health
+HealthInterval=60s
+HealthRetries=3
+HealthStartPeriod=180s
+
+[Service]
+SuccessExitStatus=137 143
+Restart=always
+RestartSec=10
+TimeoutStartSec=240
+TimeoutStopSec=45

@@ -1,0 +1,74 @@
+# Plane 1 Inference Daemon (GPL-3.0-only / Commercial, paired with Aitherium/awzeal-core)
+# X-Aither-GpuManaged=1 -- GPU model lane managed by awmodels / model_lifecycle; no [Install] on purpose (GBP004)
+#
+# Drop-in zero-Python replacement for aither-awzeal-35b (:8126).
+# Hard TCB Boundary (Plane 1 ONLY): zero secrets/vault/lockbox, zero Postgres,
+# zero Chronicle/Strata/Watchdog/TokenGate code.
+#
+# Install binary:
+#   sudo install -m 0755 /opt/_itarchitect/awzeal-d/target/release/awzeal-d /usr/local/bin/awzeal-d
+# Install unit (after verifying on shadow port :18126):
+#   sudo install -m 0644 packaging/systemd/awzeal-d.service /etc/systemd/system/awzeal-d.service
+#   sudo systemctl daemon-reload
+
+[Unit]
+Description=AitherOS Plane 1 Native Rust Inference Daemon (awzeal-d :8126, GPL-3.0-only)
+Documentation=https://github.com/Aitherium/awzeal-core
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/awzeal-d
+ConditionPathExists=/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
+ConditionPathExists=/srv/aither-models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+
+[Service]
+Type=simple
+User=awzeal
+Group=awzeal
+SupplementaryGroups=video render
+RuntimeDirectory=awzeal-d
+StateDirectory=awzeal-d
+WorkingDirectory=/var/lib/awzeal-d
+
+Environment=RUST_LOG=info
+Environment=LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/awzeal/out-bonsai
+Environment=AWZEAL_MMPROJ=/srv/aither-models/aitherzeal-35b/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+Environment=AWZEAL_MMPROJ_Q8_RESIDENT=1
+Environment=AWZEAL_DFLASH2_PATH=/srv/aither-models/aitherzeal-35b/dflash2/aitherzeal-35b-dflash2-v2-kl.safetensors
+Environment=AWZEAL_DFLASH2_QUANT=1
+Environment=AWZEAL_SPEC_DRAFTER=dflash2_copy
+Environment=AWZEAL_SPEC_K=10
+Environment=AWZEAL_PKV_MAX_ENTRIES=4
+EnvironmentFile=-/etc/aither/awzeal-d.env
+
+ExecStart=/usr/local/bin/awzeal-d \
+  --host 0.0.0.0 \
+  --port 8126 \
+  --max-ctx 131072 \
+  --n-slots 8 \
+  --interactive-slots 2 \
+  --max-pages 2048 \
+  --kv-quant tq2 \
+  --model-id aitherzeal-35b \
+  --extra-aliases aitherzeal-35b-v2,aitherzeal-35b-v2-256e,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b \
+  --gguf /srv/aither-models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf \
+  --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
+
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=240
+TimeoutStopSec=45
+LimitNOFILE=65536
+MemoryHigh=24G
+MemoryMax=26G
+
+# Plane 1 filesystem confinement (read-only weights/libs, zero access to Plane 2 vault)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/opt/awzeal /srv/aither-models/aitherzeal-35b
+ReadWritePaths=/var/lib/awzeal-d /var/lib/aither/awzeal-usage
+InaccessiblePaths=/var/lib/aither-trustd /var/lib/aither-zeroauthy /etc/aither/trustd.env

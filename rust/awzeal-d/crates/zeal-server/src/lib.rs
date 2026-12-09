@@ -1,0 +1,14 @@
+#![recursion_limit = "256"]
+//! `zeal-server` — AitherOS Plane 1 native Rust continuous-batching inference daemon library.
+
+pub mod backend;
+pub mod config;
+pub mod flux;
+pub mod http;
+pub mod nvml;
+pub mod prefix_kv;
+pub mod priority;
+pub mod real_engine;
+pub mod scheduler;
+pub mod speculative;
+pub mod stream_parser;

@@ -1,0 +1,573 @@
+//! End-to-end HTTP/SSE/scheduler integration tests using `--mock-engine` on ephemeral ports.
+
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use zeal_server::backend::{MockBackend, MockTokenizer};
+use zeal_server::config::{KvQuant, PkvConfig, SpecConfig};
+use zeal_server::http::{AppState, ServerHandle, spawn_http_server};
+use zeal_server::nvml::NvmlReader;
+use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
+
+async fn start_mock_server(
+    n_slots: usize,
+    interactive_slots: usize,
+    prefill_chunk: usize,
+    prefill_chunk_busy: usize,
+    step_delay_ms: u64,
+    prefill_delay_ms: u64,
+) -> (SocketAddr, Arc<ContinuousBatchScheduler>, ServerHandle) {
+    let backend = MockBackend::new(
+        n_slots,
+        16384,
+        512,
+        KvQuant::Tq2,
+        step_delay_ms,
+        prefill_delay_ms,
+        true,
+    );
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![
+            "aitherzeal-35b-v2".to_string(),
+            "aither-zeal-35b".to_string(),
+        ],
+        prefill_chunk,
+        prefill_chunk_busy,
+        interactive_slots,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state)
+        .await
+        .expect("bind ephemeral port");
+    let addr = srv.local_addr;
+    (addr, sched, srv)
+}
+
+async fn http_get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let uri = format!("http://{addr}{path}");
+    let resp = client.get(uri.parse().unwrap()).await.expect("GET failed");
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&body).expect("valid JSON");
+    (status, val)
+}
+
+async fn http_post_raw(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &Value,
+) -> (StatusCode, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let uri = format!("http://{addr}{path}");
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json");
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(serde_json::to_vec(payload).unwrap())))
+        .unwrap();
+    let resp = client.request(req).await.expect("POST failed");
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
+}
+
+#[tokio::test]
+async fn endpoints_and_blocking_chat_with_reasoning_and_tools() {
+    let (addr, sched, srv) = start_mock_server(4, 1, 128, 32, 1, 1).await;
+
+    // 1. /health, /v1/models, /props, /slots, /v1/plane/status
+    let (st, health) = http_get_json(addr, "/health").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model"], "aitherzeal-35b");
+    assert_eq!(health["n_slots"], 4);
+
+    let (st, models) = http_get_json(addr, "/v1/models").await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["aitherzeal-35b", "aitherzeal-35b-v2", "aither-zeal-35b"]);
+
+    let (st, props) = http_get_json(addr, "/props").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(props["total_slots"], 4);
+    assert_eq!(props["model_alias"], "aitherzeal-35b");
+
+    let (st, slots) = http_get_json(addr, "/slots").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(slots.as_array().unwrap().len(), 4);
+
+    let (st, plane) = http_get_json(addr, "/v1/plane/status").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plane["plane"], "plane1-inference");
+    assert_eq!(plane["slots"]["total"], 4);
+
+    // 2. Blocking completion with enable_thinking=true -> reasoning_content + content
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true},
+            "max_tokens": 256
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    let msg = &resp["choices"][0]["message"];
+    assert!(msg["reasoning_content"].as_str().unwrap().contains("Aither"));
+    assert!(msg["content"].as_str().unwrap().contains("Hello from awzeal-d"));
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+
+    // 3. Blocking completion with tools -> tool_calls + finish_reason="tool_calls"
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "check status"}],
+            "tools": [{"type": "function", "function": {"name": "get_status", "parameters": {}}}],
+            "max_tokens": 256
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+    let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0]["function"]["name"], "get_status");
+
+    // 4. Vision input without mmproj fails closed with 400 vision_unavailable
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let err: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(err["error"]["code"], "vision_unavailable");
+
+    // 5. /v1/usage reflects served requests
+    let (st, usage) = http_get_json(addr, "/v1/usage?hours=1").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(usage["requests"].as_u64().unwrap() >= 2);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn sse_streaming_emits_reasoning_content_and_tool_calls_cleanly() {
+    let (addr, sched, srv) = start_mock_server(4, 1, 128, 32, 1, 1).await;
+
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Priority", "interactive")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "stream": true,
+            "messages": [{"role": "user", "content": "[THINK] call tool"}],
+            "chat_template_kwargs": {"enable_thinking": true},
+            "tools": [{"type": "function", "function": {"name": "get_status", "parameters": {}}}],
+            "max_tokens": 256
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let body_str = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(body_str.contains("data: [DONE]\n\n"), "missing SSE [DONE] trailer");
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_names = Vec::new();
+    let mut final_finish = String::new();
+    let mut saw_usage = false;
+
+    for frame in body_str.split("\n\n") {
+        let Some(data) = frame.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let obj: Value = serde_json::from_str(data).expect("valid SSE JSON chunk");
+        assert_eq!(obj["object"], "chat.completion.chunk");
+        let choice = &obj["choices"][0];
+        let delta = &choice["delta"];
+        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+            reasoning.push_str(r);
+        }
+        if let Some(c) = delta.get("content").and_then(Value::as_str) {
+            content.push_str(c);
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                tool_names.push(tc["function"]["name"].as_str().unwrap().to_string());
+            }
+        }
+        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            final_finish = fr.to_string();
+        }
+        if obj.get("usage").is_some() {
+            saw_usage = true;
+        }
+    }
+
+    assert!(reasoning.contains("Inspecting requested tool"), "got reasoning={reasoning:?}");
+    assert!(!content.contains("<tool_call>"), "leaked raw tag into content={content:?}");
+    assert!(!content.contains("</think>"), "leaked closing think tag into content={content:?}");
+    assert_eq!(tool_names, vec!["get_status"]);
+    assert_eq!(final_finish, "tool_calls");
+    assert!(saw_usage);
+
+    // Verify /v1/plane/flux replays metadata-only events without leaking prompt content
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let resp = client
+        .get(format!("http://{addr}/v1/plane/flux?once=1&replay=32").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let flux_str = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(flux_str.contains("event: request_start"));
+    assert!(flux_str.contains("event: request_done"));
+    assert!(!flux_str.contains("[THINK] call tool"), "flux MUST NEVER leak prompt content");
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn interactive_slot_reservation_and_prefill_preemption() {
+    // 3 slots total: 2 general + 1 reserved interactive; slow prefill chunks so background occupies both general slots
+    let (addr, sched, srv) = start_mock_server(3, 1, 64, 16, 4, 18).await;
+
+    let long_prompt = format!("[LONG_STREAM] {}", "background-work-item ".repeat(40));
+
+    // Fire 3 background requests: 2 enter general slots, 3rd MUST queue because slot 2 is reserved for interactive!
+    let mut bg_tasks = Vec::new();
+    for i in 0..3 {
+        let p = format!("bg-{i} {long_prompt}");
+        bg_tasks.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let (st, _raw) = http_post_raw(
+                addr,
+                "/v1/chat/completions",
+                &[("X-Priority", "background")],
+                &json!({
+                    "model": "aitherzeal-35b",
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 48
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            (i, Instant::now(), t0.elapsed())
+        }));
+    }
+
+    // Give background requests enough time to occupy both general slots and queue the 3rd
+    tokio::time::sleep(Duration::from_millis(45)).await;
+
+    // Confirm slot reservation invariant: pending_background >= 1 while 1 slot stays reserved!
+    let snap_mid = sched.snapshot();
+    assert!(
+        snap_mid.pending_background >= 1,
+        "expected 3rd bg request queued due to reserved interactive slot, got pending_bg={}",
+        snap_mid.pending_background
+    );
+    let active_bg = snap_mid
+        .slots
+        .iter()
+        .filter(|s| s.is_processing && !s.is_interactive)
+        .count();
+    assert!(active_bg <= 2, "background must never exceed general_slots=2, got {active_bg}");
+
+    // Now send an interactive request — it MUST take the reserved slot and preempt background prefill!
+    let t_inter_start = Instant::now();
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Caller-Priority", "0")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "urgent interactive ping"}],
+            "max_tokens": 16
+        }),
+    )
+    .await;
+    let t_inter_done = Instant::now();
+    let inter_dur = t_inter_start.elapsed();
+    assert_eq!(st, StatusCode::OK);
+    let inter_resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(!inter_resp["choices"][0]["message"]["content"].as_str().unwrap().is_empty());
+
+    let mut bg_finish_times = Vec::new();
+    for h in bg_tasks {
+        let (_i, fin, _dur) = h.await.unwrap();
+        bg_finish_times.push(fin);
+    }
+
+    // Interactive request MUST finish well before the last (queued) background request!
+    let last_bg_done = bg_finish_times.into_iter().max().unwrap();
+    assert!(
+        t_inter_done < last_bg_done,
+        "interactive ({inter_dur:?}) should beat queued background request"
+    );
+
+    let snap_end = sched.snapshot();
+    assert!(
+        snap_end.stats.preempted_bg_prefills > 0,
+        "expected background prefill preemption counter > 0, got {}",
+        snap_end.stats.preempted_bg_prefills
+    );
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_stream_and_frees_slot() {
+    let (addr, sched, srv) = start_mock_server(2, 1, 64, 32, 20, 10).await;
+
+    // Open raw TCP connection for SSE stream so we can drop it mid-generation
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let body = serde_json::to_string(&json!({
+        "model": "aitherzeal-35b",
+        "stream": true,
+        "messages": [{"role": "user", "content": "[LONG_STREAM] keep generating"}],
+        "max_tokens": 200
+    }))
+    .unwrap();
+    let raw_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+
+    // Read until we receive HTTP 200 + first SSE data chunk
+    let mut buf = vec![0u8; 2048];
+    let mut acc = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read err");
+        if n == 0 {
+            break;
+        }
+        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+        if acc.contains("data: {") {
+            break;
+        }
+    }
+    assert!(acc.contains("200 OK"), "expected 200 OK header, got: {acc}");
+    assert!(acc.contains("data: {"), "expected at least one SSE chunk before disconnect");
+
+    // Abruptly disconnect TCP client mid-stream!
+    drop(stream);
+
+    // Wait briefly for scheduler to detect drop/cancellation and release the slot
+    let mut freed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let snap = sched.snapshot();
+        let active = snap.slots.iter().filter(|s| s.is_processing).count();
+        let cancelled = snap.stats.cancelled_decode + snap.stats.cancelled_prefill;
+        if active == 0 && cancelled >= 1 {
+            freed = true;
+            break;
+        }
+    }
+    let snap = sched.snapshot();
+    assert!(
+        freed,
+        "slot should be cancelled and freed promptly after client disconnect; active={}, cancelled_decode={}, cancelled_prefill={}",
+        snap.slots.iter().filter(|s| s.is_processing).count(),
+        snap.stats.cancelled_decode,
+        snap.stats.cancelled_prefill
+    );
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn prefix_kv_cache_hits_on_shared_prompt_prefix() {
+    let (addr, sched, srv) = start_mock_server(4, 1, 128, 32, 1, 1).await;
+
+    let shared_prefix = "AitherOS sovereign architecture system instructions. ".repeat(8);
+    let p1 = format!("{shared_prefix} Question A?");
+    let p2 = format!("{shared_prefix} Question B?");
+
+    let (st1, raw1) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": p1}],
+            "max_tokens": 16
+        }),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let r1: Value = serde_json::from_slice(&raw1).unwrap();
+    assert_eq!(r1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    let (st2, raw2) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": p2}],
+            "max_tokens": 16
+        }),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let r2: Value = serde_json::from_slice(&raw2).unwrap();
+    let cached = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        cached >= 128,
+        "expected prefix KV hit >= 128 cached tokens on shared prefix, got {cached}"
+    );
+    assert_eq!(r2["timings"]["cache_n"].as_u64().unwrap(), cached);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
+    let backend = MockBackend::new(2, 16384, 512, KvQuant::Tq2, 1, 1, true);
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 128,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: true,
+            drafter: "ngram".to_string(),
+            k: 6,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // Seed prompt with phrase appearing in mock reply so n-gram drafter triggers spec_step!
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Hello from awzeal-d native Rust engine."}],
+            "max_tokens": 128
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        resp["choices"][0]["message"]["content"],
+        "Hello from awzeal-d native Rust engine."
+    );
+
+    let (st, plane) = http_get_json(addr, "/v1/plane/status").await;
+    assert_eq!(st, StatusCode::OK);
+    let spec = &plane["scheduler"]["speculative"];
+    assert_eq!(spec["enabled"], true);
+    assert!(
+        spec["spec_steps"].as_u64().unwrap() >= 1,
+        "expected >=1 speculative verify steps, got {spec}"
+    );
+    assert!(
+        spec["accepted"].as_u64().unwrap() >= 1,
+        "expected >=1 accepted draft tokens, got {spec}"
+    );
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
