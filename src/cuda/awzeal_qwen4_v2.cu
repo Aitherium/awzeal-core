@@ -30,6 +30,12 @@
 #include <cuda_fp16.h>
 #ifdef _MSC_VER
 #include <intrin.h>
+#ifndef _OFF_T_DEFINED
+typedef __int64 off_t;
+#define _OFF_T_DEFINED
+#endif
+#define fseeko _fseeki64
+#define ftello _ftelli64
 #endif
 #include <stdint.h>
 #include <stdio.h>
