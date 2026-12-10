@@ -112,6 +112,8 @@ pub async fn handle_request(
         (Method::GET, "/v1/models" | "/models") => handle_models(&state),
         (Method::GET, "/props") => handle_props(&state),
         (Method::GET, "/slots") => handle_slots(&state),
+        (Method::GET, "/lora-adapters") => handle_get_lora_adapters(&state),
+        (Method::POST, "/lora-adapters") => handle_post_lora_adapters(req, state).await,
         (Method::GET, "/v1/usage" | "/usage") => handle_usage(&state, query.as_deref()),
         (Method::GET, "/v1/scheduler/status" | "/scheduler") => handle_scheduler_status(&state),
         (Method::GET, "/v1/compute/status") => handle_compute_status(&state),
@@ -241,8 +243,67 @@ fn handle_props(state: &AppState) -> Response<RespBody> {
             "default_generation_settings": {
                 "n_ctx": sched.engine_info.max_ctx,
             },
+            "lora_supported": sched.engine_info.lora_supported,
+            "prefix_kv_cache": "bypassed_when_lora_active",
         }),
     )
+}
+
+fn handle_get_lora_adapters(state: &AppState) -> Response<RespBody> {
+    let adapters = state.scheduler.list_lora_adapters();
+    json_response(StatusCode::OK, &json!(adapters))
+}
+
+async fn handle_post_lora_adapters(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = if raw.is_empty() {
+        json!([])
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("Invalid JSON: {e}") }),
+                );
+            }
+        }
+    };
+    let Some(arr) = parsed.as_array() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "Expected JSON list of {id, scale} objects" }),
+        );
+    };
+    let mut updates: Vec<(usize, f32)> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(aid_u64) = obj.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let scale = obj
+            .get("scale")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        updates.push((aid_u64 as usize, scale));
+    }
+    match state.scheduler.set_default_lora_scales(&updates) {
+        Ok(updated) => json_response(StatusCode::OK, &json!(updated)),
+        Err(msg) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg })),
+    }
 }
 
 fn handle_slots(state: &AppState) -> Response<RespBody> {
@@ -613,6 +674,15 @@ async fn handle_chat_completions(
     let has_tools = tools_opt.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     let priority = parse_request_priority(&headers, Some(&body_val));
+    let lora_scales = match state.scheduler.resolve_request_lora(body.get("lora")) {
+        Ok(s) => s,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": msg }),
+            );
+        }
+    };
 
     // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing)
     let (prompt_ids, vision_data) = if has_vision {
@@ -691,6 +761,7 @@ async fn handle_chat_completions(
         stop_strs,
         priority,
         vision: vision_data,
+        lora_scales,
     });
 
     if !stream_flag {

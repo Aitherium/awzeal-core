@@ -383,6 +383,34 @@ pub type FnQ4MmprojEncodeRgb = unsafe extern "C" fn(
     out_ny: *mut c_int,
 ) -> c_int;
 
+// Per-Request Pre-Hadamard LoRA (`q4_lora_*`)
+pub type FnQ4LoraRegister = unsafe extern "C" fn(
+    handle: *mut c_void,
+    adapter_id: c_int,
+    name: *const c_char,
+    alpha: c_float,
+    rank: c_int,
+) -> c_int;
+pub type FnQ4LoraSetTensor = unsafe extern "C" fn(
+    handle: *mut c_void,
+    adapter_id: c_int,
+    layer: c_int,
+    target_id: c_int,
+    h_a: *const c_float,
+    h_b: *const c_float,
+    in_dim: c_int,
+    out_dim: c_int,
+    rank: c_int,
+) -> c_int;
+pub type FnQ4LoraSetSlotScale = unsafe extern "C" fn(
+    handle: *mut c_void,
+    slot: c_int,
+    adapter_id: c_int,
+    scale: c_float,
+) -> c_int;
+pub type FnQ4LoraClearSlot = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
+pub type FnQ4LoraSlotHasActive = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
+
 // PLE Cache & C Sampler (`libawzeal_ple_cache.so`)
 pub type FnPleCacheCreate = unsafe extern "C" fn(
     fd: c_int,
@@ -704,6 +732,13 @@ pub struct AwzealLib {
     pub q4_mmproj_dims: Option<FnQ4MmprojDims>,
     pub q4_mmproj_encode_rgb: Option<FnQ4MmprojEncodeRgb>,
 
+    // Per-Request Pre-Hadamard LoRA (`q4_lora_*`)
+    pub q4_lora_register: Option<FnQ4LoraRegister>,
+    pub q4_lora_set_tensor: Option<FnQ4LoraSetTensor>,
+    pub q4_lora_set_slot_scale: Option<FnQ4LoraSetSlotScale>,
+    pub q4_lora_clear_slot: Option<FnQ4LoraClearSlot>,
+    pub q4_lora_slot_has_active: Option<FnQ4LoraSlotHasActive>,
+
     // Must remain last so the shared library stays mapped while any fn pointers exist.
     _lib: Library,
 }
@@ -722,6 +757,7 @@ impl std::fmt::Debug for AwzealLib {
             .field("has_df2", &self.q4_df2_init.is_some())
             .field("has_mtp", &self.q4_mtp_init.is_some())
             .field("has_mmproj", &self.q4_mmproj_load.is_some())
+            .field("has_lora", &self.q4_lora_register.is_some())
             .finish()
     }
 }
@@ -864,6 +900,12 @@ impl AwzealLib {
                 q4_mmproj_vram_bytes: load_opt(&lib, b"q4_mmproj_vram_bytes\0"),
                 q4_mmproj_dims: load_opt(&lib, b"q4_mmproj_dims\0"),
                 q4_mmproj_encode_rgb: load_opt(&lib, b"q4_mmproj_encode_rgb\0"),
+
+                q4_lora_register: load_opt(&lib, b"q4_lora_register\0"),
+                q4_lora_set_tensor: load_opt(&lib, b"q4_lora_set_tensor\0"),
+                q4_lora_set_slot_scale: load_opt(&lib, b"q4_lora_set_slot_scale\0"),
+                q4_lora_clear_slot: load_opt(&lib, b"q4_lora_clear_slot\0"),
+                q4_lora_slot_has_active: load_opt(&lib, b"q4_lora_slot_has_active\0"),
 
                 _lib: lib,
             };

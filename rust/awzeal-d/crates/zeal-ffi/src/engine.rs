@@ -1,7 +1,7 @@
 //! High-level safe RAII `Qwen4Engine` wrapper over `AwzealLib`, `GgufFile`,
 //! `Qwen4Tokenizer`, `PleHasher`, `PleTable`, DFlash2, MTP, PrefixKV, Spec, and mmproj.
 
-use std::ffi::{c_int, c_longlong, c_ulonglong, c_void};
+use std::ffi::{c_float, c_int, c_longlong, c_ulonglong, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -95,6 +95,8 @@ pub struct EngineConfig {
     pub dflash2_quant: i32,
     pub mtp_gguf_path: Option<PathBuf>,
     pub mmproj_path: Option<PathBuf>,
+    /// Optional GGUF LoRA adapter paths to load onto GPU at startup (default scale 0.0).
+    pub lora_paths: Vec<PathBuf>,
     /// Reserve VRAM for PKV snapshot entries (default from `AWZEAL_PKV_MAX_ENTRIES` or 4).
     pub pkv_reserve_entries: usize,
     /// Reserve VRAM for speculative checkpoints `spec_k` (0 = do not reserve).
@@ -119,6 +121,7 @@ impl EngineConfig {
             dflash2_quant: 0,
             mtp_gguf_path: None,
             mmproj_path: None,
+            lora_paths: Vec::new(),
             pkv_reserve_entries: 4,
             spec_reserve_k: 7,
         }
@@ -182,6 +185,7 @@ pub struct Qwen4Engine {
     dflash2_info: Option<DFlash2Info>,
     mtp_info: Option<MtpInfo>,
     mmproj_info: Option<MmProjInfo>,
+    lora_adapters: Vec<crate::lora::LoraAdapterInfo>,
 }
 
 // SAFETY: `Qwen4Engine` is moved onto the dedicated GPU scheduler OS thread and never accessed concurrently.
@@ -498,6 +502,7 @@ impl Qwen4Engine {
             dflash2_info: None,
             mtp_info: None,
             mmproj_info: None,
+            lora_adapters: Vec::new(),
         };
 
         // Load DFlash2 BEFORE CUDA graph capture so decode graphs include target hidden-state capture.
@@ -515,6 +520,9 @@ impl Qwen4Engine {
         }
         if let Some(mm_path) = &cfg.mmproj_path {
             engine.attach_mmproj(mm_path)?;
+        }
+        for lora_path in &cfg.lora_paths {
+            engine.load_lora_adapter(lora_path)?;
         }
 
         engine.load_seconds = t0.elapsed().as_secs_f64();
@@ -1450,6 +1458,128 @@ impl Qwen4Engine {
             });
         }
         Ok((out_embd, nx, ny))
+    }
+
+    // ------------------------------------------------------------------ Per-Request LoRA
+
+    pub fn lora_supported(&self) -> bool {
+        self.lib.q4_lora_register.is_some()
+            && self.lib.q4_lora_set_tensor.is_some()
+            && self.lib.q4_lora_set_slot_scale.is_some()
+            && self.lib.q4_lora_clear_slot.is_some()
+    }
+
+    pub fn lora_adapters(&self) -> &[crate::lora::LoraAdapterInfo] {
+        &self.lora_adapters
+    }
+
+    /// Load a GGUF v2/v3 LoRA adapter onto GPU via `q4_lora_register` + `q4_lora_set_tensor`.
+    pub fn load_lora_adapter(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<crate::lora::LoraAdapterInfo> {
+        let f_reg = self
+            .lib
+            .q4_lora_register
+            .ok_or(ZealError::MissingSymbol("q4_lora_register"))?;
+        let f_set = self
+            .lib
+            .q4_lora_set_tensor
+            .ok_or(ZealError::MissingSymbol("q4_lora_set_tensor"))?;
+        let aid = self.lora_adapters.len();
+        if aid >= crate::lora::Q4_LORA_MAX_ADAPTERS {
+            return Err(ZealError::InvalidArgument(format!(
+                "maximum LoRA adapters ({}) exceeded",
+                crate::lora::Q4_LORA_MAX_ADAPTERS
+            )));
+        }
+        let adapter = crate::lora::load_lora_gguf(path.as_ref())?;
+        let basename = adapter
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("adapter");
+        let c_name = CString::new(basename)
+            .map_err(|e| ZealError::InvalidArgument(format!("invalid LoRA filename: {e}")))?;
+
+        let rc = unsafe {
+            f_reg(
+                self.handle,
+                aid as c_int,
+                c_name.as_ptr(),
+                adapter.alpha as c_float,
+                adapter.rank as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_lora_register",
+                rc: rc as i64,
+            });
+        }
+
+        let mut uploaded = 0usize;
+        for pair in &adapter.pairs {
+            let rc = unsafe {
+                f_set(
+                    self.handle,
+                    aid as c_int,
+                    pair.layer as c_int,
+                    pair.target_id as c_int,
+                    pair.lora_a.as_ptr(),
+                    pair.lora_b.as_ptr(),
+                    pair.in_dim as c_int,
+                    pair.out_dim as c_int,
+                    pair.rank as c_int,
+                )
+            };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "q4_lora_set_tensor",
+                    rc: rc as i64,
+                });
+            }
+            uploaded += 1;
+        }
+
+        let info = crate::lora::LoraAdapterInfo {
+            id: aid,
+            path: adapter.path,
+            architecture: adapter.architecture,
+            alpha: adapter.alpha,
+            rank: adapter.rank,
+            n_tensors: uploaded,
+        };
+        self.lora_adapters.push(info.clone());
+        Ok(info)
+    }
+
+    pub fn lora_clear_slot(&mut self, slot: i32) -> Result<()> {
+        let Some(f_clear) = self.lib.q4_lora_clear_slot else {
+            return Ok(());
+        };
+        let rc = unsafe { f_clear(self.handle, slot as c_int) };
+        if rc != 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_lora_clear_slot",
+                rc: rc as i64,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn lora_set_slot_scale(&mut self, slot: i32, adapter_id: i32, scale: f32) -> Result<()> {
+        let Some(f_scale) = self.lib.q4_lora_set_slot_scale else {
+            return Err(ZealError::MissingSymbol("q4_lora_set_slot_scale"));
+        };
+        let rc = unsafe { f_scale(self.handle, slot as c_int, adapter_id as c_int, scale as c_float) };
+        if rc != 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_lora_set_slot_scale",
+                rc: rc as i64,
+            });
+        }
+        Ok(())
     }
 }
 

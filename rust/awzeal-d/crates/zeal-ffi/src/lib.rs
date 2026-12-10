@@ -7,6 +7,7 @@ pub mod engine;
 pub mod error;
 pub mod ffi;
 pub mod gguf;
+pub mod lora;
 pub mod ple;
 pub mod sampling;
 pub mod tokenizer;
@@ -22,6 +23,7 @@ pub use ffi::{
 pub use gguf::{
     ggml_block_size, GgufFile, GgufTensor, GgufValue, MmapRegion, SafeTensorEntry, SafeTensorsFile,
 };
+pub use lora::{load_lora_gguf, lora_target_id, LoraAdapterGguf, LoraAdapterInfo, LoraPair};
 pub use ple::{
     read_host_ram_gib, resolve_ple_profile, PleConfig, PleHasher, PleMode, PleProfile, PleTable,
     PleTableStats, DEFAULT_PLE_ROW_BYTES,

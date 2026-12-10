@@ -571,3 +571,106 @@ async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
     srv.shutdown().await;
     sched.shutdown();
 }
+
+#[tokio::test]
+async fn lora_adapters_endpoints_and_per_request_validation() {
+    let backend = MockBackend::new(2, 16384, 512, KvQuant::Tq2, 1, 1, true).with_lora_adapters(
+        vec![zeal_server::backend::LoraAdapterEntry {
+            id: 0,
+            path: "/models/test-lora.gguf".to_string(),
+            architecture: "qwen4exp".to_string(),
+            alpha: 16.0,
+            rank: 8,
+            n_tensors: 12,
+            scale: 0.0,
+        }],
+    );
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 128,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig::from_env(),
+        pkv: PkvConfig::from_env(),
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let nvml = Arc::new(NvmlReader::start(0, 1.0, false, false));
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml,
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // 1. GET /props advertises lora_supported
+    let (st, props) = http_get_json(addr, "/props").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(props["lora_supported"], true);
+
+    // 2. GET /lora-adapters returns loaded adapter with default scale 0.0
+    let (st, list) = http_get_json(addr, "/lora-adapters").await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = list.as_array().expect("expected array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], 0);
+    assert_eq!(arr[0]["scale"], 0.0);
+
+    // 3. POST /lora-adapters updates default scale
+    let (st, raw) = http_post_raw(
+        addr,
+        "/lora-adapters",
+        &[],
+        &json!([{"id": 0, "scale": 0.75}]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated: Value = serde_json::from_slice(&raw).unwrap();
+    assert!((updated[0]["scale"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // 4. POST /lora-adapters rejects unknown adapter id
+    let (st, _) = http_post_raw(
+        addr,
+        "/lora-adapters",
+        &[],
+        &json!([{"id": 99, "scale": 1.0}]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. Chat completion with valid per-request lora succeeds, unknown id fails 400
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 16,
+            "lora": [{"id": 0, "scale": 0.5}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 16,
+            "lora": [{"id": 42, "scale": 1.0}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}

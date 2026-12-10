@@ -78,6 +78,7 @@ pub struct SubmitParams {
     pub stop_strs: Vec<String>,
     pub priority: PrioritySpec,
     pub vision: Option<VisionPrefillData>,
+    pub lora_scales: Vec<(usize, f32)>,
 }
 
 pub struct RequestHandle {
@@ -187,6 +188,7 @@ struct GenRequest {
     drafter: Option<ReqDrafter>,
     utf8_dec: IncrementalUtf8Decoder,
     vision: Option<VisionPrefillData>,
+    lora_scales: Vec<(usize, f32)>,
 }
 
 impl GenRequest {
@@ -257,6 +259,7 @@ pub struct ContinuousBatchScheduler {
 
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
     snapshot: Arc<RwLock<SchedulerSnapshot>>,
+    lora_default_scales: RwLock<HashMap<usize, f32>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -421,6 +424,11 @@ impl ContinuousBatchScheduler {
             })
             .expect("failed to spawn dedicated GPU scheduler OS thread");
 
+        let mut lora_defaults = HashMap::new();
+        for ad in &info.lora_adapters {
+            lora_defaults.insert(ad.id, ad.scale);
+        }
+
         Arc::new(Self {
             model_id: cfg.model_id,
             extra_aliases: cfg.extra_aliases,
@@ -438,8 +446,84 @@ impl ContinuousBatchScheduler {
             prefill_aging_tps,
             inbox,
             snapshot,
+            lora_default_scales: RwLock::new(lora_defaults),
             worker: Mutex::new(Some(handle)),
         })
+    }
+
+    pub fn list_lora_adapters(&self) -> Vec<crate::backend::LoraAdapterEntry> {
+        let defaults = self.lora_default_scales.read();
+        self.engine_info
+            .lora_adapters
+            .iter()
+            .map(|ad| {
+                let mut row = ad.clone();
+                row.scale = *defaults.get(&ad.id).unwrap_or(&0.0);
+                row
+            })
+            .collect()
+    }
+
+    pub fn set_default_lora_scales(
+        &self,
+        items: &[(usize, f32)],
+    ) -> Result<Vec<crate::backend::LoraAdapterEntry>, String> {
+        let mut defaults = self.lora_default_scales.write();
+        for &(aid, scale) in items {
+            if !defaults.contains_key(&aid) {
+                return Err(format!("Unknown LoRA adapter id {aid}"));
+            }
+            if !scale.is_finite() {
+                return Err(format!("Invalid non-finite LoRA scale for id {aid}"));
+            }
+            defaults.insert(aid, scale);
+        }
+        drop(defaults);
+        Ok(self.list_lora_adapters())
+    }
+
+    pub fn resolve_request_lora(
+        &self,
+        req_lora: Option<&Value>,
+    ) -> Result<Vec<(usize, f32)>, String> {
+        let defaults = self.lora_default_scales.read();
+        if let Some(arr) = req_lora.and_then(Value::as_array) {
+            let mut resolved: Vec<(usize, f32)> = Vec::new();
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(aid_u64) = obj.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let aid = aid_u64 as usize;
+                if !defaults.contains_key(&aid) {
+                    return Err(format!("Unknown LoRA adapter id {aid}"));
+                }
+                let scale = obj
+                    .get("scale")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                if !scale.is_finite() {
+                    return Err(format!("Invalid non-finite LoRA scale for id {aid}"));
+                }
+                if scale.abs() > 1e-8 {
+                    if let Some(pos) = resolved.iter().position(|(id, _)| *id == aid) {
+                        resolved[pos].1 = scale;
+                    } else {
+                        resolved.push((aid, scale));
+                    }
+                }
+            }
+            return Ok(resolved);
+        }
+        let mut out: Vec<(usize, f32)> = defaults
+            .iter()
+            .filter(|(_, s)| s.abs() > 1e-8)
+            .map(|(&id, &s)| (id, s))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        Ok(out)
     }
 
     pub fn submit(&self, params: SubmitParams) -> RequestHandle {
@@ -512,6 +596,7 @@ impl ContinuousBatchScheduler {
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
                 vision: params.vision,
+                lora_scales: params.lora_scales,
             });
             inbox.pending.push(PendingItem(req));
             cv.notify_one();
@@ -976,6 +1061,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             req.slot = Some(slot);
             req.t_prefill_start = Some(Instant::now());
             self.backend.slot_reset(slot);
+            self.backend.apply_slot_lora(slot, &req.lora_scales);
             self.slot_is_interactive[slot] = interactive;
             self.slot_acquired_at[slot] = Some(Instant::now());
             self.stats.requests_admitted += 1;
@@ -999,7 +1085,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     seq_no: r.seq_no,
                     slot: r.slot,
                     is_interactive: r.is_interactive(),
-                    has_vision: r.vision.is_some(),
+                    has_vision: r.vision.is_some() || !r.lora_scales.is_empty(),
                     prefill_pos: r.prefill_pos,
                     prompt_ids: &r.prompt_ids,
                     pkv_wait: r.pkv.wait_leader,
@@ -1010,7 +1096,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 &mut self.backend,
                 req.seq_no,
                 slot,
-                req.vision.is_some(),
+                req.vision.is_some() || !req.lora_scales.is_empty(),
                 &req.prompt_ids,
                 &mut req.prefill_pos,
                 &mut req.hist,

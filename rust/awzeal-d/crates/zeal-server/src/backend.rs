@@ -83,6 +83,17 @@ pub trait PromptTokenizer: Send + Sync {
     fn stop_ids(&self) -> &[i32];
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LoraAdapterEntry {
+    pub id: usize,
+    pub path: String,
+    pub architecture: String,
+    pub alpha: f32,
+    pub rank: usize,
+    pub n_tensors: usize,
+    pub scale: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineInfo {
     pub engine_name: String,
@@ -93,6 +104,8 @@ pub struct EngineInfo {
     pub vision_ready: bool,
     pub mmproj_vram_bytes: usize,
     pub mmproj_dims: Option<zeal_ffi::MmProjDims>,
+    pub lora_supported: bool,
+    pub lora_adapters: Vec<LoraAdapterEntry>,
     pub exp_type: i32,
     pub gpu_exp_layers: usize,
     pub gpu_weights_bytes: u64,
@@ -157,6 +170,8 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
     }
 
     fn set_slot_rope_delta(&mut self, _slot: usize, _rope_delta: i32) {}
+
+    fn apply_slot_lora(&mut self, _slot: usize, _scales: &[(usize, f32)]) {}
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32;
 
@@ -545,6 +560,8 @@ impl MockBackend {
             vision_ready: false,
             mmproj_vram_bytes: 0,
             mmproj_dims: None,
+            lora_supported: true,
+            lora_adapters: Vec::new(),
             exp_type: 12,
             gpu_exp_layers: 40,
             gpu_weights_bytes: 0,
@@ -590,6 +607,11 @@ impl MockBackend {
             pkv_saved_tokens: 0,
             spec_ready: false,
         }
+    }
+
+    pub fn with_lora_adapters(mut self, adapters: Vec<LoraAdapterEntry>) -> Self {
+        self.info.lora_adapters = adapters;
+        self
     }
 
     fn build_script_for_prompt(prompt_bytes: &[u8]) -> Vec<i32> {

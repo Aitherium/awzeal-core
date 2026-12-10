@@ -147,6 +147,13 @@ impl RealQwen4Backend {
             (!cli.mtp_gguf.trim().is_empty()).then(|| PathBuf::from(cli.mtp_gguf.trim()));
         cfg.mmproj_path =
             (!cli.mmproj.trim().is_empty()).then(|| PathBuf::from(cli.mmproj.trim()));
+        cfg.lora_paths = cli
+            .lora
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
         cfg.pkv_reserve_entries = if pkv_cfg.enabled {
             pkv_cfg.max_entries
         } else {
@@ -199,6 +206,20 @@ impl RealQwen4Backend {
             vision_ready: engine.mmproj_ready(),
             mmproj_vram_bytes: mmproj_info.as_ref().map(|m| m.vram_bytes).unwrap_or(0),
             mmproj_dims: mmproj_info.as_ref().map(|m| m.dims),
+            lora_supported: engine.lora_supported(),
+            lora_adapters: engine
+                .lora_adapters()
+                .iter()
+                .map(|a| crate::backend::LoraAdapterEntry {
+                    id: a.id,
+                    path: a.path.to_string_lossy().to_string(),
+                    architecture: a.architecture.clone(),
+                    alpha: a.alpha,
+                    rank: a.rank as usize,
+                    n_tensors: a.n_tensors,
+                    scale: 0.0,
+                })
+                .collect(),
             exp_type: engine.exp_type() as i32,
             gpu_exp_layers: 40,
             gpu_weights_bytes: engine.gpu_weight_bytes() as u64,
@@ -462,6 +483,23 @@ impl InferenceBackend for RealQwen4Backend {
 
     fn set_slot_rope_delta(&mut self, slot: usize, rope_delta: i32) {
         self.engine.set_slot_rope_delta(slot as i32, rope_delta);
+    }
+
+    fn apply_slot_lora(&mut self, slot: usize, scales: &[(usize, f32)]) {
+        if !self.engine.lora_supported() {
+            return;
+        }
+        if let Err(e) = self.engine.lora_clear_slot(slot as i32) {
+            tracing::warn!(slot, error = %e, "q4_lora_clear_slot failed");
+            return;
+        }
+        for &(aid, scale) in scales {
+            if scale.abs() > 1e-8 {
+                if let Err(e) = self.engine.lora_set_slot_scale(slot as i32, aid as i32, scale) {
+                    tracing::warn!(slot, adapter_id = aid, scale, error = %e, "q4_lora_set_slot_scale failed");
+                }
+            }
+        }
     }
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32 {

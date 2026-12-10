@@ -100,6 +100,10 @@ pub struct Cli {
     #[arg(long, env = "AWZEAL_MMPROJ", default_value = "")]
     pub mmproj: String,
 
+    /// Optional GGUF LoRA adapter path(s) loaded onto GPU at startup (repeatable; default scale 0.0)
+    #[arg(long = "lora")]
+    pub lora: Vec<String>,
+
     /// Path to libawzeal_qwen4_v2.so shared library
     #[arg(long, default_value = "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so")]
     pub lib: String,
@@ -383,5 +387,25 @@ mod tests {
         assert_eq!(cli.resolved_kv_quant(), KvQuant::K16v3);
         assert_eq!(cli.n_slots, 6);
         assert_eq!(cli.interactive_slots, 2);
+    }
+
+    #[test]
+    fn cli_accepts_repeatable_lora_flags() {
+        let cli = Cli::try_parse_from([
+            "awzeal-d",
+            "--mock-engine",
+            "--lora",
+            "/models/lora-a.gguf",
+            "--lora",
+            "/models/lora-b.gguf",
+        ])
+        .expect("--lora args must parse");
+        assert_eq!(
+            cli.lora,
+            vec![
+                "/models/lora-a.gguf".to_string(),
+                "/models/lora-b.gguf".to_string()
+            ]
+        );
     }
 }
