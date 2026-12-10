@@ -92,6 +92,7 @@ pub struct EngineInfo {
     pub mmproj_basename: Option<String>,
     pub vision_ready: bool,
     pub mmproj_vram_bytes: usize,
+    pub mmproj_dims: Option<zeal_ffi::MmProjDims>,
     pub exp_type: i32,
     pub gpu_exp_layers: usize,
     pub gpu_weights_bytes: u64,
@@ -130,6 +131,32 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
         start_pos: usize,
         is_last: bool,
     ) -> Result<i32, String>;
+
+    fn encode_image_rgb(
+        &mut self,
+        _rgb_chw: &[f32],
+        _width: i32,
+        _height: i32,
+    ) -> Result<(Vec<f32>, i32, i32), String> {
+        Err("vision mmproj not supported on this backend".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_mm_chunk(
+        &mut self,
+        _slot: usize,
+        _tokens: &[i32],
+        _hist_prefix: &[i32],
+        _vis_embd: &[f32],
+        _ext_row_ids: &[i32],
+        _pos_thw_flat: &[i32],
+        _start_pos: usize,
+        _is_last: bool,
+    ) -> Result<i32, String> {
+        Err("vision prefill_mm_chunk not supported on this backend".into())
+    }
+
+    fn set_slot_rope_delta(&mut self, _slot: usize, _rope_delta: i32) {}
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32;
 
@@ -517,6 +544,7 @@ impl MockBackend {
             mmproj_basename: None,
             vision_ready: false,
             mmproj_vram_bytes: 0,
+            mmproj_dims: None,
             exp_type: 12,
             gpu_exp_layers: 40,
             gpu_weights_bytes: 0,

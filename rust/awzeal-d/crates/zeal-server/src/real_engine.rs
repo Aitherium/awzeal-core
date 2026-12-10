@@ -198,6 +198,7 @@ impl RealQwen4Backend {
             }),
             vision_ready: engine.mmproj_ready(),
             mmproj_vram_bytes: mmproj_info.as_ref().map(|m| m.vram_bytes).unwrap_or(0),
+            mmproj_dims: mmproj_info.as_ref().map(|m| m.dims),
             exp_type: engine.exp_type() as i32,
             gpu_exp_layers: 40,
             gpu_weights_bytes: engine.gpu_weight_bytes() as u64,
@@ -412,6 +413,55 @@ impl InferenceBackend for RealQwen4Backend {
                 is_last,
             )
             .map_err(|e| e.to_string())
+    }
+
+    fn encode_image_rgb(
+        &mut self,
+        rgb_chw: &[f32],
+        width: i32,
+        height: i32,
+    ) -> Result<(Vec<f32>, i32, i32), String> {
+        self.engine
+            .encode_image_rgb(rgb_chw, width, height)
+            .map_err(|e| e.to_string())
+    }
+
+    fn prefill_mm_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        hist_prefix: &[i32],
+        vis_embd: &[f32],
+        ext_row_ids: &[i32],
+        pos_thw_flat: &[i32],
+        start_pos: usize,
+        is_last: bool,
+    ) -> Result<i32, String> {
+        self.ple_slice_buf.clear();
+        self.engine
+            .ple_rows_for_slice_into(hist_prefix, tokens, &mut self.ple_slice_buf)
+            .map_err(|e| e.to_string())?;
+        let vis_opt = if vis_embd.is_empty() {
+            None
+        } else {
+            Some(vis_embd)
+        };
+        self.engine
+            .prefill_mm_chunk(
+                slot as i32,
+                tokens,
+                vis_opt,
+                ext_row_ids,
+                pos_thw_flat,
+                start_pos as i32,
+                &self.ple_slice_buf,
+                is_last,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_slot_rope_delta(&mut self, slot: usize, rope_delta: i32) {
+        self.engine.set_slot_rope_delta(slot as i32, rope_delta);
     }
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32 {

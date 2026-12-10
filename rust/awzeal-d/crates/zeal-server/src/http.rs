@@ -614,21 +614,62 @@ async fn handle_chat_completions(
 
     let priority = parse_request_priority(&headers, Some(&body_val));
 
-    // Format and tokenize off the GPU thread
-    let prompt_text = match state.scheduler.tokenizer.format_chat_messages(
-        messages,
-        enable_thinking,
-        tools_opt.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(msg) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
-            );
+    // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing)
+    let (prompt_ids, vision_data) = if has_vision {
+        let mut vcfg = crate::vision::VisionConfig::default();
+        if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
+            vcfg.patch = dims.patch;
+            vcfg.merge = dims.merge;
+            vcfg.proj_dim = dims.proj_dim;
+            vcfg.mean = dims.mean;
+            vcfg.std = dims.std;
         }
+        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MAX_PIXELS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 8192 {
+                    vcfg.max_pixels = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MIN_PIXELS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 1024 {
+                    vcfg.min_pixels = n;
+                }
+            }
+        }
+        match crate::vision::prepare_multimodal_request(
+            messages,
+            state.scheduler.tokenizer.as_ref(),
+            enable_thinking,
+            tools_opt.as_deref(),
+            state.scheduler.engine_info.max_ctx,
+            &vcfg,
+        ) {
+            Ok((ids, vd)) => (ids, Some(vd)),
+            Err(msg) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                );
+            }
+        }
+    } else {
+        let prompt_text = match state.scheduler.tokenizer.format_chat_messages(
+            messages,
+            enable_thinking,
+            tools_opt.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                );
+            }
+        };
+        (state.scheduler.tokenizer.encode(&prompt_text), None)
     };
-    let prompt_ids = state.scheduler.tokenizer.encode(&prompt_text);
 
     let cid = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let created = unix_now_i64();
@@ -649,6 +690,7 @@ async fn handle_chat_completions(
         },
         stop_strs,
         priority,
+        vision: vision_data,
     });
 
     if !stream_flag {

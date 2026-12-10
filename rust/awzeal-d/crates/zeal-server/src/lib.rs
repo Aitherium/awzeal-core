@@ -12,3 +12,4 @@ pub mod real_engine;
 pub mod scheduler;
 pub mod speculative;
 pub mod stream_parser;
+pub mod vision;

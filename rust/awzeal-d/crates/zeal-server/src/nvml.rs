@@ -334,7 +334,8 @@ mod tests {
         if let Some(nvml) = DirectNvmlHandle::open(0) {
             let snap = nvml.poll();
             assert!(snap.nvml_available);
-            assert!(snap.vram_total_mb.unwrap_or(0.0) > 0.0);
+            // Discrete GPUs report VRAM; unified-memory GPUs (e.g. GB10) return NOT_SUPPORTED for mem info.
+            assert!(snap.vram_total_mb.unwrap_or(0.0) > 0.0 || snap.gpu_name.is_some());
         }
     }
 }

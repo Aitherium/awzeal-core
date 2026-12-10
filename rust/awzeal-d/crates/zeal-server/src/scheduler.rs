@@ -20,6 +20,7 @@ use crate::flux::{FluxEventBus, RollingPerfTracker, UsageLedger};
 use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState};
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
+use crate::vision::VisionPrefillData;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -76,6 +77,7 @@ pub struct SubmitParams {
     pub sampling: SamplingParams,
     pub stop_strs: Vec<String>,
     pub priority: PrioritySpec,
+    pub vision: Option<VisionPrefillData>,
 }
 
 pub struct RequestHandle {
@@ -184,6 +186,7 @@ struct GenRequest {
     pkv: PrefixKvReqState,
     drafter: Option<ReqDrafter>,
     utf8_dec: IncrementalUtf8Decoder,
+    vision: Option<VisionPrefillData>,
 }
 
 impl GenRequest {
@@ -508,6 +511,7 @@ impl ContinuousBatchScheduler {
                 pkv: PrefixKvReqState::default(),
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
+                vision: params.vision,
             });
             inbox.pending.push(PendingItem(req));
             cv.notify_one();
@@ -995,7 +999,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     seq_no: r.seq_no,
                     slot: r.slot,
                     is_interactive: r.is_interactive(),
-                    has_vision: false,
+                    has_vision: r.vision.is_some(),
                     prefill_pos: r.prefill_pos,
                     prompt_ids: &r.prompt_ids,
                     pkv_wait: r.pkv.wait_leader,
@@ -1006,7 +1010,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 &mut self.backend,
                 req.seq_no,
                 slot,
-                false,
+                req.vision.is_some(),
                 &req.prompt_ids,
                 &mut req.prefill_pos,
                 &mut req.hist,
@@ -1179,9 +1183,60 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let is_last = req.prefill_pos + take == req.prompt_ids.len();
 
         let t0 = Instant::now();
-        let res = self
-            .backend
-            .prefill_chunk(slot, sub_ids, &req.hist, req.prefill_pos, is_last);
+        let res = if let Some(vis) = req.vision.as_mut() {
+            let mut encode_err: Option<String> = None;
+            if !vis.encoded {
+                let mut combined: Vec<f32> = Vec::new();
+                for img in &vis.raw_images {
+                    match self.backend.encode_image_rgb(&img.chw, img.width, img.height) {
+                        Ok((embd, nx, ny)) => {
+                            if nx * ny != img.nx_exp * img.ny_exp {
+                                encode_err = Some(format!(
+                                    "mmproj_encode_rgb returned {} tokens, expected {}",
+                                    nx * ny,
+                                    img.nx_exp * img.ny_exp
+                                ));
+                                break;
+                            }
+                            combined.extend_from_slice(&embd);
+                        }
+                        Err(e) => {
+                            encode_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if encode_err.is_none() {
+                    vis.vis_embd = combined;
+                    vis.raw_images.clear();
+                    vis.encoded = true;
+                }
+            }
+            if let Some(e) = encode_err {
+                Err(e)
+            } else {
+                let p0 = req.prefill_pos;
+                let sub_ext = &vis.ext_row_ids[p0..p0 + take];
+                let sub_thw = &vis.pos_thw_flat[3 * p0..3 * (p0 + take)];
+                let r = self.backend.prefill_mm_chunk(
+                    slot,
+                    sub_ids,
+                    &req.hist,
+                    &vis.vis_embd,
+                    sub_ext,
+                    sub_thw,
+                    p0,
+                    is_last,
+                );
+                if is_last && r.is_ok() {
+                    self.backend.set_slot_rope_delta(slot, vis.rope_delta);
+                }
+                r
+            }
+        } else {
+            self.backend
+                .prefill_chunk(slot, sub_ids, &req.hist, req.prefill_pos, is_last)
+        };
         let dt = t0.elapsed().as_secs_f64();
 
         self.stats.prefill_chunks += 1;
