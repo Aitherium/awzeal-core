@@ -244,7 +244,12 @@ fn handle_props(state: &AppState) -> Response<RespBody> {
                 "n_ctx": sched.engine_info.max_ctx,
             },
             "lora_supported": sched.engine_info.lora_supported,
-            "prefix_kv_cache": "bypassed_when_lora_active",
+            "lora_cuda_graph": sched.engine_info.cuda_graph && sched.engine_info.lora_supported,
+            "prefix_kv_cache": if sched.engine_info.pkv_lora_keyed {
+                "lora_keyed"
+            } else {
+                "bypassed_when_lora_active"
+            },
         }),
     )
 }

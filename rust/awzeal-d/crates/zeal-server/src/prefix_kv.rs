@@ -8,6 +8,48 @@ use std::collections::BTreeSet;
 
 pub const PKV_PAGE: usize = 64;
 
+#[inline]
+fn pkv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v
+        .wrapping_add(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(h << 6)
+        .wrapping_add(h >> 2);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 33;
+    h
+}
+
+/// Canonical 64-bit Prefix-KV fingerprint for active per-request LoRA scales.
+/// Returns `0` when no adapter has non-zero scale (base model).
+/// Matches `pkv_compute_slot_lora_key()` in `src/cuda/awzeal_prefix_kv.cuh` bit-for-bit.
+pub fn compute_lora_key(scales: &[(usize, f32)]) -> u64 {
+    let mut active: Vec<(u32, i32)> = scales
+        .iter()
+        .filter_map(|&(aid, s)| {
+            if s.abs() <= 1e-8 {
+                return None;
+            }
+            let q = ((s as f64) * 10000.0).round() as i64;
+            if q == 0 {
+                return None;
+            }
+            Some((aid as u32, q as i32))
+        })
+        .collect();
+    if active.is_empty() {
+        return 0;
+    }
+    active.sort_unstable_by_key(|&(aid, _)| aid);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (aid, q) in active {
+        h = pkv_mix(h, ((aid as u64) << 32) | ((q as u32) as u64));
+    }
+    if h == 0 { 1 } else { h }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PrefixKvReqState {
     pub snaps: BTreeSet<usize>,
@@ -27,9 +69,12 @@ pub struct PrefixKvPolicyStats {
 
 pub trait PrefixKvOps {
     fn pkv_enabled(&self) -> bool;
-    fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)>;
+    fn pkv_lora_keyed(&self) -> bool {
+        false
+    }
+    fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)>;
     fn pkv_restore(&mut self, entry_id: i32, slot: usize) -> i32;
-    fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize) -> i32;
+    fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32;
     fn pkv_stats(&self) -> Option<[i64; 16]>;
 }
 
@@ -38,6 +83,7 @@ pub struct PrefillView<'a> {
     pub slot: Option<usize>,
     pub is_interactive: bool,
     pub has_vision: bool,
+    pub lora_key: u64,
     pub prefill_pos: usize,
     pub prompt_ids: &'a [i32],
     pub pkv_wait: Option<(u64, usize)>,
@@ -79,10 +125,12 @@ impl PrefixKvPolicy {
 
     /// Attempt lookup + restore for a request at its current `prefill_pos`.
     /// Returns restored prefix length (0 on miss).
+    #[allow(clippy::too_many_arguments)]
     pub fn try_restore<B: PrefixKvOps + ?Sized>(
         &mut self,
         backend: &mut B,
         slot: usize,
+        lora_key: u64,
         prompt_ids: &[i32],
         prefill_pos: &mut usize,
         hist: &mut Vec<i32>,
@@ -91,8 +139,11 @@ impl PrefixKvPolicy {
         if !self.enabled || prompt_ids.len() <= PKV_PAGE {
             return 0;
         }
+        if lora_key != 0 && !backend.pkv_lora_keyed() {
+            return 0;
+        }
         let max_p = prompt_ids.len() - 1;
-        let Some((p, ent)) = backend.pkv_lookup(&prompt_ids[..max_p], max_p) else {
+        let Some((p, ent)) = backend.pkv_lookup(&prompt_ids[..max_p], max_p, lora_key) else {
             return 0;
         };
         if p <= *prefill_pos {
@@ -122,6 +173,7 @@ impl PrefixKvPolicy {
         req_seq: u64,
         slot: usize,
         has_vision: bool,
+        lora_key: u64,
         prompt_ids: &[i32],
         prefill_pos: &mut usize,
         hist: &mut Vec<i32>,
@@ -132,7 +184,7 @@ impl PrefixKvPolicy {
         state.wait_leader = None;
         state.cached_tokens = 0;
 
-        if !self.enabled || has_vision {
+        if !self.enabled || has_vision || (lora_key != 0 && !backend.pkv_lora_keyed()) {
             return (0, None);
         }
         let n = prompt_ids.len();
@@ -144,15 +196,19 @@ impl PrefixKvPolicy {
             state.snaps.insert(own);
         }
 
-        let restored = self.try_restore(backend, slot, prompt_ids, prefill_pos, hist, state);
+        let restored = self.try_restore(backend, slot, lora_key, prompt_ids, prefill_pos, hist, state);
         if restored > 0 {
             return (restored, None);
         }
 
-        // In-flight dedupe: follow a leader still before the shared page boundary
+        // In-flight dedupe: follow a leader with identical lora_key still before the shared page boundary
         let mut best: Option<(u64, usize)> = None;
         for lead in other_prefilling {
-            if lead.seq_no == req_seq || lead.slot.is_none() || lead.has_vision {
+            if lead.seq_no == req_seq
+                || lead.slot.is_none()
+                || lead.has_vision
+                || lead.lora_key != lora_key
+            {
                 continue;
             }
             let shared = lcp_len(prompt_ids, lead.prompt_ids).min(n - 1);
@@ -178,6 +234,7 @@ impl PrefixKvPolicy {
         &mut self,
         backend: &mut B,
         slot: usize,
+        lora_key: u64,
         prompt_ids: &[i32],
         prefill_pos: &mut usize,
         hist: &mut Vec<i32>,
@@ -195,7 +252,7 @@ impl PrefixKvPolicy {
         // Leader reached boundary, passed without snapshot, or vanished -> try restore or fallback
         state.wait_leader = None;
         if *prefill_pos == 0 {
-            let r = self.try_restore(backend, slot, prompt_ids, prefill_pos, hist, state);
+            let r = self.try_restore(backend, slot, lora_key, prompt_ids, prefill_pos, hist, state);
             if r == 0 {
                 self.stats.follower_fallbacks += 1;
             }
@@ -236,15 +293,16 @@ impl PrefixKvPolicy {
         &mut self,
         backend: &mut B,
         slot: usize,
+        lora_key: u64,
         prompt_ids: &[i32],
         prefill_pos: usize,
         state: &mut PrefixKvReqState,
     ) {
-        if !self.enabled {
+        if !self.enabled || (lora_key != 0 && !backend.pkv_lora_keyed()) {
             return;
         }
         if state.snaps.remove(&prefill_pos) {
-            let rc = backend.pkv_insert(slot, &prompt_ids[..prefill_pos], prefill_pos);
+            let rc = backend.pkv_insert(slot, &prompt_ids[..prefill_pos], prefill_pos, lora_key);
             if rc >= 0 {
                 self.stats.inserts += 1;
             } else {
@@ -302,26 +360,32 @@ mod tests {
     use super::*;
 
     struct DummyPkv {
-        stored: Option<(Vec<i32>, usize)>,
+        stored: Vec<(u64, Vec<i32>, usize)>,
     }
     impl PrefixKvOps for DummyPkv {
         fn pkv_enabled(&self) -> bool {
             true
         }
-        fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)> {
-            if let Some((ref toks, p)) = self.stored {
-                if p <= max_p && ids.len() >= p && ids[..p] == toks[..p] {
-                    return Some((p, 0));
+        fn pkv_lora_keyed(&self) -> bool {
+            true
+        }
+        fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
+            for (idx, (lk, toks, p)) in self.stored.iter().enumerate() {
+                if *lk == lora_key && *p <= max_p && ids.len() >= *p && ids[..*p] == toks[..*p] {
+                    return Some((*p, idx as i32));
                 }
             }
             None
         }
-        fn pkv_restore(&mut self, _entry_id: i32, _slot: usize) -> i32 {
-            self.stored.as_ref().map(|(_, p)| *p as i32).unwrap_or(0)
+        fn pkv_restore(&mut self, entry_id: i32, _slot: usize) -> i32 {
+            self.stored
+                .get(entry_id as usize)
+                .map(|(_, _, p)| *p as i32)
+                .unwrap_or(0)
         }
-        fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize) -> i32 {
-            self.stored = Some((ids[..p].to_vec(), p));
-            0
+        fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
+            self.stored.push((lora_key, ids[..p].to_vec(), p));
+            (self.stored.len() - 1) as i32
         }
         fn pkv_stats(&self) -> Option<[i64; 16]> {
             None
@@ -331,7 +395,7 @@ mod tests {
     #[test]
     fn pkv_clamps_inserts_and_restores_on_second_request() {
         let mut pkv = PrefixKvPolicy::new(true, 128);
-        let mut backend = DummyPkv { stored: None };
+        let mut backend = DummyPkv { stored: Vec::new() };
         let prompt: Vec<i32> = (0..150).collect();
 
         let mut pos1 = 0;
@@ -342,6 +406,7 @@ mod tests {
             1,
             0,
             false,
+            0,
             &prompt,
             &mut pos1,
             &mut hist1,
@@ -352,7 +417,7 @@ mod tests {
         // Last boundary before 150 is 128; chunk of 150 must clamp to 128!
         assert_eq!(pkv.clamp(&st1, 0, 150), 128);
         pos1 = 128;
-        pkv.after_chunk(&mut backend, 0, &prompt, pos1, &mut st1);
+        pkv.after_chunk(&mut backend, 0, 0, &prompt, pos1, &mut st1);
         assert_eq!(pkv.stats.inserts, 1);
 
         // Second request with same 128-token prefix restores immediately!
@@ -364,6 +429,7 @@ mod tests {
             2,
             1,
             false,
+            0,
             &prompt,
             &mut pos2,
             &mut hist2,
@@ -374,5 +440,51 @@ mod tests {
         assert_eq!(pos2, 128);
         assert_eq!(st2.cached_tokens, 128);
         assert_eq!(pkv.stats.hits, 1);
+    }
+
+    #[test]
+    fn pkv_lora_keyed_isolates_adapters_and_hits_matching_lora() {
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let mut backend = DummyPkv { stored: Vec::new() };
+        let prompt: Vec<i32> = (0..150).collect();
+
+        let k_base = compute_lora_key(&[]);
+        let k_a0 = compute_lora_key(&[(0, 1.0)]);
+        let k_a0_half = compute_lora_key(&[(0, 0.5)]);
+        let k_a1 = compute_lora_key(&[(1, 1.0)]);
+        assert_eq!(k_base, 0);
+        assert_ne!(k_a0, 0);
+        assert_ne!(k_a0, k_a0_half);
+        assert_ne!(k_a0, k_a1);
+        // Order invariance for multi-adapter mixes
+        assert_eq!(
+            compute_lora_key(&[(0, 0.7), (2, 0.3)]),
+            compute_lora_key(&[(2, 0.3), (0, 0.7)])
+        );
+
+        // 1. Insert base prefix
+        let (mut pos, mut hist, mut st) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit, _) = pkv.admit(&mut backend, 1, 0, false, k_base, &prompt, &mut pos, &mut hist, &mut st, &[]);
+        assert_eq!(hit, 0);
+        pkv.after_chunk(&mut backend, 0, k_base, &prompt, 128, &mut st);
+
+        // 2. LoRA adapter 0 must NOT hit base prefix (zero cross-contamination!)
+        let (mut pos_l1, mut hist_l1, mut st_l1) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_l1, _) = pkv.admit(&mut backend, 2, 0, false, k_a0, &prompt, &mut pos_l1, &mut hist_l1, &mut st_l1, &[]);
+        assert_eq!(hit_l1, 0);
+        pkv.after_chunk(&mut backend, 0, k_a0, &prompt, 128, &mut st_l1);
+
+        // 3. Second request with SAME LoRA adapter 0 @ 1.0 HITS immediately!
+        let (mut pos_l2, mut hist_l2, mut st_l2) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_l2, _) = pkv.admit(&mut backend, 3, 1, false, k_a0, &prompt, &mut pos_l2, &mut hist_l2, &mut st_l2, &[]);
+        assert_eq!(hit_l2, 128);
+
+        // 4. Different scale (0.5) or different adapter (1) must NOT hit adapter 0 @ 1.0!
+        let (mut pos_h, mut hist_h, mut st_h) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_h, _) = pkv.admit(&mut backend, 4, 1, false, k_a0_half, &prompt, &mut pos_h, &mut hist_h, &mut st_h, &[]);
+        assert_eq!(hit_h, 0);
+        let (mut pos_b, mut hist_b, mut st_b) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_b, _) = pkv.admit(&mut backend, 5, 1, false, k_a1, &prompt, &mut pos_b, &mut hist_b, &mut st_b, &[]);
+        assert_eq!(hit_b, 0);
     }
 }

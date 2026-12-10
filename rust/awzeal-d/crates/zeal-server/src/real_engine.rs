@@ -207,6 +207,7 @@ impl RealQwen4Backend {
             mmproj_vram_bytes: mmproj_info.as_ref().map(|m| m.vram_bytes).unwrap_or(0),
             mmproj_dims: mmproj_info.as_ref().map(|m| m.dims),
             lora_supported: engine.lora_supported(),
+            pkv_lora_keyed: engine.pkv_lora_keyed_supported(),
             lora_adapters: engine
                 .lora_adapters()
                 .iter()
@@ -270,9 +271,13 @@ impl PrefixKvOps for RealQwen4Backend {
         self.engine.pkv_enabled()
     }
 
-    fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)> {
+    fn pkv_lora_keyed(&self) -> bool {
+        self.engine.pkv_lora_keyed_supported()
+    }
+
+    fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
         self.engine
-            .pkv_lookup(ids, max_p as i32)
+            .pkv_lookup_keyed(ids, max_p as i32, lora_key)
             .map(|(p, ent)| (p as usize, ent))
     }
 
@@ -280,9 +285,9 @@ impl PrefixKvOps for RealQwen4Backend {
         self.engine.pkv_restore(entry_id, slot as i32).unwrap_or(-1)
     }
 
-    fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize) -> i32 {
+    fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
         self.engine
-            .pkv_insert(slot as i32, ids, p as i32)
+            .pkv_insert_keyed(slot as i32, ids, p as i32, lora_key)
             .unwrap_or(-1)
     }
 

@@ -913,15 +913,50 @@ impl Qwen4Engine {
             .unwrap_or(false)
     }
 
-    /// Lookup longest cached page-aligned prefix `<= max_p`. Returns `Some((prefix_len, entry_id))` on hit.
+    /// True if the loaded `.so` supports LoRA-keyed Prefix-KV entries (`q4_pkv_{lookup,insert}_keyed`).
+    pub fn pkv_lora_keyed_supported(&self) -> bool {
+        self.pkv_enabled()
+            && self.lib.q4_pkv_lookup_keyed.is_some()
+            && self.lib.q4_pkv_insert_keyed.is_some()
+    }
+
+    /// Bitmask of lazily captured LoRA CUDA Graph buckets (`1 << bi` for B in `{1,2,4,8,16}`).
+    pub fn lora_graph_ready_mask(&self) -> i32 {
+        self.lib
+            .q4_lora_graph_ready
+            .map(|f| unsafe { f(self.handle) })
+            .unwrap_or(0)
+    }
+
+    /// Lookup longest cached page-aligned prefix `<= max_p` (base model, `lora_key == 0`).
     pub fn pkv_lookup(&self, toks: &[i32], max_p: i32) -> Option<(i32, i32)> {
-        let f = self.lib.q4_pkv_lookup?;
+        self.pkv_lookup_keyed(toks, max_p, 0)
+    }
+
+    /// Lookup longest cached page-aligned prefix `<= max_p` matching `lora_key` (`0` = base).
+    pub fn pkv_lookup_keyed(&self, toks: &[i32], max_p: i32, lora_key: u64) -> Option<(i32, i32)> {
         let n = (toks.len() as i32).min(max_p);
         if n <= 0 {
             return None;
         }
         let mut entry: c_int = -1;
-        let p = unsafe { f(self.handle, toks.as_ptr(), n as c_int, max_p as c_int, &mut entry) };
+        let p = if let Some(f_keyed) = self.lib.q4_pkv_lookup_keyed {
+            unsafe {
+                f_keyed(
+                    self.handle,
+                    toks.as_ptr(),
+                    n as c_int,
+                    max_p as c_int,
+                    lora_key,
+                    &mut entry,
+                )
+            }
+        } else if lora_key == 0 {
+            let f = self.lib.q4_pkv_lookup?;
+            unsafe { f(self.handle, toks.as_ptr(), n as c_int, max_p as c_int, &mut entry) }
+        } else {
+            return None;
+        };
         if p > 0 && entry >= 0 {
             Some((p, entry))
         } else {
@@ -945,20 +980,30 @@ impl Qwen4Engine {
     }
 
     pub fn pkv_insert(&self, slot: i32, toks: &[i32], p: i32) -> Result<i32> {
-        let f = self
-            .lib
-            .q4_pkv_insert
-            .ok_or(ZealError::MissingSymbol("q4_pkv_insert"))?;
+        self.pkv_insert_keyed(slot, toks, p, 0)
+    }
+
+    pub fn pkv_insert_keyed(&self, slot: i32, toks: &[i32], p: i32, lora_key: u64) -> Result<i32> {
         if p <= 0 || (p as usize) > toks.len() {
             return Err(ZealError::InvalidArgument(format!(
                 "invalid pkv_insert p={p} for toks.len()={}",
                 toks.len()
             )));
         }
-        let rc = unsafe { f(self.handle, slot as c_int, toks.as_ptr(), p as c_int) };
+        let rc = if let Some(f_keyed) = self.lib.q4_pkv_insert_keyed {
+            unsafe { f_keyed(self.handle, slot as c_int, toks.as_ptr(), p as c_int, lora_key) }
+        } else if lora_key == 0 {
+            let f = self
+                .lib
+                .q4_pkv_insert
+                .ok_or(ZealError::MissingSymbol("q4_pkv_insert"))?;
+            unsafe { f(self.handle, slot as c_int, toks.as_ptr(), p as c_int) }
+        } else {
+            return Err(ZealError::MissingSymbol("q4_pkv_insert_keyed"));
+        };
         if rc < 0 {
             return Err(ZealError::FfiCallFailed {
-                func: "q4_pkv_insert",
+                func: "q4_pkv_insert_keyed",
                 rc: rc as i64,
             });
         }

@@ -242,6 +242,24 @@ static inline void q4_lora_reset_slot_internal(Q4Engine *e, int slot) {
     }
 }
 
+static inline void q4_lora_set_slot_scale_internal(Q4Engine *e, int slot, int adapter_id, float scale) {
+    if (!e || slot < 0 || slot >= e->n_slots) return;
+    if (adapter_id < 0 || adapter_id >= Q4_LORA_MAX_ADAPTERS) return;
+    Q4LoraState *ls = q4_lora_ensure(e);
+    if (!ls) return;
+    float prev = ls->h_slot_scales[slot][adapter_id];
+    if (prev == 0.0f && scale != 0.0f) ls->any_active++;
+    else if (prev != 0.0f && scale == 0.0f && ls->any_active > 0) ls->any_active--;
+    ls->h_slot_scales[slot][adapter_id] = scale;
+    cudaMemcpyAsync(
+        ls->d_slot_scales + (size_t)slot * Q4_LORA_MAX_ADAPTERS + adapter_id,
+        &ls->h_slot_scales[slot][adapter_id],
+        sizeof(float),
+        cudaMemcpyHostToDevice,
+        e->stream
+    );
+}
+
 /* Apply all active LoRA adapters targeting (il, target) onto Y = W*X in-place.
  * Pre-Hadamard: X must be the unrotated projection input. */
 static inline void q4_lora_apply_hook(

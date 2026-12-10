@@ -17,7 +17,7 @@
 use crate::backend::{EngineInfo, InferenceBackend, PromptTokenizer, SamplingParams};
 use crate::config::{PkvConfig, SpecConfig};
 use crate::flux::{FluxEventBus, RollingPerfTracker, UsageLedger};
-use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState};
+use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_lora_key};
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
 use crate::vision::VisionPrefillData;
@@ -189,6 +189,7 @@ struct GenRequest {
     utf8_dec: IncrementalUtf8Decoder,
     vision: Option<VisionPrefillData>,
     lora_scales: Vec<(usize, f32)>,
+    lora_key: u64,
 }
 
 impl GenRequest {
@@ -596,6 +597,7 @@ impl ContinuousBatchScheduler {
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
                 vision: params.vision,
+                lora_key: compute_lora_key(&params.lora_scales),
                 lora_scales: params.lora_scales,
             });
             inbox.pending.push(PendingItem(req));
@@ -1085,7 +1087,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     seq_no: r.seq_no,
                     slot: r.slot,
                     is_interactive: r.is_interactive(),
-                    has_vision: r.vision.is_some() || !r.lora_scales.is_empty(),
+                    has_vision: r.vision.is_some(),
+                    lora_key: r.lora_key,
                     prefill_pos: r.prefill_pos,
                     prompt_ids: &r.prompt_ids,
                     pkv_wait: r.pkv.wait_leader,
@@ -1096,7 +1099,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 &mut self.backend,
                 req.seq_no,
                 slot,
-                req.vision.is_some() || !req.lora_scales.is_empty(),
+                req.vision.is_some(),
+                req.lora_key,
                 &req.prompt_ids,
                 &mut req.prefill_pos,
                 &mut req.hist,
@@ -1105,6 +1109,10 @@ impl<B: InferenceBackend> SchedRunner<B> {
             );
             if p_hit > 0 {
                 self.slot_info[slot].pos = p_hit;
+                // Re-apply slot LoRA scales in case q4_pkv_restore called q4_slot_reset.
+                if !req.lora_scales.is_empty() {
+                    self.backend.apply_slot_lora(slot, &req.lora_scales);
+                }
             }
             if let Some((lead_seq, pb)) = add_leader_snap {
                 if let Some(lead) = self.prefilling.iter_mut().find(|r| r.seq_no == lead_seq) {
@@ -1172,7 +1180,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 seq_no: r.seq_no,
                 slot: r.slot,
                 is_interactive: r.is_interactive(),
-                has_vision: false,
+                has_vision: r.vision.is_some(),
+                lora_key: r.lora_key,
                 prefill_pos: r.prefill_pos,
                 prompt_ids: &r.prompt_ids,
                 pkv_wait: r.pkv.wait_leader,
@@ -1208,6 +1217,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                         let restored = self.pkv.try_restore(
                             &mut self.backend,
                             slot,
+                            r.lora_key,
                             &r.prompt_ids,
                             &mut r.prefill_pos,
                             &mut r.hist,
@@ -1215,6 +1225,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
                         );
                         if restored > 0 {
                             self.slot_info[slot].pos = restored;
+                            if !r.lora_scales.is_empty() {
+                                self.backend.apply_slot_lora(slot, &r.lora_scales);
+                            }
                         } else {
                             self.pkv.stats.follower_fallbacks += 1;
                         }
@@ -1342,8 +1355,14 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let prev_hist_len = req.hist.len();
         req.hist.extend_from_slice(sub_ids);
         req.prefill_pos += take;
-        self.pkv
-            .after_chunk(&mut self.backend, slot, &req.prompt_ids, req.prefill_pos, &mut req.pkv);
+        self.pkv.after_chunk(
+            &mut self.backend,
+            slot,
+            req.lora_key,
+            &req.prompt_ids,
+            req.prefill_pos,
+            &mut req.pkv,
+        );
         self.slot_info[slot].pos = req.prefill_pos;
 
         if self.spec_enabled && req.hist.len() > prev_hist_len {

@@ -607,10 +607,11 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
 
-    // 1. GET /props advertises lora_supported
+    // 1. GET /props advertises lora_supported + lora_keyed prefix_kv_cache
     let (st, props) = http_get_json(addr, "/props").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(props["lora_supported"], true);
+    assert_eq!(props["prefix_kv_cache"], "lora_keyed");
 
     // 2. GET /lora-adapters returns loaded adapter with default scale 0.0
     let (st, list) = http_get_json(addr, "/lora-adapters").await;
@@ -670,6 +671,96 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
+    let backend = MockBackend::new(2, 16384, 512, KvQuant::Tq2, 1, 1, true).with_lora_adapters(
+        vec![
+            zeal_server::backend::LoraAdapterEntry {
+                id: 0,
+                path: "/models/lora-a.gguf".to_string(),
+                architecture: "qwen4exp".to_string(),
+                alpha: 32.0,
+                rank: 16,
+                n_tensors: 220,
+                scale: 0.0,
+            },
+            zeal_server::backend::LoraAdapterEntry {
+                id: 1,
+                path: "/models/lora-b.gguf".to_string(),
+                architecture: "qwen4exp".to_string(),
+                alpha: 32.0,
+                rank: 16,
+                n_tensors: 220,
+                scale: 0.0,
+            },
+        ],
+    );
+    let tok = Arc::new(MockTokenizer::default());
+    let mut pkv = PkvConfig::from_env();
+    pkv.enabled = true;
+    pkv.min_tokens = 128;
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 256,
+        prefill_chunk_busy: 64,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig::from_env(),
+        pkv,
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let nvml = Arc::new(NvmlReader::start(0, 1.0, false, false));
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml,
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    let long_prefix =
+        "AitherZeal shared system prompt block for LoRA-keyed Prefix-KV testing. ".repeat(6);
+
+    let send = |lora: Value, suffix: &str| {
+        let prompt = format!("{long_prefix}{suffix}");
+        async move {
+            let mut body = json!({
+                "model": "aitherzeal-35b",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 8,
+            });
+            if !lora.is_null() {
+                body["lora"] = lora;
+            }
+            let (st, raw) = http_post_raw(addr, "/v1/chat/completions", &[], &body).await;
+            assert_eq!(st, StatusCode::OK);
+            let resp: Value = serde_json::from_slice(&raw).unwrap();
+            resp["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+        }
+    };
+
+    // 1. Base cold -> miss (0), then base warm -> hit (>= 128)
+    assert_eq!(send(Value::Null, "turn-1").await, 0);
+    assert!(send(Value::Null, "turn-2").await >= 128);
+
+    // 2. Adapter 0 @ 1.0 cold -> MUST NOT reuse base entry (0), then warm -> HIT (>= 128)!
+    assert_eq!(send(json!([{"id": 0, "scale": 1.0}]), "turn-3").await, 0);
+    assert!(send(json!([{"id": 0, "scale": 1.0}]), "turn-4").await >= 128);
+
+    // 3. Adapter 0 @ 0.5 and Adapter 1 @ 1.0 -> MUST NOT reuse Adapter 0 @ 1.0 (both 0)
+    assert_eq!(send(json!([{"id": 0, "scale": 0.5}]), "turn-5").await, 0);
+    assert_eq!(send(json!([{"id": 1, "scale": 1.0}]), "turn-6").await, 0);
+    // 4. Second request on Adapter 1 @ 1.0 -> HIT (>= 128)!
+    assert!(send(json!([{"id": 1, "scale": 1.0}]), "turn-7").await >= 128);
 
     srv.shutdown().await;
     sched.shutdown();

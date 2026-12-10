@@ -174,11 +174,26 @@ pub type FnQ4PkvInsert = unsafe extern "C" fn(
     toks: *const i32,
     p: c_int,
 ) -> c_int;
+pub type FnQ4PkvInsertKeyed = unsafe extern "C" fn(
+    handle: *mut c_void,
+    slot: c_int,
+    toks: *const i32,
+    p: c_int,
+    lora_key: u64,
+) -> c_int;
 pub type FnQ4PkvLookup = unsafe extern "C" fn(
     handle: *mut c_void,
     toks: *const i32,
     n: c_int,
     max_p: c_int,
+    out_entry: *mut c_int,
+) -> c_int;
+pub type FnQ4PkvLookupKeyed = unsafe extern "C" fn(
+    handle: *mut c_void,
+    toks: *const i32,
+    n: c_int,
+    max_p: c_int,
+    lora_key: u64,
     out_entry: *mut c_int,
 ) -> c_int;
 pub type FnQ4PkvRestore =
@@ -672,7 +687,9 @@ pub struct AwzealLib {
     pub q4_pkv_enabled: Option<FnQ4PkvEnabled>,
     pub q4_pkv_fork: Option<FnQ4PkvFork>,
     pub q4_pkv_insert: Option<FnQ4PkvInsert>,
+    pub q4_pkv_insert_keyed: Option<FnQ4PkvInsertKeyed>,
     pub q4_pkv_lookup: Option<FnQ4PkvLookup>,
+    pub q4_pkv_lookup_keyed: Option<FnQ4PkvLookupKeyed>,
     pub q4_pkv_restore: Option<FnQ4PkvRestore>,
     pub q4_pkv_evict: Option<FnQ4PkvEvict>,
     pub q4_pkv_stats: Option<FnQ4PkvStats>,
@@ -738,6 +755,7 @@ pub struct AwzealLib {
     pub q4_lora_set_slot_scale: Option<FnQ4LoraSetSlotScale>,
     pub q4_lora_clear_slot: Option<FnQ4LoraClearSlot>,
     pub q4_lora_slot_has_active: Option<FnQ4LoraSlotHasActive>,
+    pub q4_lora_graph_ready: Option<FnQ4PkvEnabled>,
 
     // Must remain last so the shared library stays mapped while any fn pointers exist.
     _lib: Library,
@@ -846,7 +864,9 @@ impl AwzealLib {
                 q4_pkv_enabled: load_opt(&lib, b"q4_pkv_enabled\0"),
                 q4_pkv_fork: load_opt(&lib, b"q4_pkv_fork\0"),
                 q4_pkv_insert: load_opt(&lib, b"q4_pkv_insert\0"),
+                q4_pkv_insert_keyed: load_opt(&lib, b"q4_pkv_insert_keyed\0"),
                 q4_pkv_lookup: load_opt(&lib, b"q4_pkv_lookup\0"),
+                q4_pkv_lookup_keyed: load_opt(&lib, b"q4_pkv_lookup_keyed\0"),
                 q4_pkv_restore: load_opt(&lib, b"q4_pkv_restore\0"),
                 q4_pkv_evict: load_opt(&lib, b"q4_pkv_evict\0"),
                 q4_pkv_stats: load_opt(&lib, b"q4_pkv_stats\0"),
@@ -906,6 +926,7 @@ impl AwzealLib {
                 q4_lora_set_slot_scale: load_opt(&lib, b"q4_lora_set_slot_scale\0"),
                 q4_lora_clear_slot: load_opt(&lib, b"q4_lora_clear_slot\0"),
                 q4_lora_slot_has_active: load_opt(&lib, b"q4_lora_slot_has_active\0"),
+                q4_lora_graph_ready: load_opt(&lib, b"q4_lora_graph_ready\0"),
 
                 _lib: lib,
             };

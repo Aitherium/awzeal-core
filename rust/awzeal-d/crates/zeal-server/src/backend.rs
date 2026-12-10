@@ -105,6 +105,7 @@ pub struct EngineInfo {
     pub mmproj_vram_bytes: usize,
     pub mmproj_dims: Option<zeal_ffi::MmProjDims>,
     pub lora_supported: bool,
+    pub pkv_lora_keyed: bool,
     pub lora_adapters: Vec<LoraAdapterEntry>,
     pub exp_type: i32,
     pub gpu_exp_layers: usize,
@@ -524,7 +525,7 @@ pub struct MockBackend {
     slots: Vec<MockSlotState>,
     total_pages: usize,
     pkv_enabled: bool,
-    pkv_entries: Vec<Vec<i32>>,
+    pkv_entries: Vec<(u64, Vec<i32>)>,
     pkv_hits: i64,
     pkv_misses: i64,
     pkv_inserts: i64,
@@ -561,6 +562,7 @@ impl MockBackend {
             mmproj_vram_bytes: 0,
             mmproj_dims: None,
             lora_supported: true,
+            pkv_lora_keyed: pkv_enabled,
             lora_adapters: Vec::new(),
             exp_type: 12,
             gpu_exp_layers: 40,
@@ -652,14 +654,19 @@ impl PrefixKvOps for MockBackend {
         self.pkv_enabled
     }
 
-    fn pkv_lookup(&self, ids: &[i32], max_p: usize) -> Option<(usize, i32)> {
+    fn pkv_lora_keyed(&self) -> bool {
+        self.pkv_enabled
+    }
+
+    fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
         if !self.pkv_enabled {
             return None;
         }
         let mut best: Option<(usize, i32)> = None;
-        for (idx, ent) in self.pkv_entries.iter().enumerate() {
+        for (idx, (lk, ent)) in self.pkv_entries.iter().enumerate() {
             let p = ent.len();
-            if p <= max_p
+            if *lk == lora_key
+                && p <= max_p
                 && p <= ids.len()
                 && ids[..p] == ent[..]
                 && best.map(|(bp, _)| p > bp).unwrap_or(true)
@@ -671,7 +678,7 @@ impl PrefixKvOps for MockBackend {
     }
 
     fn pkv_restore(&mut self, entry_id: i32, slot: usize) -> i32 {
-        let Some(ent) = self.pkv_entries.get(entry_id as usize) else {
+        let Some((_, ent)) = self.pkv_entries.get(entry_id as usize) else {
             self.pkv_misses += 1;
             return 0;
         };
@@ -685,18 +692,22 @@ impl PrefixKvOps for MockBackend {
         p as i32
     }
 
-    fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize) -> i32 {
+    fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
         if !self.pkv_enabled || p == 0 || p > ids.len() {
             return -1;
         }
         let slice = ids[..p].to_vec();
-        if let Some(pos) = self.pkv_entries.iter().position(|e| e == &slice) {
+        if let Some(pos) = self
+            .pkv_entries
+            .iter()
+            .position(|(lk, e)| *lk == lora_key && e == &slice)
+        {
             return pos as i32;
         }
         if self.pkv_entries.len() >= 8 {
             self.pkv_entries.remove(0);
         }
-        self.pkv_entries.push(slice);
+        self.pkv_entries.push((lora_key, slice));
         self.pkv_inserts += 1;
         (self.pkv_entries.len() - 1) as i32
     }

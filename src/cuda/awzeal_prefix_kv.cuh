@@ -52,7 +52,8 @@ struct PKVEntry {
     int       used;
     int       P;            /* prefix length in tokens (multiple of 64) */
     int       n_pages;      /* P / 64 */
-    uint64_t  hash;         /* chained block hash of tokens [0, P) */
+    uint64_t  hash;         /* chained block hash of (lora_key, tokens[0..P)) */
+    uint64_t  lora_key;     /* 0 = base model; non-zero = canonical active-LoRA fingerprint */
     uint64_t  lru;
     int32_t  *toks;         /* host copy [P] for collision-proof verification */
     int32_t  *pages;        /* host [n_pages] physical page ids (each holds one ref) */
@@ -268,6 +269,29 @@ static inline uint64_t pkv_hash_block(uint64_t prev, const int32_t *t) {
     return h;
 }
 
+/* Canonical 64-bit key for a slot's active LoRA adapter scales (0 = base / no active LoRA).
+ * Matches Rust `compute_lora_key` in zeal-server/src/prefix_kv.rs. */
+static inline uint64_t pkv_compute_slot_lora_key(const Q4Engine *e, int slot) {
+    const Q4LoraState *ls = e ? q4_lora_of(e) : NULL;
+    if (!ls || slot < 0 || slot >= Q4_LORA_MAX_SLOTS) return 0ull;
+    uint64_t h = 0xcbf29ce484222325ull;
+    int any = 0;
+    for (int a = 0; a < Q4_LORA_MAX_ADAPTERS; a++) {
+        float s = ls->h_slot_scales[slot][a];
+        if (fabsf(s) <= 1e-8f) continue;
+        int64_t q = (int64_t)llround((double)s * 10000.0);
+        if (q == 0) continue;
+        any = 1;
+        h = pkv_mix(h, ((uint64_t)(uint32_t)a << 32) | (uint64_t)(uint32_t)(int32_t)q);
+    }
+    if (!any) return 0ull;
+    return (h == 0ull) ? 1ull : h;
+}
+
+static inline uint64_t pkv_seed_hash(uint64_t lora_key) {
+    return (lora_key == 0ull) ? 0ull : pkv_mix(0x4C6F5241504B5601ull, lora_key);
+}
+
 static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
     if (!en->used) return;
     for (int i = 0; i < en->n_pages; i++) pkv_release_page(e, en->pages[i]);
@@ -290,6 +314,12 @@ int q4_pkv_fork(void *handle, int src_slot, int dst_slot, int P) {
     if (src_slot < 0 || src_slot >= e->n_slots || dst_slot < 0 || dst_slot >= e->n_slots || src_slot == dst_slot) return -4;
     if (P <= 0 || ((P + Q4_PAGE_SIZE - 1) / Q4_PAGE_SIZE) > e->slot_pages[src_slot]) return -5;
     q4_slot_reset(handle, dst_slot);   /* refcount-aware; zeroes dst state */
+    if (const Q4LoraState *ls = q4_lora_of(e)) {
+        for (int a = 0; a < Q4_LORA_MAX_ADAPTERS; a++) {
+            float sc = ls->h_slot_scales[src_slot][a];
+            if (sc != 0.0f) q4_lora_set_slot_scale_internal(e, dst_slot, a, sc);
+        }
+    }
     const int32_t *srow = e->h_page_table + (size_t)src_slot * e->max_lpages;
     int rc = pkv_map_prefix(e, srow, P, dst_slot);
     if (rc < 0) return rc;
@@ -300,20 +330,21 @@ int q4_pkv_fork(void *handle, int src_slot, int dst_slot, int P) {
     return rc;
 }
 
-/* Insert a detached prefix entry from `slot`, whose cursor must be exactly at P (P % 64 == 0) and whose
- * first P tokens are toks[0..P). Returns entry id (>=0) or <0. Re-inserting an identical prefix is a no-op. */
-int q4_pkv_insert(void *handle, int slot, const int32_t *toks, int P) {
+/* Insert a detached prefix entry from `slot` tagged with `lora_key` (0 = base, non-zero = LoRA fingerprint).
+ * Slot's cursor must be at P (P % 64 == 0) with first P tokens toks[0..P). Returns entry id (>=0) or <0. */
+int q4_pkv_insert_keyed(void *handle, int slot, const int32_t *toks, int P, uint64_t lora_key) {
     Q4Engine *e = (Q4Engine *)handle;
     PKVState *s = pkv_of(e);
     if (!s) return -1;
     if (s->max_entries <= 0) return -6;
     if (slot < 0 || slot >= e->n_slots) return -4;
     if (P <= 0 || (P % Q4_PAGE_SIZE) != 0 || P / Q4_PAGE_SIZE > e->slot_pages[slot]) return -5;
-    uint64_t h = 0;
+    uint64_t h = pkv_seed_hash(lora_key);
     for (int b = 0; b < P / PKV_BLOCK; b++) h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
     for (int i = 0; i < s->max_entries; i++) {
         PKVEntry *en = &s->ent[i];
-        if (en->used && en->P == P && en->hash == h && !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+        if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
+            !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
             en->lru = ++s->tick;
             return i;
         }
@@ -339,26 +370,32 @@ int q4_pkv_insert(void *handle, int slot, const int32_t *toks, int P) {
     en->d_state = d;
     pkv_state_xfer(e, 1, slot, -1, d);
     q4_df2_pkv_save_hook(e, victim, slot);
-    en->P = P; en->hash = h; en->used = 1; en->lru = ++s->tick;
+    en->P = P; en->hash = h; en->lora_key = lora_key; en->used = 1; en->lru = ++s->tick;
     s->n_inserts++;
     return victim;
 }
 
-/* Longest cached page-aligned prefix of toks[0..n) with P <= max_P. Returns P (0 = miss), *out_entry = id. */
-int q4_pkv_lookup(void *handle, const int32_t *toks, int n, int max_P, int *out_entry) {
+/* Legacy ABI wrapper: derives lora_key from the slot's active LoRA scales (0 when no LoRA active). */
+int q4_pkv_insert(void *handle, int slot, const int32_t *toks, int P) {
+    return q4_pkv_insert_keyed(handle, slot, toks, P, pkv_compute_slot_lora_key((const Q4Engine *)handle, slot));
+}
+
+/* Longest cached page-aligned prefix of toks[0..n) matching `lora_key` with P <= max_P. Returns P (0 = miss). */
+int q4_pkv_lookup_keyed(void *handle, const int32_t *toks, int n, int max_P, uint64_t lora_key, int *out_entry) {
     Q4Engine *e = (Q4Engine *)handle;
     PKVState *s = pkv_of(e);
     if (out_entry) *out_entry = -1;
     if (!s) return -1;
     if (max_P > n) max_P = n;
     int best_P = 0, best_i = -1;
-    uint64_t h = 0;
+    uint64_t h = pkv_seed_hash(lora_key);
     for (int b = 0; (b + 1) * PKV_BLOCK <= max_P; b++) {
         h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
         const int P = (b + 1) * PKV_BLOCK;
         for (int i = 0; i < s->max_entries; i++) {
             PKVEntry *en = &s->ent[i];
-            if (en->used && en->P == P && en->hash == h && !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+            if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
+                !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
                 best_P = P; best_i = i;
             }
         }
@@ -368,7 +405,13 @@ int q4_pkv_lookup(void *handle, const int32_t *toks, int n, int max_P, int *out_
     return best_P;
 }
 
-/* Restore entry into dst slot (reset first): shared prefix pages + recurrent snapshot. Returns P or <0. */
+/* Legacy ABI wrapper: looks up base-model (lora_key == 0) prefix entries. */
+int q4_pkv_lookup(void *handle, const int32_t *toks, int n, int max_P, int *out_entry) {
+    return q4_pkv_lookup_keyed(handle, toks, n, max_P, 0ull, out_entry);
+}
+
+/* Restore entry into dst slot (reset first): shared prefix pages + recurrent snapshot. Returns P or <0.
+ * If dst_slot already has active LoRA scales matching en->lora_key (non-zero), preserve them across reset. */
 int q4_pkv_restore(void *handle, int entry, int dst_slot) {
     Q4Engine *e = (Q4Engine *)handle;
     PKVState *s = pkv_of(e);
@@ -376,7 +419,22 @@ int q4_pkv_restore(void *handle, int entry, int dst_slot) {
     if (entry < 0 || entry >= s->max_entries || !s->ent[entry].used) return -9;
     if (dst_slot < 0 || dst_slot >= e->n_slots) return -4;
     PKVEntry *en = &s->ent[entry];
+    int preserve_lora = 0;
+    float saved_scales[Q4_LORA_MAX_ADAPTERS];
+    if (en->lora_key != 0ull && pkv_compute_slot_lora_key(e, dst_slot) == en->lora_key) {
+        if (const Q4LoraState *ls = q4_lora_of(e)) {
+            memcpy(saved_scales, ls->h_slot_scales[dst_slot], sizeof(saved_scales));
+            preserve_lora = 1;
+        }
+    }
     q4_slot_reset(handle, dst_slot);
+    if (preserve_lora) {
+        for (int a = 0; a < Q4_LORA_MAX_ADAPTERS; a++) {
+            if (saved_scales[a] != 0.0f) {
+                q4_lora_set_slot_scale_internal(e, dst_slot, a, saved_scales[a]);
+            }
+        }
+    }
     int rc = pkv_map_prefix(e, en->pages, en->P, dst_slot);
     if (rc < 0) return rc;
     pkv_state_xfer(e, 2, -1, dst_slot, en->d_state);
