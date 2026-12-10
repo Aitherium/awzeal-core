@@ -63,16 +63,97 @@ fn to_ffi_sampling(p: &SamplingParams) -> FfiSamplingParams {
 /// Thread-safe wrapper around `zeal_ffi::Qwen4Tokenizer` for async HTTP prompt formatting & encoding.
 pub struct RealTokenizer {
     inner: Arc<Qwen4Tokenizer>,
+    is_deepseek4: bool,
 }
 
 impl RealTokenizer {
     pub fn new(inner: Arc<Qwen4Tokenizer>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            is_deepseek4: false,
+        }
+    }
+
+    pub fn new_with_arch(inner: Arc<Qwen4Tokenizer>, is_deepseek4: bool) -> Self {
+        Self {
+            inner,
+            is_deepseek4,
+        }
     }
 
     pub fn inner(&self) -> &Arc<Qwen4Tokenizer> {
         &self.inner
     }
+}
+
+fn dsv4_content_text(c: &Option<Value>) -> String {
+    match c {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn format_deepseek_v4_messages(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    tools: Option<&[Value]>,
+) -> String {
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    let mut sys_parts: Vec<String> = Vec::new();
+    for m in messages {
+        if m.role.eq_ignore_ascii_case("system") {
+            let txt = dsv4_content_text(&m.content);
+            if !txt.is_empty() {
+                sys_parts.push(txt);
+            }
+        }
+    }
+    if let Some(tlist) = tools.filter(|t| !t.is_empty()) {
+        if let Ok(tj) = serde_json::to_string(tlist) {
+            sys_parts.push(format!("Available tools (JSON schema):\n{tj}"));
+        }
+    }
+    if !sys_parts.is_empty() {
+        out.push_str(&sys_parts.join("\n\n"));
+        out.push_str("\n\n");
+    }
+    for m in messages {
+        let role = m.role.to_ascii_lowercase();
+        let txt = dsv4_content_text(&m.content);
+        match role.as_str() {
+            "system" => {}
+            "user" => {
+                out.push_str("<｜User｜>");
+                out.push_str(&txt);
+            }
+            "tool" => {
+                out.push_str("<｜User｜><tool_response>\n");
+                out.push_str(&txt);
+                out.push_str("\n</tool_response>");
+            }
+            "assistant" => {
+                out.push_str("<｜Assistant｜>");
+                out.push_str(&txt);
+                out.push_str("<｜end▁of▁sentence｜>");
+            }
+            _ => {
+                out.push_str("<｜User｜>");
+                out.push_str(&txt);
+            }
+        }
+    }
+    if enable_thinking {
+        out.push_str("<｜Assistant｜><think>\n");
+    } else {
+        out.push_str("<｜Assistant｜><think>\n</think>");
+    }
+    out
 }
 
 impl PromptTokenizer for RealTokenizer {
@@ -87,6 +168,9 @@ impl PromptTokenizer for RealTokenizer {
             let cm: ChatMessage = serde_json::from_value(m.clone())
                 .map_err(|e| format!("invalid chat message object: {e}"))?;
             parsed.push(cm);
+        }
+        if self.is_deepseek4 {
+            return Ok(format_deepseek_v4_messages(&parsed, enable_thinking, tools));
         }
         format_qwen4_messages(&parsed, enable_thinking, tools, false).map_err(|e| e.to_string())
     }
@@ -192,8 +276,18 @@ impl RealQwen4Backend {
             stop_ids.insert(id);
         }
 
+        let arch_str = engine
+            .gguf()
+            .get_str("general.architecture")
+            .unwrap_or("qwen4exp");
+        let is_deepseek4 = arch_str.starts_with("deepseek4");
+        let engine_label = if is_deepseek4 {
+            "awzeal-deepseek-v4"
+        } else {
+            "awzeal-qwen4-v2"
+        };
         let info = EngineInfo {
-            engine_name: "awzeal-qwen4-v2".to_string(),
+            engine_name: engine_label.to_string(),
             gguf_path: cli.gguf.clone(),
             gguf_basename,
             gguf_bytes,
@@ -262,7 +356,10 @@ impl RealQwen4Backend {
             idiom_bank,
         };
 
-        Ok((backend, Arc::new(RealTokenizer::new(tok_arc))))
+        Ok((
+            backend,
+            Arc::new(RealTokenizer::new_with_arch(tok_arc, is_deepseek4)),
+        ))
     }
 }
 
