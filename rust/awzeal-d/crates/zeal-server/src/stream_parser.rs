@@ -62,7 +62,37 @@ fn parse_single_tool_block(inner: &str) -> Option<ParsedToolCall> {
         }
     }
 
-    // 2. Qwen XML-style format: <function=name><parameter=k>val</parameter></function>
+    // 2. Bracketed format: [tool_name]\n{"arg": ...} (emitted occasionally by Qwen4 with enable_thinking=false)
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close_br) = rest.find(']') {
+            let fn_name = rest[..close_br].trim();
+            let valid_name = !fn_name.is_empty()
+                && fn_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+            if valid_name {
+                let after = rest[close_br + 1..].trim();
+                let args_val = if after.is_empty() {
+                    Some(Value::Object(Map::new()))
+                } else {
+                    serde_json::from_str::<Value>(after).ok().filter(|v| v.is_object())
+                };
+                if let Some(av) = args_val {
+                    let args_str = serde_json::to_string(&av).unwrap_or_else(|_| "{}".to_string());
+                    return Some(ParsedToolCall {
+                        id: new_call_id(),
+                        kind: "function".to_string(),
+                        function: ParsedToolFunction {
+                            name: fn_name.to_string(),
+                            arguments: args_str,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Qwen XML-style format: <function=name><parameter=k>val</parameter></function>
     if let Some(fn_pos) = trimmed.find("<function=") {
         let rest = &trimmed[fn_pos + "<function=".len()..];
         let name_end = rest.find('>')?;
@@ -187,6 +217,42 @@ pub fn extract_reasoning_and_tool_calls(
             }
             out2.push_str(cur2);
             out = out2;
+        }
+
+        // Also support bare `[tool_name]\n{json}\n</tool_call>` blocks when `<tool_call>` opener was dropped
+        if tool_calls.is_empty() && out.contains('[') && find_ascii_ci(&out, "</tool_call>").is_some() {
+            let mut out3 = String::with_capacity(out.len());
+            let mut cur3: &str = &out;
+            while let Some(close_idx) = find_ascii_ci(cur3, "</tool_call>") {
+                let prefix = &cur3[..close_idx];
+                let mut matched = false;
+                if let Some(open_br) = prefix.rfind('[') {
+                    let cand = &prefix[open_br..];
+                    if let Some(tc) = parse_single_tool_block(cand) {
+                        out3.push_str(&prefix[..open_br]);
+                        tool_calls.push(tc);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    out3.push_str(&cur3[..close_idx + "</tool_call>".len()]);
+                }
+                cur3 = &cur3[close_idx + "</tool_call>".len()..];
+            }
+            out3.push_str(cur3);
+            out = out3;
+        }
+
+        // Strip any orphaned closing `</tool_call>` tag when tool calls were extracted
+        if !tool_calls.is_empty() && find_ascii_ci(&out, "</tool_call>").is_some() {
+            let mut stripped = String::with_capacity(out.len());
+            let mut c = out.as_str();
+            while let Some(pos) = find_ascii_ci(c, "</tool_call>") {
+                stripped.push_str(&c[..pos]);
+                c = &c[pos + "</tool_call>".len()..];
+            }
+            stripped.push_str(c);
+            out = stripped;
         }
         cleaned = out;
     }
@@ -360,6 +426,49 @@ impl StreamDeltaParser {
                 continue;
             }
 
+            // Hold back `[tool_name]\n{json}\n</tool_call>` when `parse_tools` is active
+            if self.parse_tools {
+                if let Some(br_pos) = self.buf.find('[') {
+                    let after_br = &self.buf[br_pos + 1..];
+                    let looks_like_tc = match after_br.find(']') {
+                        None => after_br.len() <= 64
+                            && after_br
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'),
+                        Some(cb) => {
+                            let fname = after_br[..cb].trim();
+                            let valid_name = !fname.is_empty()
+                                && fname
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+                            let tail = after_br[cb + 1..].trim_start();
+                            valid_name && (tail.is_empty() || tail.starts_with('{'))
+                        }
+                    };
+                    if looks_like_tc && (self.buf.len() - br_pos) < 4096 {
+                        if br_pos > 0 {
+                            let safe = self.buf[..br_pos].to_string();
+                            if self.emitted_content || !safe.trim().is_empty() {
+                                self.emitted_content = true;
+                                events.push(ParsedDelta::Content(safe));
+                            }
+                            self.buf = self.buf[br_pos..].to_string();
+                        }
+                        if let Some(end_pos) = find_ascii_ci(&self.buf, "</tool_call>") {
+                            let cand = self.buf[..end_pos].to_string();
+                            let rest = self.buf[end_pos + "</tool_call>".len()..].to_string();
+                            if let Some(tc) = parse_single_tool_block(&cand) {
+                                self.buf = rest;
+                                self.emitted_tool_calls += 1;
+                                events.push(ParsedDelta::ToolCall(tc));
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
             // Hold back up to OPEN_GUARD bytes if a partial '<...' tag might be starting.
             if self.buf.contains('<') {
                 let split = Self::safe_split_before(&self.buf, Self::OPEN_GUARD);
@@ -481,5 +590,44 @@ mod tests {
         assert_eq!(content, "Hello ");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "ping");
+    }
+
+    #[test]
+    fn extracts_bracketed_tool_call_with_missing_open_tag() {
+        let raw = "I'll look into that now.\n\n[transfer_to_identity]\n{\"next_intent\": \"billing\"}\n</tool_call>";
+        let (content, reasoning, calls) = extract_reasoning_and_tool_calls(raw, true);
+        assert_eq!(reasoning, "");
+        assert_eq!(content, "I'll look into that now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "transfer_to_identity");
+        assert_eq!(calls[0].function.arguments, "{\"next_intent\":\"billing\"}");
+    }
+
+    #[test]
+    fn streaming_parser_extracts_bracketed_tool_call_cleanly() {
+        let mut p = StreamDeltaParser::new(true, false);
+        let input = "Sure —\n[transfer_to_identity]\n{\"next_intent\": \"billing\"}\n</tool_call>";
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in input.chars() {
+            for ev in p.feed(&ch.to_string()) {
+                match ev {
+                    ParsedDelta::Content(s) => content.push_str(&s),
+                    ParsedDelta::ToolCall(tc) => calls.push(tc),
+                    ParsedDelta::Reasoning(_) => {}
+                }
+            }
+        }
+        for ev in p.finalize() {
+            match ev {
+                ParsedDelta::Content(s) => content.push_str(&s),
+                ParsedDelta::ToolCall(tc) => calls.push(tc),
+                ParsedDelta::Reasoning(_) => {}
+            }
+        }
+        assert_eq!(content.trim(), "Sure —");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "transfer_to_identity");
+        assert_eq!(calls[0].function.arguments, "{\"next_intent\":\"billing\"}");
     }
 }
