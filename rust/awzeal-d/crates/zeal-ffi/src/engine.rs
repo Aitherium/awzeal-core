@@ -12,7 +12,6 @@ use crate::error::{Result, ZealError};
 use crate::ffi::{
     to_cstring, AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheLib, SamDrafter,
     SpecEngineStats, DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH,
-    Q4_VOCAB_SIZE,
 };
 use crate::gguf::{GgufFile, SafeTensorsFile};
 use crate::ple::{
@@ -177,6 +176,7 @@ pub struct Qwen4Engine {
     max_pages: usize,
     kv_quant: KvQuant,
     kv_bytes_per_page: usize,
+    n_layers: usize,
     n_experts: i32,
     exp_type: u32,
     gpu_weight_bytes: usize,
@@ -197,23 +197,50 @@ impl Qwen4Engine {
     pub fn load(cfg: EngineConfig) -> Result<Self> {
         let t0 = Instant::now();
         let gguf = GgufFile::open(&cfg.gguf_path)?;
-        let arch = gguf.get_str("general.architecture").unwrap_or("");
-        if arch != "qwen4exp" {
+        let arch = gguf.get_str("general.architecture").unwrap_or("").to_string();
+        let is_dsv4 = arch == "deepseek4" || arch == "deepseek41";
+        if arch != "qwen4exp" && !is_dsv4 {
             return Err(ZealError::InvalidGguf(format!(
-                "expected general.architecture == \"qwen4exp\", got {arch:?}"
+                "unsupported general.architecture {arch:?}; expected \"qwen4exp\", \"deepseek4\", or \"deepseek41\""
             )));
         }
 
         let tokenizer = Arc::new(Qwen4Tokenizer::from_gguf(&gguf)?);
-        let ple_hasher = PleHasher::from_gguf(&gguf)?;
-        let lib = AwzealLib::load(&cfg.lib_path)?;
+        let ple_hasher = if is_dsv4 {
+            PleHasher::empty()
+        } else {
+            PleHasher::from_gguf(&gguf)?
+        };
 
-        let ple_tensor = gguf
-            .tensor("per_layer_token_embd.weight")
-            .ok_or_else(|| ZealError::MissingTensor("per_layer_token_embd.weight".into()))?
-            .clone();
-        let ple_file_off = gguf.tensor_file_offset(&ple_tensor);
-        let ple_nbytes = ple_tensor.nbytes as u64;
+        // Auto-select libawzeal_deepseek_v4*.so when loading deepseek4/41 with the default qwen4 lib path.
+        let resolved_lib_path = if is_dsv4
+            && cfg.lib_path.file_name().and_then(|s| s.to_str()).unwrap_or("").contains("qwen4")
+        {
+            let dir = cfg.lib_path.parent().unwrap_or_else(|| Path::new("/opt/awzeal/out-bonsai"));
+            let cands = [
+                dir.join("libawzeal_deepseek_v4_sm121.so"),
+                dir.join("libawzeal_deepseek_v4.so"),
+            ];
+            cands
+                .into_iter()
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| cfg.lib_path.clone())
+        } else {
+            cfg.lib_path.clone()
+        };
+        let lib = AwzealLib::load(&resolved_lib_path)?;
+
+        let ple_info = if is_dsv4 {
+            None
+        } else {
+            let ple_tensor = gguf
+                .tensor("per_layer_token_embd.weight")
+                .ok_or_else(|| ZealError::MissingTensor("per_layer_token_embd.weight".into()))?
+                .clone();
+            let ple_file_off = gguf.tensor_file_offset(&ple_tensor);
+            let ple_nbytes = ple_tensor.nbytes as u64;
+            Some((ple_file_off, ple_tensor.nbytes, ple_nbytes))
+        };
 
         let (free_b, total_b) = lib.vram_info();
         let gpu_vram_gib = if total_b > 0 {
@@ -227,7 +254,7 @@ impl Qwen4Engine {
             cfg.laptop_8gb,
             None,
             gpu_vram_gib,
-            ple_nbytes,
+            ple_info.map(|(_, _, nb)| nb).unwrap_or(0),
         );
 
         let mut kv_quant = cfg.kv_quant;
@@ -260,7 +287,11 @@ impl Qwen4Engine {
             .map(|t| t.ggml_type)
             .unwrap_or(12);
 
-        let mut bytes_per_page = kv_quant.page_bytes();
+        let mut bytes_per_page = if is_dsv4 {
+            64 * 1024
+        } else {
+            kv_quant.page_bytes()
+        };
         let mut state_overhead: usize =
             (n_slots + 1) * (66 * 1024 * 1024) + (110 * 1024 * 1024);
         if lib.q4_pkv_enabled.is_some() && cfg.pkv_reserve_entries > 0 {
@@ -313,14 +344,17 @@ impl Qwen4Engine {
         };
         let effective_max_ctx = max_ctx.min(desired_pages * 64);
 
+        let eps_key = format!("{arch}.attention.layer_norm_rms_epsilon");
         let eps = gguf
-            .get_f32("qwen4exp.attention.layer_norm_rms_epsilon")
-            .ok_or_else(|| {
-                ZealError::MissingMetadata("qwen4exp.attention.layer_norm_rms_epsilon".into())
-            })?;
+            .get_f32(&eps_key)
+            .ok_or_else(|| ZealError::MissingMetadata(eps_key))?;
+        let rope_key = format!("{arch}.rope.freq_base");
         let rope_base = gguf
-            .get_f32("qwen4exp.rope.freq_base")
-            .ok_or_else(|| ZealError::MissingMetadata("qwen4exp.rope.freq_base".into()))?;
+            .get_f32(&rope_key)
+            .ok_or_else(|| ZealError::MissingMetadata(rope_key))?;
+        let n_layers = gguf
+            .get_u64(&format!("{arch}.block_count"))
+            .unwrap_or(if is_dsv4 { 43 } else { 40 }) as usize;
 
         let handle = unsafe {
             (lib.q4_create_v2)(
@@ -338,12 +372,100 @@ impl Qwen4Engine {
             });
         }
 
+        // Configure DeepSeek-V4 / V4.1 hyperparameters from GGUF metadata before tensor upload.
+        if is_dsv4 {
+            if let Some(f_cfg) = lib.dsv4_configure {
+                let n_embd = gguf.get_u64(&format!("{arch}.embedding_length")).unwrap_or(4096) as c_int;
+                let n_vocab = tokenizer.vocab_size() as c_int;
+                let n_head = gguf.get_u64(&format!("{arch}.attention.head_count")).unwrap_or(64) as c_int;
+                let n_head_dim = gguf.get_u64(&format!("{arch}.attention.key_length")).unwrap_or(512) as c_int;
+                let n_rot = gguf.get_u64(&format!("{arch}.rope.dimension_count")).unwrap_or(64) as c_int;
+                let q_lora_rank = gguf.get_u64(&format!("{arch}.attention.q_lora_rank")).unwrap_or(1024) as c_int;
+                let o_groups = gguf.get_u64(&format!("{arch}.attention.output_group_count")).unwrap_or(8) as c_int;
+                let o_lora_rank = gguf.get_u64(&format!("{arch}.attention.output_lora_rank")).unwrap_or(1024) as c_int;
+                let n_swa = gguf.get_u64(&format!("{arch}.attention.sliding_window")).unwrap_or(128) as c_int;
+                let n_exp = gguf.get_u64(&format!("{arch}.expert_count")).unwrap_or(256) as c_int;
+                let n_exp_used = gguf.get_u64(&format!("{arch}.expert_used_count")).unwrap_or(6) as c_int;
+                let n_ff_exp = gguf.get_u64(&format!("{arch}.expert_feed_forward_length")).unwrap_or(2048) as c_int;
+                let n_exp_sh = gguf.get_u64(&format!("{arch}.expert_shared_count")).unwrap_or(1) as c_int;
+                let exp_w_scale = gguf.get_f32(&format!("{arch}.expert_weights_scale")).unwrap_or(1.5);
+                let exp_w_norm = gguf.get_u64(&format!("{arch}.expert_weights_norm")).unwrap_or(1) as c_int;
+                let hc_mult = gguf.get_u64(&format!("{arch}.hyper_connection.count")).unwrap_or(4) as c_int;
+                let hc_sinkhorn = gguf.get_u64(&format!("{arch}.hyper_connection.sinkhorn_iterations")).unwrap_or(20) as c_int;
+                let hc_eps = gguf.get_f32(&format!("{arch}.hyper_connection.epsilon")).unwrap_or(1e-6);
+                let hash_layers = gguf.get_u64(&format!("{arch}.hash_layer_count")).unwrap_or(3) as c_int;
+                let comp_rope_base = gguf.get_f32(&format!("{arch}.attention.compress_rope_freq_base")).unwrap_or(160_000.0);
+                let yarn_factor = gguf.get_f32(&format!("{arch}.rope.scaling.factor")).unwrap_or(16.0);
+                let yarn_orig_ctx = gguf.get_u64(&format!("{arch}.rope.scaling.original_context_length")).unwrap_or(65_536) as c_int;
+                let yarn_beta_fast = gguf.get_f32(&format!("{arch}.rope.scaling.yarn_beta_fast")).unwrap_or(32.0);
+                let yarn_beta_slow = gguf.get_f32(&format!("{arch}.rope.scaling.yarn_beta_slow")).unwrap_or(1.0);
+                let idx_n_head = gguf.get_u64(&format!("{arch}.attention.indexer.head_count")).unwrap_or(64) as c_int;
+                let idx_hdim = gguf.get_u64(&format!("{arch}.attention.indexer.key_length")).unwrap_or(128) as c_int;
+                let idx_topk = gguf.get_u64(&format!("{arch}.attention.indexer.top_k")).unwrap_or(512) as c_int;
+                let is_v41 = if arch == "deepseek41" { 1 } else { 0 };
+                unsafe {
+                    f_cfg(
+                        handle,
+                        n_layers as c_int,
+                        n_embd,
+                        n_vocab,
+                        n_head,
+                        n_head_dim,
+                        n_rot,
+                        q_lora_rank,
+                        o_groups,
+                        o_lora_rank,
+                        n_swa,
+                        n_exp,
+                        n_exp_used,
+                        n_ff_exp,
+                        n_exp_sh,
+                        exp_w_scale,
+                        exp_w_norm,
+                        hc_mult,
+                        hc_sinkhorn,
+                        hc_eps,
+                        hash_layers,
+                        comp_rope_base,
+                        yarn_factor,
+                        yarn_orig_ctx,
+                        yarn_beta_fast,
+                        yarn_beta_slow,
+                        idx_n_head,
+                        idx_hdim,
+                        idx_topk,
+                        is_v41,
+                    );
+                }
+            }
+            if let Some(f_arr) = lib.dsv4_set_layer_arrays {
+                let ratios = gguf.get_i32_vec(&format!("{arch}.attention.compress_ratios"));
+                let clamp_exp = gguf.get_f32_vec(&format!("{arch}.swiglu_clamp_exp"));
+                let clamp_sh = gguf
+                    .get_f32_vec(&format!("{arch}.swiglu_clamp_shexp"))
+                    .or_else(|| clamp_exp.clone());
+                let cnt = n_layers.min(
+                    ratios.as_ref().map(|v| v.len()).unwrap_or(n_layers),
+                );
+                unsafe {
+                    f_arr(
+                        handle,
+                        ratios.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+                        clamp_exp.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+                        clamp_sh.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+                        cnt as c_int,
+                    );
+                }
+            }
+        }
+
         // Cross-check engine's KV page byte count.
         if let Some(f_pb) = lib.q4_kv_page_bytes {
             let pb = unsafe { f_pb(handle) };
             if pb != bytes_per_page && pb > 0 {
-                if std::env::var("AWZEAL_ALLOW_SLICE_KV").ok().as_deref() == Some("1")
-                    && bytes_per_page.is_multiple_of(pb)
+                if is_dsv4
+                    || (std::env::var("AWZEAL_ALLOW_SLICE_KV").ok().as_deref() == Some("1")
+                        && bytes_per_page.is_multiple_of(pb))
                 {
                     bytes_per_page = pb;
                 } else {
@@ -380,35 +502,39 @@ impl Qwen4Engine {
             )));
         }
 
-        // Attach PLE table (0 B VRAM).
-        let ple_lib = cfg
-            .ple_cache_lib_path
-            .as_ref()
-            .filter(|p| p.is_file())
-            .and_then(|p| PleCacheLib::load(p).ok());
+        // Attach PLE table (0 B VRAM) for qwen4exp; Empty for deepseek4/41.
+        let ple_table = if let Some((ple_file_off, ple_tensor_nbytes, ple_nbytes)) = ple_info {
+            let ple_lib = cfg
+                .ple_cache_lib_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .and_then(|p| PleCacheLib::load(p).ok());
 
-        let ple_table = match prof.ple_mode {
-            PleMode::Ram => PleTable::load_ram(&cfg.gguf_path, ple_file_off, ple_tensor.nbytes)?,
-            PleMode::SsdLru => {
-                let pl = ple_lib.ok_or_else(|| {
-                    ZealError::Library(
-                        "ple_mode=ssd-lru requires libawzeal_ple_cache.so".into(),
-                    )
-                })?;
-                PleTable::open_ssd_lru(
-                    pl,
-                    gguf.raw_fd(),
-                    ple_file_off,
-                    ple_nbytes,
-                    DEFAULT_PLE_ROW_BYTES,
-                    prof.ple_cache_mb,
-                    (n_slots * 2).max(32) as u32,
-                    65_536,
-                )?
+            match prof.ple_mode {
+                PleMode::Ram => PleTable::load_ram(&cfg.gguf_path, ple_file_off, ple_tensor_nbytes)?,
+                PleMode::SsdLru => {
+                    let pl = ple_lib.ok_or_else(|| {
+                        ZealError::Library(
+                            "ple_mode=ssd-lru requires libawzeal_ple_cache.so".into(),
+                        )
+                    })?;
+                    PleTable::open_ssd_lru(
+                        pl,
+                        gguf.raw_fd(),
+                        ple_file_off,
+                        ple_nbytes,
+                        DEFAULT_PLE_ROW_BYTES,
+                        prof.ple_cache_mb,
+                        (n_slots * 2).max(32) as u32,
+                        65_536,
+                    )?
+                }
+                PleMode::Mmap | PleMode::Auto => {
+                    PleTable::open_mmap(ple_lib, gguf.raw_fd(), ple_file_off, ple_nbytes)?
+                }
             }
-            PleMode::Mmap | PleMode::Auto => {
-                PleTable::open_mmap(ple_lib, gguf.raw_fd(), ple_file_off, ple_nbytes)?
-            }
+        } else {
+            PleTable::Empty
         };
 
         // Upload globals and 40 transformer layers sequentially via pread.
@@ -494,6 +620,7 @@ impl Qwen4Engine {
             max_pages: desired_pages,
             kv_quant,
             kv_bytes_per_page: bytes_per_page,
+            n_layers,
             n_experts,
             exp_type,
             gpu_weight_bytes,
@@ -593,6 +720,14 @@ impl Qwen4Engine {
 
     pub fn gpu_weight_bytes(&self) -> usize {
         self.gpu_weight_bytes
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
     }
 
     pub fn graph_captured(&self) -> bool {
@@ -797,13 +932,14 @@ impl Qwen4Engine {
                 "buffer too small for batch_decode".into(),
             ));
         }
+        let vsz = self.vocab_size();
         let logits_ptr = match out_logits_opt {
             Some(buf) => {
-                if buf.len() < b * Q4_VOCAB_SIZE {
+                if buf.len() < b * vsz {
                     return Err(ZealError::InvalidArgument(format!(
                         "out_logits_opt len {} < {}",
                         buf.len(),
-                        b * Q4_VOCAB_SIZE
+                        b * vsz
                     )));
                 }
                 buf.as_mut_ptr()
@@ -890,11 +1026,12 @@ impl Qwen4Engine {
         unsafe { (self.lib.q4_sample_last_gpu)(self.handle, temp, top_p, seed) }
     }
 
-    /// Copy `[Q4_VOCAB_SIZE]` float32 logits of the last prefill/step row from GPU to host.
+    /// Copy `[vocab_size]` float32 logits of the last prefill/step row from GPU to host.
     pub fn get_logits(&self, out_logits: &mut [f32]) -> Result<()> {
-        if out_logits.len() < Q4_VOCAB_SIZE {
+        let vsz = self.vocab_size();
+        if out_logits.len() < vsz {
             return Err(ZealError::InvalidArgument(format!(
-                "out_logits len {} < {Q4_VOCAB_SIZE}",
+                "out_logits len {} < {vsz}",
                 out_logits.len()
             )));
         }

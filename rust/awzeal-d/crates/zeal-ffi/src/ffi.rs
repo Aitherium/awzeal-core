@@ -426,6 +426,47 @@ pub type FnQ4LoraSetSlotScale = unsafe extern "C" fn(
 pub type FnQ4LoraClearSlot = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
 pub type FnQ4LoraSlotHasActive = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
 
+// DeepSeek-V4 / V4.1 (`dsv4_*`)
+pub type FnDsv4Configure = unsafe extern "C" fn(
+    handle: *mut c_void,
+    n_layer: c_int,
+    n_embd: c_int,
+    n_vocab: c_int,
+    n_head: c_int,
+    n_head_dim: c_int,
+    n_rot: c_int,
+    q_lora_rank: c_int,
+    o_groups: c_int,
+    o_lora_rank: c_int,
+    n_swa: c_int,
+    n_experts: c_int,
+    n_expert_used: c_int,
+    n_ff_exp: c_int,
+    n_expert_shared: c_int,
+    expert_weights_scale: c_float,
+    expert_weights_norm: c_int,
+    hc_mult: c_int,
+    hc_sinkhorn_iters: c_int,
+    hc_eps: c_float,
+    hash_layer_count: c_int,
+    compress_rope_base: c_float,
+    yarn_factor: c_float,
+    yarn_orig_ctx: c_int,
+    yarn_beta_fast: c_float,
+    yarn_beta_slow: c_float,
+    indexer_n_head: c_int,
+    indexer_head_size: c_int,
+    indexer_top_k: c_int,
+    is_v41: c_int,
+);
+pub type FnDsv4SetLayerArrays = unsafe extern "C" fn(
+    handle: *mut c_void,
+    compress_ratios: *const i32,
+    swiglu_clamp_exp: *const c_float,
+    swiglu_clamp_shexp: *const c_float,
+    count: c_int,
+);
+
 // PLE Cache & C Sampler (`libawzeal_ple_cache.so`)
 pub type FnPleCacheCreate = unsafe extern "C" fn(
     fd: c_int,
@@ -757,6 +798,10 @@ pub struct AwzealLib {
     pub q4_lora_slot_has_active: Option<FnQ4LoraSlotHasActive>,
     pub q4_lora_graph_ready: Option<FnQ4PkvEnabled>,
 
+    // DeepSeek-V4 / V4.1 (`dsv4_*`)
+    pub dsv4_configure: Option<FnDsv4Configure>,
+    pub dsv4_set_layer_arrays: Option<FnDsv4SetLayerArrays>,
+
     // Must remain last so the shared library stays mapped while any fn pointers exist.
     _lib: Library,
 }
@@ -927,6 +972,9 @@ impl AwzealLib {
                 q4_lora_clear_slot: load_opt(&lib, b"q4_lora_clear_slot\0"),
                 q4_lora_slot_has_active: load_opt(&lib, b"q4_lora_slot_has_active\0"),
                 q4_lora_graph_ready: load_opt(&lib, b"q4_lora_graph_ready\0"),
+
+                dsv4_configure: load_opt(&lib, b"dsv4_configure\0"),
+                dsv4_set_layer_arrays: load_opt(&lib, b"dsv4_set_layer_arrays\0"),
 
                 _lib: lib,
             };

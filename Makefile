@@ -31,7 +31,7 @@ GENCODE     := $(foreach a,$(CUDA_ARCHS),-gencode arch=compute_$(a),code=sm_$(a)
 NVCC_FLAGS  := -O3 -shared -Xcompiler -fPIC $(GENCODE) -Isrc -Isrc/cuda
 
 # cuBLAS-only CUDA libraries (no TensorRT)
-CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4_v2
+CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4_v2 deepseek_v4
 # TensorRT-runtime libraries (engine plans are built by tools/export_*_trt.py)
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt

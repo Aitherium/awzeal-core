@@ -761,6 +761,15 @@ impl GgufFile {
         self.meta.get(key).and_then(GgufValue::to_i32_vec)
     }
 
+    pub fn get_f32_vec(&self, key: &str) -> Option<Vec<f32>> {
+        match self.meta.get(key)? {
+            GgufValue::ArrayF32(v) => Some(v.clone()),
+            GgufValue::ArrayF64(v) => Some(v.iter().map(|&x| x as f32).collect()),
+            GgufValue::F32(x) => Some(vec![*x]),
+            _ => None,
+        }
+    }
+
     pub fn tensors(&self) -> &[GgufTensor] {
         &self.tensors
     }
@@ -804,6 +813,16 @@ impl GgufFile {
         buf.resize(tensor.nbytes, 0);
         let file_off = self.tensor_file_offset(tensor);
         self.file.read_exact_at(buf, file_off)?;
+        // Drop page-cache pages immediately after read so 63+ GiB models on unified-memory
+        // hosts (DGX Spark GB10) do not double-allocate page cache + cudaMalloc VRAM.
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                file_off as libc::off_t,
+                tensor.nbytes as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
         Ok(())
     }
 

@@ -261,6 +261,21 @@ impl PleHasher {
         Ok(Self::new(PleConfig::from_gguf(gguf)?))
     }
 
+    /// Empty no-op PLE hasher for architectures without Qwen4 PLE tables (e.g. `deepseek4` / `deepseek41`).
+    pub fn empty() -> Self {
+        Self {
+            cfg: PleConfig {
+                eos_token_id: 1,
+                image_token_id: -1,
+                ngram_size: 2,
+                heads_per_ngram: 0,
+                layer_multipliers: Vec::new(),
+                head_offsets: Vec::new(),
+                head_vocab_sizes: Vec::new(),
+            },
+        }
+    }
+
     #[inline]
     pub fn config(&self) -> &PleConfig {
         &self.cfg
@@ -291,6 +306,9 @@ impl PleHasher {
     /// Bit-exact with `awzeal_qwen4_v2_serve.py::ple_rows_for_step`.
     pub fn ple_rows_for_step_into(&self, hist: &[i32], out: &mut [i32]) {
         let n_heads = self.cfg.head_offsets.len();
+        if n_heads == 0 {
+            return;
+        }
         debug_assert!(out.len() >= n_heads);
         if hist.is_empty() {
             for x in &mut out[..n_heads] {
@@ -362,7 +380,7 @@ impl PleHasher {
     ) {
         let n_heads = self.n_heads();
         out.clear();
-        if new_ids.is_empty() {
+        if n_heads == 0 || new_ids.is_empty() {
             return;
         }
         out.reserve(new_ids.len() * n_heads);
@@ -445,6 +463,8 @@ pub struct PleTableStats {
 
 /// Active host backing store for `per_layer_token_embd.weight` (always 0 B VRAM).
 pub enum PleTable {
+    /// No PLE table (for architectures without PLE, e.g. `deepseek4` / `deepseek41`).
+    Empty,
     /// Full table preloaded into anonymous host DDR RAM (fastest when host RAM >= 24 GiB).
     Ram { data: Vec<u8> },
     /// Fixed-RAM 4-way set-associative QD=8 parallel `pread` cache via `libawzeal_ple_cache.so`.
@@ -532,6 +552,7 @@ impl PleTable {
     #[inline]
     pub fn data_ptr(&self) -> *const c_void {
         match self {
+            Self::Empty => std::ptr::null(),
             Self::Ram { data } => data.as_ptr() as *const c_void,
             Self::SsdLru { cache } => cache.data_ptr(),
             Self::MmapLib { mmap } => mmap.data_ptr(),
@@ -543,6 +564,7 @@ impl PleTable {
 
     pub fn mode(&self) -> PleMode {
         match self {
+            Self::Empty => PleMode::Mmap,
             Self::Ram { .. } => PleMode::Ram,
             Self::SsdLru { .. } => PleMode::SsdLru,
             Self::MmapLib { .. } | Self::MmapDirect { .. } => PleMode::Mmap,
@@ -566,6 +588,13 @@ impl PleTable {
     pub fn stats(&self) -> PleTableStats {
         const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
         match self {
+            Self::Empty => PleTableStats {
+                mode: "none".into(),
+                ram_bytes: 0,
+                ram_gib: 0.0,
+                mapped_gib: 0.0,
+                cache: None,
+            },
             Self::Ram { data } => {
                 let ram_bytes = data.len() as u64;
                 PleTableStats {

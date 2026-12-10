@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeal_ffi::{
-    ChatMessage, EngineConfig, IncrementalUtf8Decoder, Q4_MAX_BATCH, Q4_VOCAB_SIZE, Qwen4Engine,
+    ChatMessage, EngineConfig, IncrementalUtf8Decoder, Q4_MAX_BATCH, Qwen4Engine,
     Qwen4Tokenizer, SamDrafter as FfiSamDrafter, SamplerScratch,
     SamplingParams as FfiSamplingParams, format_qwen4_messages, sample_logits_f32_with_scratch,
 };
@@ -222,7 +222,7 @@ impl RealQwen4Backend {
                 })
                 .collect(),
             exp_type: engine.exp_type() as i32,
-            gpu_exp_layers: 40,
+            gpu_exp_layers: engine.n_layers(),
             gpu_weights_bytes: engine.gpu_weight_bytes() as u64,
             mtp_ready: engine.mtp_is_ready(),
             mtp_weights_bytes: mtp_info.as_ref().map(|m| m.weight_bytes as u64).unwrap_or(0),
@@ -236,7 +236,7 @@ impl RealQwen4Backend {
             n_slots: engine.n_slots(),
             kv_quant: from_ffi_kv(engine.kv_quant()),
             kv_bytes_per_page: engine.kv_bytes_per_page(),
-            vocab_size: Q4_VOCAB_SIZE,
+            vocab_size: engine.vocab_size(),
             eos_id: tok_arc.eos_id(),
             stop_ids,
             n_experts: engine.n_experts().max(1) as usize,
@@ -519,16 +519,17 @@ impl InferenceBackend for RealQwen4Backend {
         gen_ids: &[i32],
         seed: u64,
     ) -> i32 {
-        if self.host_logits_1.len() < Q4_VOCAB_SIZE {
-            self.host_logits_1.resize(Q4_VOCAB_SIZE, 0.0);
+        let vsz = self.engine.vocab_size();
+        if self.host_logits_1.len() < vsz {
+            self.host_logits_1.resize(vsz, 0.0);
         }
-        if self.engine.get_logits(&mut self.host_logits_1).is_err() {
+        if self.engine.get_logits(&mut self.host_logits_1[..vsz]).is_err() {
             return greedy_id;
         }
         let ffi_p = to_ffi_sampling(params);
         sample_logits_f32_with_scratch(
             &mut self.sampler_scratch,
-            &self.host_logits_1[..Q4_VOCAB_SIZE],
+            &self.host_logits_1[..vsz],
             greedy_id,
             &ffi_p,
             hist,
@@ -595,7 +596,8 @@ impl InferenceBackend for RealQwen4Backend {
                 .ple_rows_for_step_into(h, slice)
                 .map_err(|e| e.to_string())?;
         }
-        let need_logits = b * Q4_VOCAB_SIZE;
+        let vsz = self.engine.vocab_size();
+        let need_logits = b * vsz;
         if self.host_logits_b.len() < need_logits {
             self.host_logits_b.resize(need_logits, 0.0);
         }
@@ -613,7 +615,7 @@ impl InferenceBackend for RealQwen4Backend {
         for bi in 0..b {
             let p = params[bi];
             if p.needs_host_sampling() || p.effective_gpu_temperature() > 1e-5 {
-                let row = &self.host_logits_b[bi * Q4_VOCAB_SIZE..(bi + 1) * Q4_VOCAB_SIZE];
+                let row = &self.host_logits_b[bi * vsz..(bi + 1) * vsz];
                 let ffi_p = to_ffi_sampling(p);
                 out_ids[bi] = sample_logits_f32_with_scratch(
                     &mut self.sampler_scratch,
