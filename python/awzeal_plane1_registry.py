@@ -1001,7 +1001,6 @@ class Plane1Registry:
                         plan_path=plan_path,
                         lib_path=so_path,
                         on_demand=True,
-                        idle_unload_s=self._idle_unload_s,
                     )
                 eng = self._acestep_engine
         prompt = str(req.get("prompt") or "upbeat cyberpunk kpop synth pop 126 bpm").strip()
