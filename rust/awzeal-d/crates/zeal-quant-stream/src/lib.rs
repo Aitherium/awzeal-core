@@ -372,14 +372,18 @@ pub fn compute_lb2_v3_hybrid_nbytes(
     cold_rank: u64,
 ) -> u64 {
     let n_hot = hot_experts.min(n_exp);
-    let n_cold = n_exp - n_hot;
-    let r_eff = (cold_rank.min(n_out).min(n_in) / 32) * 32;
-    let off_h = 64u64;
-    let off_g = align_up(off_h + n_out * 2, 16);
-    let off_l = align_up(off_g + n_in * 2, 16);
-    let off_vt = align_up(off_l + r_eff * 2, 16);
-    let off_u = align_up(off_vt + r_eff * (n_in / 32) * 4, 16);
-    let rec_bytes = align_up(off_u + n_out * (r_eff / 32) * 4, 64);
+    let n_cold = if cold_rank > 0 { n_exp - n_hot } else { 0 };
+    let rec_bytes = if n_cold > 0 {
+        let r_eff = (cold_rank.min(n_out).min(n_in) / 32) * 32;
+        let off_h = 64u64;
+        let off_g = align_up(off_h + n_out * 2, 16);
+        let off_l = align_up(off_g + n_in * 2, 16);
+        let off_vt = align_up(off_l + r_eff * 2, 16);
+        let off_u = align_up(off_vt + r_eff * (n_in / 32) * 4, 16);
+        align_up(off_u + n_out * (r_eff / 32) * 4, 64)
+    } else {
+        0
+    };
 
     let header_end = 64 + 8 * n_exp + 4 * n_exp + if n_hot > 0 { 4 * n_exp } else { 0 };
     let off_records = align_up(header_end, 64);
@@ -987,7 +991,7 @@ pub fn pack_lb2_v3_from_raw_lowmem(
             dense_slots[eid] = next_dense_slot;
             next_dense_slot += 1;
             ptq1_chunks.push(quantize_ptq1_0(&w, ptq1_iters));
-        } else {
+        } else if cold_rank > 0 {
             let (h, g, l, u_b, vt_b) = factorize_lb2_matrix(&w, n_out, n_in, cold_rank, refine_iters);
             let r_e = l.len() as u32;
             let rec = pack_lb2_record(&h, &g, &l, &u_b, &vt_b, LB2_VER_V3, LB2_FLAG_VAR_RANK);
@@ -998,6 +1002,7 @@ pub fn pack_lb2_v3_from_raw_lowmem(
             n_lb2 += 1;
             r_max = r_max.max(r_e);
         }
+        // else (cold_rank == 0): pruned expert (rec_offsets[eid] stays LB2_NO_OFFSET, dense_slots[eid] == -1)
     }
 
     let off_ptq1_data = if !ptq1_chunks.is_empty() {
