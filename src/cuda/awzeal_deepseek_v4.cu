@@ -28,6 +28,9 @@
 #include <string.h>
 #include <math.h>
 #include <float.h>
+#include <unistd.h>
+
+#define DSV4_MAX_ENGRAM 4
 
 /* =========================== GGML Type Constants =========================== */
 
@@ -1614,6 +1617,68 @@ __global__ void k_argmax_vocab(
     }
 }
 
+/* =========================== DeepSeek-V4.1 Engram Kernel =========================== */
+
+/* 1 block per hc copy (h = 0..hc-1), 256 threads:
+ *   dot_h = (1 / sqrt(n_embd)) * sum_d (rms_norm(H[h,d]) * rms_norm(key[h,d]) * egate[h,d])
+ *   gate_h = sigmoid(copysign(sqrt(max(|dot_h|, 1e-6)), dot_h))
+ *   H[h,d] += value[d] * gate_h
+ * Exact match to llama.cpp deepseek41.cpp build_engram(). */
+__global__ void k_dsv4_engram_apply(
+    float * __restrict__ H,                /* [hc, n_embd] in-place */
+    const float * __restrict__ key,        /* [hc, n_embd] */
+    const float * __restrict__ value,      /* [n_embd] */
+    const float * __restrict__ engram_gate,/* [hc, n_embd] or nullptr */
+    const float * __restrict__ engram_q,   /* [hc, n_embd] or nullptr */
+    const float * __restrict__ engram_k,   /* [hc, n_embd] or nullptr */
+    int n_embd, float rms_eps
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    float *xh = H + (size_t)h * n_embd;
+    const float *kh = key + (size_t)h * n_embd;
+    const float *gh = engram_gate ? (engram_gate + (size_t)h * n_embd) : nullptr;
+    const float *qh = engram_q    ? (engram_q    + (size_t)h * n_embd) : nullptr;
+    const float *kkh = engram_k   ? (engram_k    + (size_t)h * n_embd) : nullptr;
+
+    float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+    for (int d = tid; d < n_embd; d += blockDim.x) {
+        float xv = xh[d];
+        float kv = kh[d];
+        sx += xv * xv;
+        sk += kv * kv;
+        float eg = gh ? gh[d] : ((qh && kkh) ? (qh[d] * kkh[d]) : 1.0f);
+        sd += xv * kv * eg;
+    }
+    sx = warp_sum(sx);
+    sk = warp_sum(sk);
+    sd = warp_sum(sd);
+
+    __shared__ float s_x[8], s_k[8], s_d[8], s_gate;
+    if (lane == 0) { s_x[wid] = sx; s_k[wid] = sk; s_d[wid] = sd; }
+    __syncthreads();
+
+    if (tid == 0) {
+        float tx = 0.0f, tk = 0.0f, td = 0.0f;
+        for (int w = 0; w < 8; w++) { tx += s_x[w]; tk += s_k[w]; td += s_d[w]; }
+        float inv_x = rsqrtf(tx / (float)n_embd + rms_eps);
+        float inv_k = rsqrtf(tk / (float)n_embd + rms_eps);
+        float dot = td * inv_x * inv_k * rsqrtf((float)n_embd);
+        float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+        float signed_mag = (dot < 0.0f) ? -mag : mag;
+        s_gate = d_sigmoid(signed_mag);
+    }
+    __syncthreads();
+
+    const float gate = s_gate;
+    for (int d = tid; d < n_embd; d += blockDim.x) {
+        xh[d] += value[d] * gate;
+    }
+}
+
 /* =========================== Engine State Struct =========================== */
 
 struct Dsv4Tensor {
@@ -1638,8 +1703,8 @@ struct Dsv4Layer {
     Dsv4Tensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
     Dsv4Tensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 
-    /* Forward-compatible DeepSeek-V4.1 Engram tensors */
-    Dsv4Tensor engram_kv, engram_gate;
+    /* DeepSeek-V4.1 Engram tensors */
+    Dsv4Tensor engram_kv, engram_gate, engram_q, engram_k;
 
     int compress_ratio;     /* 0 = full, 4 = CSA+LID, 128 = HCA */
     int orig_compress_ratio;/* original GGUF compress_ratio for RoPE base/YaRN selection */
@@ -1753,6 +1818,28 @@ struct Dsv4Engine {
     int32_t *d_tok_id;
     int32_t *d_pos;
     int32_t *d_out_tok;
+
+    /* DeepSeek-V4.1 Engram NVMe lookup + GPU projection scratch */
+    int      engram_n_layers;
+    int      engram_layer_ids[DSV4_MAX_ENGRAM];
+    int      engram_layer_idx[DSV4_MAX_LAYERS];
+    int      engram_max_ngram;
+    int      engram_n_heads;
+    int      engram_head_dim;
+    int      engram_n_cols;
+    int      engram_pad_id;
+    uint64_t engram_mult[DSV4_MAX_ENGRAM * 8];
+    uint32_t engram_primes[DSV4_MAX_ENGRAM * 64];
+    uint32_t engram_offsets[DSV4_MAX_ENGRAM * 64];
+    int32_t *engram_token_map;
+    int      engram_token_map_len;
+    int      engram_fd;
+    uint64_t engram_file_off[DSV4_MAX_ENGRAM];
+    int      engram_embd_wtype[DSV4_MAX_ENGRAM];
+    int32_t *slot_tok_hist[DSV4_MAX_SLOTS];
+    float   *h_engram_rows;
+    float   *d_engram_rows;
+    float   *d_engram_kv;
     int32_t *h_out_tok;             /* pinned host scalar */
 
     cudaStream_t stream;
@@ -1886,6 +1973,17 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_tok_id,       sizeof(int32_t));
     D4_ALLOC(e->d_pos,          sizeof(int32_t));
     D4_ALLOC(e->d_out_tok,      sizeof(int32_t));
+    if (e->engram_n_layers > 0 && e->engram_n_cols > 0 && e->engram_head_dim > 0) {
+        size_t er_elems = (size_t)e->engram_n_layers * e->engram_n_cols * e->engram_head_dim;
+        D4_ALLOC(e->d_engram_rows, er_elems * sizeof(float));
+        D4_ALLOC(e->d_engram_kv,   (size_t)(e->hc_mult + 1) * e->n_embd * sizeof(float));
+        if (cudaHostAlloc((void **)&e->h_engram_rows, er_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) ok = 0;
+        for (int s = 0; s < e->n_slots; s++) {
+            e->slot_tok_hist[s] = (int32_t *)malloc((size_t)e->max_ctx * sizeof(int32_t));
+            if (!e->slot_tok_hist[s]) ok = 0;
+            else memset(e->slot_tok_hist[s], 0xFF, (size_t)e->max_ctx * sizeof(int32_t));
+        }
+    }
 
 #undef D4_ALLOC
     if (!ok) return -1;
@@ -1893,6 +1991,132 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
 
     e->kv_allocated = 1;
     return 0;
+}
+
+/* =========================== Host-Side Engram NVMe Gather =========================== */
+
+static inline float h_fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            f = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+static void dsv4_prepare_engram_token(Dsv4Engine *e, int slot, int32_t tid, int32_t pos) {
+    if (e->engram_n_layers <= 0 || e->engram_fd < 0 || !e->h_engram_rows || !e->d_engram_rows) return;
+    if (slot >= 0 && slot < e->n_slots && e->slot_tok_hist[slot] && pos >= 0 && pos < e->max_ctx) {
+        e->slot_tok_hist[slot][pos] = tid;
+    }
+
+    const int n_gram = e->engram_max_ngram;
+    const int n_head = e->engram_n_heads;
+    const int n_cols = e->engram_n_cols;
+    const int hdim   = e->engram_head_dim;
+    const int64_t pad = (e->engram_token_map && e->engram_pad_id >= 0 && e->engram_pad_id < e->engram_token_map_len)
+                        ? (int64_t)e->engram_token_map[e->engram_pad_id] : (int64_t)e->engram_pad_id;
+
+    auto cid = [&](int32_t t) -> int64_t {
+        if (!e->engram_token_map) return (t < 0) ? -1 : (int64_t)t;
+        return (t < 0 || t >= e->engram_token_map_len) ? -1 : (int64_t)e->engram_token_map[t];
+    };
+
+    uint64_t toks[8];
+    int64_t c = cid(tid);
+    bool blocked = (c < 0);
+    toks[0] = (uint64_t)(blocked ? pad : c);
+    for (int s = 1; s < n_gram; s++) {
+        int32_t pt = -1;
+        if (pos - s >= 0 && pos - s < e->max_ctx && slot >= 0 && slot < e->n_slots && e->slot_tok_hist[slot]) {
+            pt = e->slot_tok_hist[slot][pos - s];
+        }
+        c = (pos - s < 0) ? -1 : cid(pt);
+        blocked = blocked || (c < 0);
+        toks[s] = (uint64_t)(blocked ? pad : c);
+    }
+
+    uint8_t row_buf[1024]; /* 256 elems Q8_0 = 272 B, F16/BF16 = 512 B, F32 = 1024 B */
+    const int engram_in = n_cols * hdim;
+    const size_t total_elems = (size_t)e->engram_n_layers * engram_in;
+    float tmp_rows[DSV4_MAX_ENGRAM * 64 * 256]; /* max 256 KiB stack/staging? No, use heap if > 32768 */
+    float *stage = (total_elems <= 32768u) ? tmp_rows : (float *)malloc(total_elems * sizeof(float));
+    if (!stage) return;
+
+    for (int ei = 0; ei < e->engram_n_layers; ei++) {
+        const uint64_t *mult   = e->engram_mult    + (size_t)ei * n_gram;
+        const uint32_t *primes = e->engram_primes  + (size_t)ei * n_cols;
+        const uint32_t *offs   = e->engram_offsets + (size_t)ei * n_cols;
+        const int wt = e->engram_embd_wtype[ei];
+        const size_t row_b = (wt == GGML_Q8_0) ? ((size_t)(hdim >> 5) * 34u)
+                           : (wt == GGML_F16 || wt == GGML_BF16) ? ((size_t)hdim * 2u)
+                           : ((size_t)hdim * 4u);
+        float *dst_layer = stage + (size_t)ei * engram_in;
+
+        uint64_t rolling = toks[0] * mult[0];
+        for (int o = 1; o < n_gram; o++) {
+            rolling ^= toks[o] * mult[o];
+            for (int h = 0; h < n_head; h++) {
+                const int col = (o - 1) * n_head + h;
+                const uint64_t row_id = (rolling % (uint64_t)primes[col]) + (uint64_t)offs[col];
+                const off_t file_pos = (off_t)(e->engram_file_off[ei] + row_id * row_b);
+                float *dst = dst_layer + (size_t)col * hdim;
+                ssize_t nr = pread(e->engram_fd, row_buf, row_b, file_pos);
+                if (nr != (ssize_t)row_b) {
+                    memset(dst, 0, (size_t)hdim * sizeof(float));
+                    continue;
+                }
+                if (wt == GGML_Q8_0) {
+                    const int nb = hdim >> 5;
+                    for (int b = 0; b < nb; b++) {
+                        const uint8_t *bp = row_buf + (size_t)b * 34u;
+                        uint16_t dh;
+                        memcpy(&dh, bp, 2);
+                        float d = h_fp16_to_f32(dh);
+                        const int8_t *qs = (const int8_t *)(bp + 2);
+                        float *outp = dst + (b << 5);
+                        for (int j = 0; j < 32; j++) outp[j] = d * (float)qs[j];
+                    }
+                } else if (wt == GGML_BF16) {
+                    const uint16_t *bp = (const uint16_t *)row_buf;
+                    for (int j = 0; j < hdim; j++) {
+                        uint32_t u = (uint32_t)bp[j] << 16;
+                        memcpy(&dst[j], &u, 4);
+                    }
+                } else if (wt == GGML_F16) {
+                    const uint16_t *bp = (const uint16_t *)row_buf;
+                    for (int j = 0; j < hdim; j++) dst[j] = h_fp16_to_f32(bp[j]);
+                } else {
+                    memcpy(dst, row_buf, (size_t)hdim * sizeof(float));
+                }
+            }
+        }
+    }
+
+    /* Wait for prior token's stream work (e.g. prefill loop) before overwriting shared pinned h_engram_rows */
+    cudaStreamSynchronize(e->stream);
+    memcpy(e->h_engram_rows, stage, total_elems * sizeof(float));
+    if (stage != tmp_rows) free(stage);
+    cudaMemcpyAsync(
+        e->d_engram_rows, e->h_engram_rows,
+        total_elems * sizeof(float),
+        cudaMemcpyHostToDevice, e->stream
+    );
 }
 
 /* =========================== Core Single-Token Forward Pass =========================== */
@@ -1923,6 +2147,25 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
     /* 2. Transformer layers */
     for (int il = 0; il < e->n_layer; il++) {
         const Dsv4Layer &L = e->L[il];
+
+        /* --- 0. DeepSeek-V4.1 Engram Memory Injection (layers 1 & 14) --- */
+        int ei = e->engram_layer_idx[il];
+        if (ei >= 0 && L.engram_kv.ptr != nullptr && e->d_engram_rows != nullptr && e->d_engram_kv != nullptr) {
+            const int engram_in = e->engram_n_cols * e->engram_head_dim;
+            const int kv_out = (hc + 1) * n_embd;
+            const float *rows_ptr = e->d_engram_rows + (size_t)ei * engram_in;
+            k_gemv_any<<<(kv_out + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                L.engram_kv.ptr, L.engram_kv.wtype, rows_ptr, e->d_engram_kv, kv_out, engram_in, 1.0f
+            );
+            k_dsv4_engram_apply<<<hc, 256, 0, st>>>(
+                H_cur, e->d_engram_kv, e->d_engram_kv + (size_t)hc * n_embd,
+                (const float *)L.engram_gate.ptr,
+                (const float *)L.engram_q.ptr,
+                (const float *)L.engram_k.ptr,
+                n_embd, e->rms_eps
+            );
+        }
+
         const int ratio = L.compress_ratio;
         const bool comp_rope = (L.orig_compress_ratio != 0);
         const float fb = comp_rope ? e->compress_rope_base : e->rope_freq_base;
@@ -2312,6 +2555,60 @@ void dsv4_set_layer_arrays(
     }
 }
 
+int dsv4_configure_engram(
+    void *handle,
+    int gguf_fd,
+    int n_engram_layers,
+    const int32_t *layer_ids,
+    const uint64_t *embd_file_offsets,
+    const int32_t *embd_wtypes,
+    int max_ngram_size, int n_heads, int head_dim, int pad_id,
+    const uint64_t *multipliers, int n_mult,
+    const uint32_t *primes, const uint32_t *offsets, int n_primes,
+    const int32_t *token_map, int token_map_len
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e || gguf_fd < 0 || n_engram_layers <= 0 || n_engram_layers > DSV4_MAX_ENGRAM) return -1;
+    const int n_cols = (max_ngram_size >= 2) ? (max_ngram_size - 1) * n_heads : 0;
+    if (n_cols <= 0 || head_dim <= 0 || n_cols > 64 || max_ngram_size > 8) return -1;
+    if (n_mult < n_engram_layers * max_ngram_size || n_primes < n_engram_layers * n_cols) return -1;
+
+    if (e->engram_fd >= 0) { close(e->engram_fd); e->engram_fd = -1; }
+    e->engram_fd = dup(gguf_fd);
+    if (e->engram_fd < 0) return -1;
+
+    for (int il = 0; il < DSV4_MAX_LAYERS; il++) e->engram_layer_idx[il] = -1;
+    e->engram_n_layers = n_engram_layers;
+    e->engram_max_ngram = max_ngram_size;
+    e->engram_n_heads = n_heads;
+    e->engram_head_dim = head_dim;
+    e->engram_n_cols = n_cols;
+    e->engram_pad_id = pad_id;
+
+    for (int ei = 0; ei < n_engram_layers; ei++) {
+        int lid = layer_ids[ei];
+        e->engram_layer_ids[ei] = lid;
+        if (lid >= 0 && lid < DSV4_MAX_LAYERS) e->engram_layer_idx[lid] = ei;
+        e->engram_file_off[ei] = embd_file_offsets[ei];
+        e->engram_embd_wtype[ei] = embd_wtypes[ei];
+    }
+    memcpy(e->engram_mult, multipliers, (size_t)n_engram_layers * max_ngram_size * sizeof(uint64_t));
+    memcpy(e->engram_primes, primes, (size_t)n_engram_layers * n_cols * sizeof(uint32_t));
+    memcpy(e->engram_offsets, offsets, (size_t)n_engram_layers * n_cols * sizeof(uint32_t));
+
+    if (e->engram_token_map) { free(e->engram_token_map); e->engram_token_map = nullptr; }
+    if (token_map && token_map_len > 0) {
+        e->engram_token_map = (int32_t *)malloc((size_t)token_map_len * sizeof(int32_t));
+        if (!e->engram_token_map) return -1;
+        memcpy(e->engram_token_map, token_map, (size_t)token_map_len * sizeof(int32_t));
+        e->engram_token_map_len = token_map_len;
+    }
+    fprintf(stderr, "[awzeal-dsv4] Engram configured: %d layers (L%d%s%d), ngram=%d, heads=%d, hdim=%d, token_map=%d\n",
+            n_engram_layers, layer_ids[0], n_engram_layers > 1 ? ",L" : "",
+            n_engram_layers > 1 ? layer_ids[1] : -1, max_ngram_size, n_heads, head_dim, token_map_len);
+    return 0;
+}
+
 void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float eps, float rope_base) {
     if (n_slots < 1) n_slots = 1;
     if (n_slots > DSV4_MAX_SLOTS) n_slots = DSV4_MAX_SLOTS;
@@ -2354,6 +2651,8 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
     e->is_v41 = 0;
     e->has_q_rms_norm = 1;
     e->lb2_r_max = 640;
+    e->engram_fd = -1;
+    for (int il = 0; il < DSV4_MAX_LAYERS; il++) e->engram_layer_idx[il] = -1;
 
     for (int il = 0; il < 43; il++) {
         e->L[il].compress_ratio = (il < 2) ? 0 : ((il % 2 == 0) ? 4 : 128);
@@ -2406,6 +2705,7 @@ void q4_destroy_v2(void *handle) {
         dsv4_free_tensor(L.ffn_gate_exps); dsv4_free_tensor(L.ffn_up_exps); dsv4_free_tensor(L.ffn_down_exps);
         dsv4_free_tensor(L.ffn_gate_shexp); dsv4_free_tensor(L.ffn_up_shexp); dsv4_free_tensor(L.ffn_down_shexp);
         dsv4_free_tensor(L.engram_kv); dsv4_free_tensor(L.engram_gate);
+        dsv4_free_tensor(L.engram_q);  dsv4_free_tensor(L.engram_k);
     }
     if (e->d_full_k) cudaFree(e->d_full_k);
     if (e->d_swa_k) cudaFree(e->d_swa_k);
@@ -2455,6 +2755,14 @@ void q4_destroy_v2(void *handle) {
     if (e->d_pos) cudaFree(e->d_pos);
     if (e->d_out_tok) cudaFree(e->d_out_tok);
     if (e->h_out_tok) cudaFreeHost(e->h_out_tok);
+    if (e->d_engram_rows) cudaFree(e->d_engram_rows);
+    if (e->d_engram_kv) cudaFree(e->d_engram_kv);
+    if (e->h_engram_rows) cudaFreeHost(e->h_engram_rows);
+    if (e->engram_token_map) free(e->engram_token_map);
+    if (e->engram_fd >= 0) close(e->engram_fd);
+    for (int s = 0; s < DSV4_MAX_SLOTS; s++) {
+        if (e->slot_tok_hist[s]) free(e->slot_tok_hist[s]);
+    }
     if (e->stream) cudaStreamDestroy(e->stream);
     free(e);
 }
@@ -2523,7 +2831,10 @@ int q4_load_layer_tensor(
     if (strcmp(suffix, "ffn_up_shexp.weight") == 0)             return dsv4_upload_tensor(e, L.ffn_up_shexp, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "ffn_down_shexp.weight") == 0)           return dsv4_upload_tensor(e, L.ffn_down_shexp, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "engram_kv.weight") == 0)                return dsv4_upload_tensor(e, L.engram_kv, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "engram_wkv.weight") == 0)               return dsv4_upload_tensor(e, L.engram_kv, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "engram_gate.weight") == 0)              return dsv4_upload_tensor(e, L.engram_gate, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "engram_q.weight") == 0)                 return dsv4_upload_tensor(e, L.engram_q, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "engram_k.weight") == 0)                 return dsv4_upload_tensor(e, L.engram_k, host_ptr, nbytes, wtype);
     return 0;
 }
 
@@ -2536,6 +2847,7 @@ int q4_capture_graph(void *handle) {
     int32_t zero = 0;
     cudaMemcpy(e->d_tok_id, &zero, sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpy(e->d_pos,    &zero, sizeof(int32_t), cudaMemcpyHostToDevice);
+    dsv4_prepare_engram_token(e, 0, 0, 0);
 
     for (int s = 0; s < e->n_slots; s++) {
         if (e->graph_captured[s]) {
@@ -2592,6 +2904,7 @@ int32_t q4_prefill_chunk(
         int32_t tid = tok_ids[i];
         int32_t pos = start_pos + i;
         int want_logits = (i == n_toks - 1) ? compute_last_logits : 0;
+        dsv4_prepare_engram_token(e, slot, tid, pos);
         cudaMemcpyAsync(e->d_tok_id, &tid, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(e->d_pos,    &pos, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         if (want_logits && e->graph_captured[slot]) {
@@ -2625,6 +2938,7 @@ int q4_batch_decode(
         if (slot < 0 || slot >= e->n_slots) continue;
         int32_t tid = tok_ids[i];
         int32_t pos = positions[i];
+        dsv4_prepare_engram_token(e, slot, tid, pos);
         cudaMemcpyAsync(e->d_tok_id, &tid, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(e->d_pos,    &pos, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         if (e->graph_captured[slot]) {
@@ -2734,6 +3048,7 @@ int q4_batch_decode_sampled(
         if (slot < 0 || slot >= e->n_slots) continue;
         int32_t tid = tok_ids[i];
         int32_t pos = positions[i];
+        dsv4_prepare_engram_token(e, slot, tid, pos);
         cudaMemcpyAsync(e->d_tok_id, &tid, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(e->d_pos,    &pos, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
         if (e->graph_captured[slot]) {
