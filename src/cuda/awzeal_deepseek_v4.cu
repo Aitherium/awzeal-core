@@ -1201,14 +1201,14 @@ __global__ void k_dsv4_moe_route(
     int n_experts, int top_k,
     int norm_w, float w_scale, int is_v41
 ) {
-    __shared__ float s_probs[256];
-    __shared__ float s_sel[256];
+    __shared__ float s_probs[512];
+    __shared__ float s_sel[512];
     const int tid = threadIdx.x;
 
-    if (tid < n_experts) {
-        float p = sqrtf(d_softplus(router_logits[tid]));
-        s_probs[tid] = p;
-        s_sel[tid] = exp_probs_b ? (p + exp_probs_b[tid]) : p;
+    for (int e = tid; e < n_experts && e < 512; e += blockDim.x) {
+        float p = sqrtf(d_softplus(router_logits[e]));
+        s_probs[e] = p;
+        s_sel[e] = exp_probs_b ? (p + exp_probs_b[e]) : p;
     }
     __syncthreads();
 
