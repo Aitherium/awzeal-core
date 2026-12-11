@@ -1624,6 +1624,7 @@ struct Dsv4Layer {
     Dsv4Tensor engram_kv, engram_gate;
 
     int compress_ratio;     /* 0 = full, 4 = CSA+LID, 128 = HCA */
+    int orig_compress_ratio;/* original GGUF compress_ratio for RoPE base/YaRN selection */
     int kv_slot_idx;        /* index within full(0..1) / csa(0..20) / hca(0..19) pool */
     int swa_slot_idx;       /* index within swa(0..40) pool, -1 for full */
     float swiglu_clamp_exp;
@@ -1705,7 +1706,7 @@ struct Dsv4Engine {
     float *d_H0, *d_H1;             /* [hc_mult, n_embd] */
     float *d_flat_norm;             /* [hc_mult * n_embd] */
     float *d_hc_mixes;              /* [24] */
-    float *d_hc_pre, *d_hc_post;    /* [4] */
+    float *d_hc_pre, *d_hc_pre_prev, *d_hc_post;    /* [4] */
     float *d_hc_comb;               /* [16] */
     float *d_cur, *d_norm;          /* [n_embd] */
     float *d_qr;                    /* [q_lora_rank] */
@@ -1781,6 +1782,7 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     e->n_hca_layers  = 0;
     for (int il = 0; il < e->n_layer; il++) {
         int r = e->L[il].compress_ratio;
+        e->L[il].orig_compress_ratio = r;
         /* DeepSeek-V4.1 (552B) uses compress_ratios 1/2 with sparse compressor layers;
          * fall back to full KV attention whenever compressor weights are absent or ratio != 4/128. */
         if (r != 0 && ((r != 4 && r != 128) || e->L[il].attn_comp_wkv.ptr == nullptr)) {
@@ -1834,6 +1836,7 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_flat_norm,    hc_dim * sizeof(float));
     D4_ALLOC(e->d_hc_mixes,     64 * sizeof(float));
     D4_ALLOC(e->d_hc_pre,       16 * sizeof(float));
+    D4_ALLOC(e->d_hc_pre_prev,  16 * sizeof(float));
     D4_ALLOC(e->d_hc_post,      16 * sizeof(float));
     D4_ALLOC(e->d_hc_comb,      32 * sizeof(float));
     D4_ALLOC(e->d_cur,          e->n_embd * sizeof(float));
@@ -1903,7 +1906,7 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
     for (int il = 0; il < e->n_layer; il++) {
         const Dsv4Layer &L = e->L[il];
         const int ratio = L.compress_ratio;
-        const bool comp_rope = (ratio != 0);
+        const bool comp_rope = (L.orig_compress_ratio != 0);
         const float fb = comp_rope ? e->compress_rope_base : e->rope_freq_base;
         const float fs = comp_rope ? yarn_freq_scale : 1.0f;
         const float ef = comp_rope ? 1.0f : 0.0f;
@@ -1920,7 +1923,15 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             e->d_hc_mixes, (const float *)L.hc_attn_scale.ptr, (const float *)L.hc_attn_base.ptr,
             e->d_hc_pre, e->d_hc_post, e->d_hc_comb, hc, e->hc_sinkhorn_iters, e->hc_eps
         );
-        k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        if (e->is_v41) {
+            if (il == 0) {
+                cudaMemcpyAsync(e->d_cur, H_cur, (size_t)n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            } else {
+                k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre_prev, e->d_cur, n_embd, hc);
+            }
+        } else {
+            k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        }
 
         /* --- B. Attention Norm --- */
         k_rmsnorm<<<1, 256, 0, st>>>(e->d_cur, (const float *)L.attn_norm.ptr, e->d_norm, n_embd, e->rms_eps);
@@ -1933,7 +1944,7 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         k_gemv_any<<<(n_head * hd + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
             L.wq_b.ptr, L.wq_b.wtype, e->d_qr, e->d_q, n_head * hd, e->q_lora_rank, 1.0f
         );
-        if (e->has_q_rms_norm) {
+        if (e->has_q_rms_norm && !e->is_v41) {
             k_rmsnorm<<<n_head, 256, 0, st>>>(e->d_q, nullptr, e->d_q, hd, e->rms_eps);
         }
         k_rope_norm_offset<true><<<n_head, n_rot / 2, 0, st>>>(
@@ -2069,11 +2080,20 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         k_gemv_any<<<(hc_mix_dim + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
             L.hc_ffn_fn.ptr, L.hc_ffn_fn.wtype, e->d_flat_norm, e->d_hc_mixes, hc_mix_dim, hc_dim, 1.0f
         );
-        k_hc_sinkhorn<<<1, 32, 0, st>>>(
-            e->d_hc_mixes, (const float *)L.hc_ffn_scale.ptr, (const float *)L.hc_ffn_base.ptr,
-            e->d_hc_pre, e->d_hc_post, e->d_hc_comb, hc, e->hc_sinkhorn_iters, e->hc_eps
-        );
-        k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        if (e->is_v41) {
+            /* Single-pass lagged mHC: store ffn_mix.pre in d_hc_pre_prev, collapse FFN with attn_mix.pre (d_hc_pre) */
+            k_hc_sinkhorn<<<1, 32, 0, st>>>(
+                e->d_hc_mixes, (const float *)L.hc_ffn_scale.ptr, (const float *)L.hc_ffn_base.ptr,
+                e->d_hc_pre_prev, e->d_hc_post, e->d_hc_comb, hc, e->hc_sinkhorn_iters, e->hc_eps
+            );
+            k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        } else {
+            k_hc_sinkhorn<<<1, 32, 0, st>>>(
+                e->d_hc_mixes, (const float *)L.hc_ffn_scale.ptr, (const float *)L.hc_ffn_base.ptr,
+                e->d_hc_pre, e->d_hc_post, e->d_hc_comb, hc, e->hc_sinkhorn_iters, e->hc_eps
+            );
+            k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        }
         k_rmsnorm<<<1, 256, 0, st>>>(e->d_cur, (const float *)L.ffn_norm.ptr, e->d_norm, n_embd, e->rms_eps);
 
         /* --- I. Routed MoE + Shared Expert --- */
@@ -2178,6 +2198,9 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
                 e->d_hc_pre, hc, e->hc_eps
             );
             k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        } else if (e->is_v41) {
+            /* DeepSeek-V4.1: no hc_head; collapse final stream with last FFN's pre-mix (d_hc_pre_prev) */
+            k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre_prev, e->d_cur, n_embd, hc);
         } else {
             k_hc_mean_reduce<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_cur, n_embd, hc);
         }
