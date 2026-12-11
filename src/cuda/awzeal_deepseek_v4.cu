@@ -243,27 +243,36 @@ static __device__ __forceinline__ float dot_q4_K_row(const block_q4_K *w, const 
     float acc = 0.0f;
     for (int b = lane; b < nb; b += 32) {
         const block_q4_K &blk = w[b];
-        float d = d_fp16(blk.d);
-        float dmin = d_fp16(blk.dmin);
+        float d = d_fp16(__ldg(&blk.d));
+        float dmin = d_fp16(__ldg(&blk.dmin));
         const float *xb = x + (b << 8);
         float bsum = 0.0f;
+#pragma unroll
         for (int j = 0; j < 4; j++) {
             uint8_t sc0, m0, sc1, m1;
             get_scale_min_k4(2 * j,     blk.scales, sc0, m0);
             get_scale_min_k4(2 * j + 1, blk.scales, sc1, m1);
             float d0 = d * (float)sc0, min0 = dmin * (float)m0;
             float d1 = d * (float)sc1, min1 = dmin * (float)m1;
-            const uint8_t *q = blk.qs + j * 32;
-            const float *x0 = xb + j * 64;
-            const float *x1 = x0 + 32;
+            const uint32_t *q4 = (const uint32_t *)(blk.qs + j * 32);
+            const float4 *x0 = (const float4 *)(xb + j * 64);
+            const float4 *x1 = (const float4 *)(xb + j * 64 + 32);
             float s0 = 0.0f, sx0 = 0.0f, s1 = 0.0f, sx1 = 0.0f;
 #pragma unroll
-            for (int l = 0; l < 32; l++) {
-                uint8_t qv = q[l];
-                s0  += (float)(qv & 0x0F) * x0[l];
-                sx0 += x0[l];
-                s1  += (float)(qv >> 4)   * x1[l];
-                sx1 += x1[l];
+            for (int i = 0; i < 8; i++) {
+                uint32_t qw = __ldg(q4 + i);
+                float4 a0 = __ldg(x0 + i);
+                float4 a1 = __ldg(x1 + i);
+                sx0 += a0.x + a0.y + a0.z + a0.w;
+                sx1 += a1.x + a1.y + a1.z + a1.w;
+                s0 += (float)( qw        & 0x0Fu) * a0.x
+                    + (float)((qw >>  8) & 0x0Fu) * a0.y
+                    + (float)((qw >> 16) & 0x0Fu) * a0.z
+                    + (float)((qw >> 24) & 0x0Fu) * a0.w;
+                s1 += (float)((qw >>  4) & 0x0Fu) * a1.x
+                    + (float)((qw >> 12) & 0x0Fu) * a1.y
+                    + (float)((qw >> 20) & 0x0Fu) * a1.z
+                    + (float)((qw >> 28) & 0x0Fu) * a1.w;
             }
             bsum += d0 * s0 - min0 * sx0 + d1 * s1 - min1 * sx1;
         }
