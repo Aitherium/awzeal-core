@@ -723,6 +723,19 @@ __global__ void k_hc_post_apply(
     }
 }
 
+__global__ void k_hc_mean_reduce(
+    const float * __restrict__ H,
+    float * __restrict__ out,
+    int n_embd, int hc_mult
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_embd) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc_mult; s++) acc += H[(size_t)s * n_embd + i];
+        out[i] = acc / (float)hc_mult;
+    }
+}
+
 __global__ void k_hc_head_pre(
     const float * __restrict__ mixes,
     const float * __restrict__ hc_scale,
@@ -1768,6 +1781,12 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     e->n_hca_layers  = 0;
     for (int il = 0; il < e->n_layer; il++) {
         int r = e->L[il].compress_ratio;
+        /* DeepSeek-V4.1 (552B) uses compress_ratios 1/2 with sparse compressor layers;
+         * fall back to full KV attention whenever compressor weights are absent or ratio != 4/128. */
+        if (r != 0 && ((r != 4 && r != 128) || e->L[il].attn_comp_wkv.ptr == nullptr)) {
+            e->L[il].compress_ratio = 0;
+            r = 0;
+        }
         if (r == 0) {
             e->L[il].kv_slot_idx  = e->n_full_layers++;
             e->L[il].swa_slot_idx = -1;
@@ -2149,15 +2168,19 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
 
     /* 3. Final Head (only when logits requested) */
     if (compute_logits) {
-        k_rmsnorm<<<1, 256, 0, st>>>(H_cur, nullptr, e->d_flat_norm, hc_dim, e->rms_eps);
-        k_gemv_any<<<(hc + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
-            e->hc_head_fn.ptr, e->hc_head_fn.wtype, e->d_flat_norm, e->d_hc_mixes, hc, hc_dim, 1.0f
-        );
-        k_hc_head_pre<<<1, 32, 0, st>>>(
-            e->d_hc_mixes, (const float *)e->hc_head_scale.ptr, (const float *)e->hc_head_base.ptr,
-            e->d_hc_pre, hc, e->hc_eps
-        );
-        k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        if (e->hc_head_fn.ptr != nullptr && e->hc_head_scale.ptr != nullptr && e->hc_head_base.ptr != nullptr) {
+            k_rmsnorm<<<1, 256, 0, st>>>(H_cur, nullptr, e->d_flat_norm, hc_dim, e->rms_eps);
+            k_gemv_any<<<(hc + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                e->hc_head_fn.ptr, e->hc_head_fn.wtype, e->d_flat_norm, e->d_hc_mixes, hc, hc_dim, 1.0f
+            );
+            k_hc_head_pre<<<1, 32, 0, st>>>(
+                e->d_hc_mixes, (const float *)e->hc_head_scale.ptr, (const float *)e->hc_head_base.ptr,
+                e->d_hc_pre, hc, e->hc_eps
+            );
+            k_hc_pre_apply<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_hc_pre, e->d_cur, n_embd, hc);
+        } else {
+            k_hc_mean_reduce<<<(n_embd + 255) / 256, 256, 0, st>>>(H_cur, e->d_cur, n_embd, hc);
+        }
         k_rmsnorm<<<1, 256, 0, st>>>(e->d_cur, (const float *)e->output_norm.ptr, e->d_norm, n_embd, e->rms_eps);
         k_gemv_any<<<(e->n_vocab + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
             e->output.ptr, e->output.wtype, e->d_norm, e->d_logits, e->n_vocab, n_embd, 1.0f
