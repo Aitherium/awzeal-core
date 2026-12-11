@@ -136,6 +136,7 @@ def load_pp_stage(
     max_ctx: int = 4096,
     n_slots: int = 1,
     capture: bool = False,
+    engram_gguf: str = "",
 ):
     kvs, tensors, data_start = parse_gguf(gguf_path)
     arch = kvs.get("general.architecture", "deepseek41")
@@ -193,15 +194,23 @@ def load_pp_stage(
     # Configure Engram if any Engram layer falls in [layer_start, layer_end)
     e_lids = kvs.get(f"{arch}.engram.layer_ids", [])
     fd = os.open(gguf_path, os.O_RDONLY)
+    engram_fd = -1
     if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
-        e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
-        e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+        if engram_gguf:
+            _, e_tensors, e_data_start = parse_gguf(engram_gguf)
+            engram_fd = os.open(engram_gguf, os.O_RDONLY)
+            e_offs = [e_data_start + e_tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+            e_wt = [e_tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+        else:
+            engram_fd = os.dup(fd)
+            e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+            e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
         mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
         primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
         offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
         tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
         lib.dsv4_configure_engram(
-            h, fd, len(e_lids),
+            h, engram_fd, len(e_lids),
             (ctypes.c_int32 * len(e_lids))(*e_lids),
             (ctypes.c_uint64 * len(e_offs))(*e_offs),
             (ctypes.c_int32 * len(e_wt))(*e_wt),
@@ -214,6 +223,7 @@ def load_pp_stage(
             (ctypes.c_uint32 * len(offs))(*offs), len(primes),
             (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
         )
+        print(f"[pp-stage] Engram configured from {engram_gguf or gguf_path} (fd={engram_fd}, layers={e_lids})", flush=True)
 
     t0 = time.time()
     loaded = 0
@@ -246,7 +256,7 @@ def load_pp_stage(
         f"tensors={loaded} in {time.time()-t0:.1f}s (hc_dim={hc*n_embd})",
         flush=True,
     )
-    return h, hc, n_embd
+    return h, hc, n_embd, engram_fd
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -263,9 +273,10 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 def run_worker(args) -> None:
     lib = bind_dsv4_lib(args.lib)
-    h, hc, n_embd = load_pp_stage(
+    h, hc, n_embd, engram_fd = load_pp_stage(
         lib, args.gguf, args.layer_start, args.layer_end,
         has_embed=0, has_head=args.has_head, max_ctx=args.max_ctx, capture=args.capture,
+        engram_gguf=args.engram_gguf,
     )
     hc_dim = hc * n_embd
     in_h_f32 = np.empty(hc_dim, dtype=np.float32)
@@ -335,6 +346,127 @@ def run_worker(args) -> None:
     finally:
         srv.close()
         lib.q4_destroy_v2(h)
+        if engram_fd >= 0:
+            os.close(engram_fd)
+
+
+def load_gguf_vocab(path: str) -> list[str]:
+    with open(path, "rb") as f:
+        magic, ver, _, n_kv = struct.unpack("<4sIQQ", f.read(24))
+        assert magic == b"GGUF" and ver == 3
+
+        def read_str():
+            n = struct.unpack("<Q", f.read(8))[0]
+            return f.read(n).decode("utf-8", "replace")
+
+        def skip_val(t):
+            if t in (0, 1, 7): f.seek(1, 1)
+            elif t in (2, 3): f.seek(2, 1)
+            elif t in (4, 5, 6): f.seek(4, 1)
+            elif t in (10, 11, 12): f.seek(8, 1)
+            elif t == 8: f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+            elif t == 9:
+                et, cnt = struct.unpack("<IQ", f.read(12))
+                if et in (4, 5, 6): f.seek(cnt * 4, 1)
+                elif et in (0, 1, 7): f.seek(cnt, 1)
+                elif et in (10, 11, 12): f.seek(cnt * 8, 1)
+                else:
+                    for _ in range(cnt):
+                        skip_val(et)
+
+        for _ in range(n_kv):
+            k = read_str()
+            vt = struct.unpack("<I", f.read(4))[0]
+            if k == "tokenizer.ggml.tokens" and vt == 9:
+                et, cnt = struct.unpack("<IQ", f.read(12))
+                assert et == 8
+                return [read_str() for _ in range(cnt)]
+            skip_val(vt)
+    return []
+
+
+def run_coordinator(args) -> None:
+    lib = bind_dsv4_lib(args.lib)
+    vocab = load_gguf_vocab(args.gguf)
+    h, hc, n_embd, engram_fd = load_pp_stage(
+        lib, args.gguf, args.layer_start, args.layer_end,
+        has_embed=1, has_head=0, max_ctx=args.max_ctx, capture=args.capture,
+        engram_gguf=args.engram_gguf,
+    )
+    hc_dim = hc * n_embd
+    out_h_f32 = np.empty(hc_dim, dtype=np.float32)
+    out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
+    out_pre = np.empty(hc, dtype=np.float32)
+
+    prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
+    sock = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    print(
+        f"[pp-coord] connected to {args.peer_host}:{args.peer_port} "
+        f"fp16={args.fp16} prompt_len={len(prompt_ids)} max_tokens={args.max_tokens}",
+        flush=True,
+    )
+
+    def step_remote(slot: int, tid: int, pos: int, comp_log: int) -> tuple[int, float, float]:
+        t0 = time.perf_counter()
+        if args.fp16:
+            rc = lib.dsv4_pp_step_fp16(
+                h, slot, tid, pos, 0, 0,
+                out_h_f16.ctypes.data, out_pre.ctypes.data, 0, 0,
+            )
+            assert rc == 0
+            t1 = time.perf_counter()
+            flags = (1 if comp_log else 0) | 2
+            sock.sendall(struct.pack("<4i", slot, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes())
+        else:
+            rc = lib.dsv4_pp_step_f32(
+                h, slot, tid, pos, 0, 0,
+                out_h_f32.ctypes.data, out_pre.ctypes.data, 0, 0,
+            )
+            assert rc == 0
+            t1 = time.perf_counter()
+            flags = 1 if comp_log else 0
+            sock.sendall(struct.pack("<4i", slot, tid, pos, flags) + out_h_f32.tobytes() + out_pre.tobytes())
+        next_tok = struct.unpack("<i", recv_exact(sock, 4))[0]
+        t2 = time.perf_counter()
+        return next_tok, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+
+    try:
+        t_start = time.perf_counter()
+        pos = 0
+        next_tok = 0
+        for i, tid in enumerate(prompt_ids):
+            comp_log = 1 if (i + 1 == len(prompt_ids)) else 0
+            next_tok, s0_ms, s1_ms = step_remote(0, tid, pos, comp_log)
+            pos += 1
+        ttft_ms = (time.perf_counter() - t_start) * 1000.0
+        gen_ids = [next_tok]
+        s0_list, s1_list = [], []
+        t_dec0 = time.perf_counter()
+        for _ in range(args.max_tokens - 1):
+            if next_tok in (1, 2):
+                break
+            next_tok, s0_ms, s1_ms = step_remote(0, next_tok, pos, 1)
+            pos += 1
+            gen_ids.append(next_tok)
+            s0_list.append(s0_ms)
+            s1_list.append(s1_ms)
+        dec_s = time.perf_counter() - t_dec0
+        tps = len(s0_list) / dec_s if dec_s > 0 and s0_list else 0.0
+        text = "".join(vocab[t].replace("Ġ", " ").replace("Ċ", "\n") for t in gen_ids if 0 <= t < len(vocab))
+        print(f"[pp-coord] TTFT={ttft_ms:.1f} ms | batch=1 decode={tps:.2f} tok/s ({len(gen_ids)} tok)", flush=True)
+        if s0_list:
+            print(
+                f"[pp-coord] median stage0={np.median(s0_list):.2f} ms | median hop+stage1={np.median(s1_list):.2f} ms",
+                flush=True,
+            )
+        print(f"[pp-coord] generated_ids={gen_ids}", flush=True)
+        print(f"[pp-coord] text={text!r}", flush=True)
+    finally:
+        sock.close()
+        lib.q4_destroy_v2(h)
+        if engram_fd >= 0:
+            os.close(engram_fd)
 
 
 def run_ping_bench_server(host: str, port: int, hc_dim: int, fp16: bool) -> None:
@@ -386,19 +518,24 @@ def run_ping_bench_client(host: str, port: int, hc_dim: int, fp16: bool, iters: 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AitherMesh 40 KiB / 80 KiB Layer-Split PP Transport")
-    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker"], required=True)
+    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
+    ap.add_argument("--peer-host", default="100.64.0.2")
+    ap.add_argument("--peer-port", type=int, default=8139)
     ap.add_argument("--hc-dim", type=int, default=4 * 5120)
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--lib", default="")
     ap.add_argument("--gguf", default="")
+    ap.add_argument("--engram-gguf", default="")
     ap.add_argument("--layer-start", type=int, default=30)
     ap.add_argument("--layer-end", type=int, default=40)
     ap.add_argument("--has-head", type=int, default=1)
     ap.add_argument("--max-ctx", type=int, default=4096)
     ap.add_argument("--capture", action="store_true")
+    ap.add_argument("--prompt-ids", default="0,128803,1492,374,279,6864,315,9822,30,128804")
+    ap.add_argument("--max-tokens", type=int, default=48)
     args = ap.parse_args()
     if args.mode == "bench-server":
         run_ping_bench_server(args.host, args.port, args.hc_dim, args.fp16)
@@ -406,6 +543,8 @@ def main() -> int:
         run_ping_bench_client(args.host, args.port, args.hc_dim, args.fp16, args.iters)
     elif args.mode == "worker":
         run_worker(args)
+    elif args.mode == "coordinator":
+        run_coordinator(args)
     return 0
 
 
