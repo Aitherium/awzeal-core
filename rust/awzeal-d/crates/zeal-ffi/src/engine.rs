@@ -541,7 +541,10 @@ impl Qwen4Engine {
         let mut gpu_weight_bytes = 0usize;
         let mut scratch_buf = Vec::new();
         for tensor in gguf.tensors() {
-            if tensor.name == "per_layer_token_embd.weight" {
+            if tensor.name == "per_layer_token_embd.weight"
+                || tensor.name.ends_with(".engram_embd.weight")
+                || tensor.name.ends_with(".engram_keys.weight")
+            {
                 continue;
             }
             gguf.pread_tensor(tensor, &mut scratch_buf)?;
