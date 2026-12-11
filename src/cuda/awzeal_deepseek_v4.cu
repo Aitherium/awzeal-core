@@ -2262,6 +2262,12 @@ void dsv4_configure(
     e->indexer_top_k = indexer_top_k;
     e->is_v41 = is_v41;
     e->has_q_rms_norm = is_v41 ? 0 : 1;
+    if (is_v41) {
+        for (int il = 0; il < DSV4_MAX_LAYERS; il++) {
+            e->L[il].swiglu_clamp_exp = 0.0f;
+            e->L[il].swiglu_clamp_shexp = 0.0f;
+        }
+    }
 }
 
 void dsv4_set_layer_arrays(
@@ -2520,6 +2526,14 @@ int q4_capture_graph(void *handle) {
                 fprintf(stderr, "[awzeal-dsv4] warmup failed before graph capture: %s\n", cudaGetErrorString(werr));
                 return -1;
             }
+            float h_log[8] = {0};
+            cudaMemcpy(h_log, e->d_logits, 8 * sizeof(float), cudaMemcpyDeviceToHost);
+            int32_t out_t = -1;
+            cudaMemcpy(&out_t, e->d_out_tok, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            float h_cur0[4] = {0};
+            cudaMemcpy(h_cur0, e->d_cur, 4 * sizeof(float), cudaMemcpyDeviceToHost);
+            fprintf(stderr, "[awzeal-dsv4] warmup tok0->%d cur=[%.3g,%.3g,%.3g,%.3g] logits[0..3]=[%.3g,%.3g,%.3g,%.3g]\n",
+                    out_t, h_cur0[0], h_cur0[1], h_cur0[2], h_cur0[3], h_log[0], h_log[1], h_log[2], h_log[3]);
         }
         cudaError_t err = cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeRelaxed);
         if (err != cudaSuccess) return -1;
