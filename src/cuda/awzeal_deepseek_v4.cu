@@ -1211,6 +1211,7 @@ __global__ void k_dsv4_moe_route(
     const int32_t * __restrict__ d_tok_id,
     int32_t * __restrict__ out_eids,          /* [top_k] */
     float * __restrict__ out_weights,         /* [top_k] */
+    const uint8_t * __restrict__ lb2_blob,    /* optional LB2 v3 blob to mask pruned experts */
     int n_experts, int top_k,
     int norm_w, float w_scale, int is_v41
 ) {
@@ -1218,10 +1219,28 @@ __global__ void k_dsv4_moe_route(
     __shared__ float s_sel[512];
     const int tid = threadIdx.x;
 
+    const int32_t *dslots = nullptr;
+    const uint64_t *offs  = nullptr;
+    if (lb2_blob != nullptr) {
+        const lb2_v3_dir *dir = (const lb2_v3_dir *)lb2_blob;
+        if (dir->magic == LB2_MAGIC && dir->version == LB2_VER_V3) {
+            if (dir->flags & LB2_FLAG_HYBRID_SPARSE) {
+                dslots = (const int32_t *)(lb2_blob + dir->off_dense_slots);
+            }
+            offs = (const uint64_t *)(lb2_blob + dir->off_offsets);
+        }
+    }
+
     for (int e = tid; e < n_experts && e < 512; e += blockDim.x) {
-        float p = sqrtf(d_softplus(router_logits[e]));
+        bool pruned = false;
+        if (offs != nullptr) {
+            bool has_hot  = (dslots != nullptr && dslots[e] >= 0);
+            bool has_cold = (offs[e] != 0xFFFFFFFFFFFFFFFFull);
+            if (!has_hot && !has_cold) pruned = true;
+        }
+        float p = pruned ? 0.0f : sqrtf(d_softplus(router_logits[e]));
         s_probs[e] = p;
-        s_sel[e] = exp_probs_b ? (p + exp_probs_b[e]) : p;
+        s_sel[e] = pruned ? -FLT_MAX : (exp_probs_b ? (p + exp_probs_b[e]) : p);
     }
     __syncthreads();
 
@@ -2102,9 +2121,10 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         );
         const int32_t *tid2eid = (il < e->hash_layer_count) ? (const int32_t *)L.ffn_gate_tid2eid.ptr : nullptr;
         const float   *probs_b = (il < e->hash_layer_count) ? nullptr : (const float *)L.exp_probs_b.ptr;
+        const uint8_t *lb2_mask = (L.ffn_gate_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_gate_exps.ptr : nullptr;
         k_dsv4_moe_route<<<1, 256, 0, st>>>(
             e->d_router_logits, probs_b, tid2eid, e->d_tok_id,
-            e->d_eids, e->d_eweights, e->n_experts, top_k,
+            e->d_eids, e->d_eweights, lb2_mask, e->n_experts, top_k,
             e->expert_weights_norm, e->expert_weights_scale, e->is_v41
         );
 
