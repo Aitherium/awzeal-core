@@ -1204,6 +1204,18 @@ __global__ void k_dsv4_attn_decode(
 
 /* Compute probs[e] = sqrt(softplus(logits[e])), select top-k experts (or hash tid2eid for il < hash_layers),
  * normalize weights and scale by expert_weights_scale. Single-block (256 threads). */
+static __device__ __forceinline__ bool lb2_expert_present(const uint8_t *blob, int e) {
+    if (blob == nullptr) return true;
+    const lb2_v3_dir *dir = (const lb2_v3_dir *)blob;
+    if (dir->magic != LB2_MAGIC || dir->version != LB2_VER_V3) return true;
+    if ((dir->flags & LB2_FLAG_HYBRID_SPARSE) && dir->off_dense_slots != 0) {
+        const int32_t *dslots = (const int32_t *)(blob + dir->off_dense_slots);
+        if (dslots[e] >= 0) return true;
+    }
+    const uint64_t *offs = (const uint64_t *)(blob + dir->off_offsets);
+    return offs[e] != 0xFFFFFFFFFFFFFFFFull;
+}
+
 __global__ void k_dsv4_moe_route(
     const float * __restrict__ router_logits, /* [n_experts] */
     const float * __restrict__ exp_probs_b,   /* [n_experts] or nullptr */
@@ -1211,7 +1223,9 @@ __global__ void k_dsv4_moe_route(
     const int32_t * __restrict__ d_tok_id,
     int32_t * __restrict__ out_eids,          /* [top_k] */
     float * __restrict__ out_weights,         /* [top_k] */
-    const uint8_t * __restrict__ lb2_blob,    /* optional LB2 v3 blob to mask pruned experts */
+    const uint8_t * __restrict__ lb2_g,       /* optional LB2 v3 gate blob */
+    const uint8_t * __restrict__ lb2_u,       /* optional LB2 v3 up blob */
+    const uint8_t * __restrict__ lb2_d,       /* optional LB2 v3 down blob */
     int n_experts, int top_k,
     int norm_w, float w_scale, int is_v41
 ) {
@@ -1219,28 +1233,13 @@ __global__ void k_dsv4_moe_route(
     __shared__ float s_sel[512];
     const int tid = threadIdx.x;
 
-    const int32_t *dslots = nullptr;
-    const uint64_t *offs  = nullptr;
-    if (lb2_blob != nullptr) {
-        const lb2_v3_dir *dir = (const lb2_v3_dir *)lb2_blob;
-        if (dir->magic == LB2_MAGIC && dir->version == LB2_VER_V3) {
-            if (dir->flags & LB2_FLAG_HYBRID_SPARSE) {
-                dslots = (const int32_t *)(lb2_blob + dir->off_dense_slots);
-            }
-            offs = (const uint64_t *)(lb2_blob + dir->off_offsets);
-        }
-    }
-
     for (int e = tid; e < n_experts && e < 512; e += blockDim.x) {
-        bool pruned = false;
-        if (offs != nullptr) {
-            bool has_hot  = (dslots != nullptr && dslots[e] >= 0);
-            bool has_cold = (offs[e] != 0xFFFFFFFFFFFFFFFFull);
-            if (!has_hot && !has_cold) pruned = true;
-        }
-        float p = pruned ? 0.0f : sqrtf(d_softplus(router_logits[e]));
+        bool ok = lb2_expert_present(lb2_g, e)
+               && lb2_expert_present(lb2_u, e)
+               && lb2_expert_present(lb2_d, e);
+        float p = ok ? sqrtf(d_softplus(router_logits[e])) : 0.0f;
         s_probs[e] = p;
-        s_sel[e] = pruned ? -FLT_MAX : (exp_probs_b ? (p + exp_probs_b[e]) : p);
+        s_sel[e] = ok ? (exp_probs_b ? (p + exp_probs_b[e]) : p) : -FLT_MAX;
     }
     __syncthreads();
 
@@ -2121,10 +2120,12 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         );
         const int32_t *tid2eid = (il < e->hash_layer_count) ? (const int32_t *)L.ffn_gate_tid2eid.ptr : nullptr;
         const float   *probs_b = (il < e->hash_layer_count) ? nullptr : (const float *)L.exp_probs_b.ptr;
-        const uint8_t *lb2_mask = (L.ffn_gate_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_gate_exps.ptr : nullptr;
+        const uint8_t *lb2_g = (L.ffn_gate_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_gate_exps.ptr : nullptr;
+        const uint8_t *lb2_u = (L.ffn_up_exps.wtype   == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_up_exps.ptr   : nullptr;
+        const uint8_t *lb2_d = (L.ffn_down_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_down_exps.ptr : nullptr;
         k_dsv4_moe_route<<<1, 256, 0, st>>>(
             e->d_router_logits, probs_b, tid2eid, e->d_tok_id,
-            e->d_eids, e->d_eweights, lb2_mask, e->n_experts, top_k,
+            e->d_eids, e->d_eweights, lb2_g, lb2_u, lb2_d, e->n_experts, top_k,
             e->expert_weights_norm, e->expert_weights_scale, e->is_v41
         );
 
@@ -2144,13 +2145,15 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             k_quant_act32_f32<<<((n_embd >> 5) + 7) / 8, 256, 0, st>>>(
                 e->d_norm, n_embd, 1, e->d_aq_cur, e->d_ad_cur
             );
-            dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
-            k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                (const uint8_t *)L.ffn_gate_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zg, 0, n_embd, e->lb2_r_max
-            );
-            k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                (const uint8_t *)L.ffn_up_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zu, 0, n_embd, e->lb2_r_max
-            );
+            if (e->lb2_r_max > 0) {
+                dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
+                k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
+                    (const uint8_t *)L.ffn_gate_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zg, 0, n_embd, e->lb2_r_max
+                );
+                k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
+                    (const uint8_t *)L.ffn_up_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zu, 0, n_embd, e->lb2_r_max
+                );
+            }
             dim3 g_gu((n_ff + LB2_WARPS - 1) / LB2_WARPS, top_k);
             k_moe_gate_up_lb2<<<g_gu, LB2_THREADS, 0, st>>>(
                 (const uint8_t *)L.ffn_gate_exps.ptr, (const uint8_t *)L.ffn_up_exps.ptr,
@@ -2175,10 +2178,12 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         } else if (et_d == GGML_LB2_BIN) {
             dim3 g_q(((n_ff >> 5) + 7) / 8, top_k);
             k_quant_act32_f32<<<g_q, 256, 0, st>>>(e->d_moe_act, n_ff, top_k, e->d_aq_exp, e->d_ad_exp);
-            dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
-            k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                (const uint8_t *)L.ffn_down_exps.ptr, e->d_moe_act, e->d_eids, e->d_lb2_zd, 1, n_ff, e->lb2_r_max
-            );
+            if (e->lb2_r_max > 0) {
+                dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
+                k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
+                    (const uint8_t *)L.ffn_down_exps.ptr, e->d_moe_act, e->d_eids, e->d_lb2_zd, 1, n_ff, e->lb2_r_max
+                );
+            }
             k_moe_down_lb2<<<(n_embd + LB2_WARPS - 1) / LB2_WARPS, LB2_THREADS, 0, st>>>(
                 (const uint8_t *)L.ffn_down_exps.ptr, e->d_lb2_zd, e->d_ad_exp, (const uint4 *)e->d_aq_exp,
                 e->d_eids, e->d_eweights, e->d_cur, n_ff, n_embd, top_k, e->lb2_r_max
