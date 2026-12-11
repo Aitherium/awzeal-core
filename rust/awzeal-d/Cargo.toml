@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zeal-ffi",
     "crates/zeal-server",
+    "crates/zeal-quant-stream",
 ]
 
 [profile.release]
