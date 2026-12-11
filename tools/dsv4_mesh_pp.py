@@ -4,15 +4,18 @@ for AitherApex-552B / 284B across AitherMesh (DGX Spark + RTX 5090 + optional aw
 
 Wire protocol (persistent TCP_NODELAY socket):
   Req:  struct("<4i") (slot, tok_id, pos, flags)
+          flags & 1: compute_logits
+          flags & 2: fp16_mode (40 KiB H payload vs 80 KiB F32)
         + H payload (hc*n_embd*2 B if fp16 else hc*n_embd*4 B)
         + pre_prev (hc*4 B)
-  Resp: struct("<i") (out_tok) when final stage (has_head=1),
+  Resp: struct("<i") (out_tok) when worker has_head=1,
         else H payload + pre_prev for multi-hop 3-node chaining.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
+import os
 import socket
 import struct
 import time
@@ -31,6 +34,13 @@ def bind_dsv4_lib(lib_path: str):
     )
     lib.dsv4_set_layer_arrays.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     lib.dsv4_set_layer_range.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.dsv4_configure_engram.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int,
+    ]
     lib.q4_load_global.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     lib.q4_load_layer_tensor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
     lib.q4_capture_graph.argtypes = [ctypes.c_void_p]
@@ -38,6 +48,205 @@ def bind_dsv4_lib(lib_path: str):
     lib.dsv4_pp_step_fp16.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     lib.q4_destroy_v2.argtypes = [ctypes.c_void_p]
     return lib
+
+
+def parse_gguf(path: str):
+    with open(path, "rb") as f:
+        magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
+        assert magic == b"GGUF" and ver == 3
+
+        def read_str():
+            n = struct.unpack("<Q", f.read(8))[0]
+            return f.read(n).decode("utf-8", "replace")
+
+        def read_val(t):
+            if t == 0: return struct.unpack("<B", f.read(1))[0]
+            if t == 1: return struct.unpack("<b", f.read(1))[0]
+            if t == 2: return struct.unpack("<H", f.read(2))[0]
+            if t == 3: return struct.unpack("<h", f.read(2))[0]
+            if t == 4: return struct.unpack("<I", f.read(4))[0]
+            if t == 5: return struct.unpack("<i", f.read(4))[0]
+            if t == 6: return struct.unpack("<f", f.read(4))[0]
+            if t == 7: return struct.unpack("<?", f.read(1))[0]
+            if t == 8: return read_str()
+            if t == 9:
+                et, cnt = struct.unpack("<IQ", f.read(12))
+                if et in (4, 5, 6):
+                    fmt = {4: "I", 5: "i", 6: "f"}[et]
+                    return list(struct.unpack(f"<{cnt}{fmt}", f.read(cnt * 4)))
+                return [read_val(et) for _ in range(cnt)]
+            if t == 10: return struct.unpack("<Q", f.read(8))[0]
+            if t == 11: return struct.unpack("<q", f.read(8))[0]
+            if t == 12: return struct.unpack("<d", f.read(8))[0]
+
+        kvs = {}
+        for _ in range(n_kv):
+            k = read_str()
+            vt = struct.unpack("<I", f.read(4))[0]
+            if k.startswith("tokenizer."):
+                if vt == 8:
+                    f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+                elif vt == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if et in (4, 5, 6):
+                        f.seek(cnt * 4, 1)
+                    elif et == 8:
+                        for _ in range(cnt):
+                            f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+                    else:
+                        for _ in range(cnt):
+                            read_val(et)
+                else:
+                    read_val(vt)
+            else:
+                kvs[k] = read_val(vt)
+
+        tensors = {}
+        for _ in range(n_tensors):
+            name = read_str()
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = [struct.unpack("<Q", f.read(8))[0] for _ in range(nd)]
+            tt, off = struct.unpack("<IQ", f.read(12))
+            tensors[name] = (dims, tt, off)
+        data_start = (f.tell() + 31) & ~31
+    return kvs, tensors, data_start
+
+
+def tensor_nbytes(dims, tt: int) -> int:
+    ne = 1
+    for d in dims:
+        ne *= d
+    if tt == 0: return ne * 4
+    if tt in (1, 30): return ne * 2
+    if tt == 8: return (ne // 32) * 34
+    if tt == 12: return (ne // 256) * 144
+    if tt == 13: return (ne // 256) * 176
+    if tt == 14: return (ne // 256) * 210
+    if tt == 150: return dims[0]
+    raise ValueError(f"unsupported ggml_type={tt} dims={dims}")
+
+
+def load_pp_stage(
+    lib,
+    gguf_path: str,
+    layer_start: int,
+    layer_end: int,
+    has_embed: int,
+    has_head: int,
+    max_ctx: int = 4096,
+    n_slots: int = 1,
+    capture: bool = False,
+):
+    kvs, tensors, data_start = parse_gguf(gguf_path)
+    arch = kvs.get("general.architecture", "deepseek41")
+    is_v41 = 1 if arch == "deepseek41" else 0
+    n_layer = int(kvs[f"{arch}.block_count"])
+    n_embd = int(kvs[f"{arch}.embedding_length"])
+    n_vocab = int(tensors["token_embd.weight"][0][1]) if "token_embd.weight" in tensors else 129280
+    n_head = int(kvs[f"{arch}.attention.head_count"])
+    hd = int(kvs[f"{arch}.attention.key_length"])
+    n_rot = int(kvs[f"{arch}.rope.dimension_count"])
+    q_rank = int(kvs[f"{arch}.attention.q_lora_rank"])
+    o_groups = int(kvs[f"{arch}.attention.output_group_count"])
+    o_rank = int(kvs[f"{arch}.attention.output_lora_rank"])
+    n_swa = int(kvs[f"{arch}.attention.sliding_window"])
+    n_exp = int(kvs[f"{arch}.expert_count"])
+    top_k = int(kvs[f"{arch}.expert_used_count"])
+    n_ff = int(kvs[f"{arch}.expert_feed_forward_length"])
+    n_sh = int(kvs.get(f"{arch}.expert_shared_count", 1))
+    w_scale = float(kvs.get(f"{arch}.expert_weights_scale", 1.5))
+    w_norm = int(bool(kvs.get(f"{arch}.expert_weights_norm", True)))
+    hc = int(kvs.get(f"{arch}.hyper_connection.count", 4))
+    hc_sk = int(kvs.get(f"{arch}.hyper_connection.sinkhorn_iterations", 20))
+    hc_eps = float(kvs.get(f"{arch}.hyper_connection.epsilon", 1e-6))
+    hash_l = int(kvs.get(f"{arch}.hash_layer_count", 0 if is_v41 else 3))
+    rms_eps = float(kvs[f"{arch}.attention.layer_norm_rms_epsilon"])
+    rope_base = float(kvs.get(f"{arch}.rope.freq_base", 10000.0))
+    comp_base = float(kvs.get(f"{arch}.attention.compress_rope_freq_base", 160000.0))
+    y_fac = float(kvs.get(f"{arch}.rope.scaling.factor", 16.0))
+    y_orig = int(kvs.get(f"{arch}.rope.scaling.original_context_length", 65536))
+    y_bf = float(kvs.get(f"{arch}.rope.scaling.yarn_beta_fast", 32.0))
+    y_bs = float(kvs.get(f"{arch}.rope.scaling.yarn_beta_slow", 1.0))
+    idx_nh = int(kvs.get(f"{arch}.attention.indexer.head_count", 32))
+    idx_hd = int(kvs.get(f"{arch}.attention.indexer.key_length", 128))
+    idx_tk = int(kvs.get(f"{arch}.attention.indexer.top_k", 512))
+
+    h = lib.q4_create_v2(max_ctx, n_slots, max(4, (max_ctx + 63) // 64), 0, rms_eps, rope_base)
+    lib.dsv4_configure(
+        h, n_layer, n_embd, n_vocab, n_head, hd, n_rot, q_rank, o_groups, o_rank,
+        n_swa, n_exp, top_k, n_ff, n_sh, w_scale, w_norm,
+        hc, hc_sk, hc_eps, hash_l, comp_base, y_fac, y_orig, y_bf, y_bs,
+        idx_nh, idx_hd, idx_tk, is_v41,
+    )
+    ratios = kvs.get(f"{arch}.attention.compress_ratios", [0] * n_layer)[:n_layer]
+    ce = kvs.get(f"{arch}.swiglu_clamp_exp", [10.0] * n_layer)[:n_layer]
+    cs = kvs.get(f"{arch}.swiglu_clamp_shexp", ce)[:n_layer]
+    lib.dsv4_set_layer_arrays(
+        h,
+        (ctypes.c_int32 * n_layer)(*ratios),
+        (ctypes.c_float * n_layer)(*ce),
+        (ctypes.c_float * n_layer)(*cs),
+        n_layer,
+    )
+    lib.dsv4_set_layer_range(h, layer_start, layer_end, has_embed, has_head)
+
+    # Configure Engram if any Engram layer falls in [layer_start, layer_end)
+    e_lids = kvs.get(f"{arch}.engram.layer_ids", [])
+    fd = os.open(gguf_path, os.O_RDONLY)
+    if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
+        e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+        e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+        mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
+        primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
+        offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
+        tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
+        lib.dsv4_configure_engram(
+            h, fd, len(e_lids),
+            (ctypes.c_int32 * len(e_lids))(*e_lids),
+            (ctypes.c_uint64 * len(e_offs))(*e_offs),
+            (ctypes.c_int32 * len(e_wt))(*e_wt),
+            int(kvs[f"{arch}.engram.max_ngram_size"]),
+            int(kvs[f"{arch}.engram.n_heads"]),
+            int(kvs[f"{arch}.engram.head_dim"]),
+            int(kvs[f"{arch}.engram.pad_id"]),
+            (ctypes.c_uint64 * len(mults))(*mults), len(mults),
+            (ctypes.c_uint32 * len(primes))(*primes),
+            (ctypes.c_uint32 * len(offs))(*offs), len(primes),
+            (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
+        )
+
+    t0 = time.time()
+    loaded = 0
+    for name, (dims, tt, off) in tensors.items():
+        if name.endswith(".engram_embd.weight") or name.endswith(".engram_keys.weight"):
+            continue
+        if not name.startswith("blk."):
+            if (name == "token_embd.weight" and not has_embed) or (
+                name in ("output_norm.weight", "output.weight") and not has_head
+            ):
+                continue
+            nb = tensor_nbytes(dims, tt)
+            raw = os.pread(fd, nb, data_start + off)
+            assert lib.q4_load_global(h, name.encode(), raw, nb, tt) == 0
+            loaded += 1
+        else:
+            il = int(name.split(".")[1])
+            if il < layer_start or il >= layer_end:
+                continue
+            suf = ".".join(name.split(".")[2:])
+            nb = tensor_nbytes(dims, tt)
+            raw = os.pread(fd, nb, data_start + off)
+            assert lib.q4_load_layer_tensor(h, il, suf.encode(), raw, nb, tt, 0) == 0
+            loaded += 1
+    os.close(fd)
+    if capture:
+        assert lib.q4_capture_graph(h) == 0
+    print(
+        f"[pp-stage] loaded [{layer_start},{layer_end}) embed={has_embed} head={has_head} "
+        f"tensors={loaded} in {time.time()-t0:.1f}s (hc_dim={hc*n_embd})",
+        flush=True,
+    )
+    return h, hc, n_embd
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -52,21 +261,95 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+def run_worker(args) -> None:
+    lib = bind_dsv4_lib(args.lib)
+    h, hc, n_embd = load_pp_stage(
+        lib, args.gguf, args.layer_start, args.layer_end,
+        has_embed=0, has_head=args.has_head, max_ctx=args.max_ctx, capture=args.capture,
+    )
+    hc_dim = hc * n_embd
+    in_h_f32 = np.empty(hc_dim, dtype=np.float32)
+    out_h_f32 = np.empty(hc_dim, dtype=np.float32)
+    in_h_f16 = np.empty(hc_dim, dtype=np.uint16)
+    out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
+    in_pre = np.empty(hc, dtype=np.float32)
+    out_pre = np.empty(hc, dtype=np.float32)
+    out_tok = ctypes.c_int32(0)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, args.port))
+    srv.listen(4)
+    print(f"[pp-worker] READY on {args.host}:{args.port} layers=[{args.layer_start},{args.layer_end}) head={args.has_head}", flush=True)
+
+    try:
+        while True:
+            conn, addr = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            print(f"[pp-worker] peer connected: {addr}", flush=True)
+            try:
+                while True:
+                    hdr = recv_exact(conn, 16)
+                    slot, tid, pos, flags = struct.unpack("<4i", hdr)
+                    if tid < 0:
+                        return
+                    comp_log = flags & 1
+                    is_fp16 = bool(flags & 2)
+                    h_bytes = hc_dim * (2 if is_fp16 else 4)
+                    body = recv_exact(conn, h_bytes + hc * 4)
+                    in_pre[:] = np.frombuffer(body[h_bytes:], dtype=np.float32)
+                    if is_fp16:
+                        in_h_f16[:] = np.frombuffer(body[:h_bytes], dtype=np.uint16)
+                        rc = lib.dsv4_pp_step_fp16(
+                            h, slot, tid, pos,
+                            in_h_f16.ctypes.data, in_pre.ctypes.data,
+                            0 if args.has_head else out_h_f16.ctypes.data,
+                            0 if args.has_head else out_pre.ctypes.data,
+                            ctypes.byref(out_tok) if args.has_head else 0,
+                            comp_log,
+                        )
+                        assert rc == 0
+                        if args.has_head:
+                            conn.sendall(struct.pack("<i", out_tok.value))
+                        else:
+                            conn.sendall(out_h_f16.tobytes() + out_pre.tobytes())
+                    else:
+                        in_h_f32[:] = np.frombuffer(body[:h_bytes], dtype=np.float32)
+                        rc = lib.dsv4_pp_step_f32(
+                            h, slot, tid, pos,
+                            in_h_f32.ctypes.data, in_pre.ctypes.data,
+                            0 if args.has_head else out_h_f32.ctypes.data,
+                            0 if args.has_head else out_pre.ctypes.data,
+                            ctypes.byref(out_tok) if args.has_head else 0,
+                            comp_log,
+                        )
+                        assert rc == 0
+                        if args.has_head:
+                            conn.sendall(struct.pack("<i", out_tok.value))
+                        else:
+                            conn.sendall(out_h_f32.tobytes() + out_pre.tobytes())
+            except ConnectionError:
+                pass
+            finally:
+                conn.close()
+    finally:
+        srv.close()
+        lib.q4_destroy_v2(h)
+
+
 def run_ping_bench_server(host: str, port: int, hc_dim: int, fp16: bool) -> None:
-    """Zero-model TCP_NODELAY 40 KiB / 80 KiB wire-hop latency benchmark server."""
     h_bytes = hc_dim * (2 if fp16 else 4)
     req_bytes = 16 + h_bytes + 16
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
     srv.listen(4)
-    print(f"[pp-bench-srv] listening {host}:{port} req={req_bytes}B ({'FP16 40KiB' if fp16 else 'F32 80KiB'})", flush=True)
-    conn, addr = srv.accept()
+    conn, _ = srv.accept()
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
         while True:
             data = recv_exact(conn, req_bytes)
-            slot, tid, pos, flags = struct.unpack_from("<4i", data, 0)
+            _, tid, _, _ = struct.unpack_from("<4i", data, 0)
             if tid < 0:
                 break
             conn.sendall(struct.pack("<i", tid + 1))
@@ -82,42 +365,47 @@ def run_ping_bench_client(host: str, port: int, hc_dim: int, fp16: bool, iters: 
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     lat_ms = []
     try:
-        # Warmup
         for i in range(5):
             sock.sendall(struct.pack("<4i", 0, i, i, 3 if fp16 else 1) + payload)
             recv_exact(sock, 4)
         for i in range(iters):
             t0 = time.perf_counter()
             sock.sendall(struct.pack("<4i", 0, i, i, 3 if fp16 else 1) + payload)
-            out_tok = struct.unpack("<i", recv_exact(sock, 4))[0]
-            assert out_tok == i + 1
+            assert struct.unpack("<i", recv_exact(sock, 4))[0] == i + 1
             lat_ms.append((time.perf_counter() - t0) * 1000.0)
         sock.sendall(struct.pack("<4i", 0, -1, 0, 0) + payload)
     finally:
         sock.close()
     lat_ms.sort()
-    p50 = lat_ms[len(lat_ms) // 2]
-    p95 = lat_ms[int(len(lat_ms) * 0.95)]
     print(
         f"[pp-bench-cli] {iters} hops ({'FP16 40KiB' if fp16 else 'F32 80KiB'}) to {host}:{port}: "
-        f"p50={p50:.3f} ms, p95={p95:.3f} ms, min={lat_ms[0]:.3f} ms",
+        f"p50={lat_ms[len(lat_ms)//2]:.3f} ms, p95={lat_ms[int(len(lat_ms)*0.95)]:.3f} ms, min={lat_ms[0]:.3f} ms",
         flush=True,
     )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AitherMesh 40 KiB / 80 KiB Layer-Split PP Transport")
-    ap.add_argument("--mode", choices=["bench-server", "bench-client"], required=True)
+    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
     ap.add_argument("--hc-dim", type=int, default=4 * 5120)
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--lib", default="")
+    ap.add_argument("--gguf", default="")
+    ap.add_argument("--layer-start", type=int, default=30)
+    ap.add_argument("--layer-end", type=int, default=40)
+    ap.add_argument("--has-head", type=int, default=1)
+    ap.add_argument("--max-ctx", type=int, default=4096)
+    ap.add_argument("--capture", action="store_true")
     args = ap.parse_args()
     if args.mode == "bench-server":
         run_ping_bench_server(args.host, args.port, args.hc_dim, args.fp16)
-    else:
+    elif args.mode == "bench-client":
         run_ping_bench_client(args.host, args.port, args.hc_dim, args.fp16, args.iters)
+    elif args.mode == "worker":
+        run_worker(args)
     return 0
 
 
