@@ -1393,6 +1393,7 @@ __global__ void k_lb2_v3_vt(
     if (j >= r) return;
 
     const uint32_t *vt_row = (const uint32_t *)(rec + hdr->off_vt) + (size_t)j * (n_in >> 5);
+    const uint16_t *g_arr  = (const uint16_t *)(rec + hdr->off_g);
     const uint16_t *l_arr  = (const uint16_t *)(rec + hdr->off_l);
     const float *xk = x_per_k ? (x + (size_t)k * n_in) : x;
 
@@ -1400,10 +1401,11 @@ __global__ void k_lb2_v3_vt(
     for (int w = lane; w < (n_in >> 5); w += 32) {
         uint32_t bits = __ldg(vt_row + w);
         const float *xw = xk + (w << 5);
+        const uint16_t *gw = g_arr + (w << 5);
 #pragma unroll
         for (int b = 0; b < 32; b++) {
             float s = ((bits >> b) & 1u) ? 1.0f : -1.0f;
-            acc += s * xw[b];
+            acc += s * (xw[b] * d_fp16(gw[b]));
         }
     }
     acc = warp_sum(acc);
@@ -1441,7 +1443,7 @@ static __device__ __forceinline__ float dot_lb2_v3_row(
     const lb2_hdr *hdr = (const lb2_hdr *)rec;
     const int r = (int)hdr->r;
     const uint32_t *u_row = (const uint32_t *)(rec + hdr->off_u) + (size_t)row * (r >> 5);
-    const uint16_t *g_arr = (const uint16_t *)(rec + hdr->off_g);
+    const uint16_t *h_arr = (const uint16_t *)(rec + hdr->off_h);
 
     float acc = 0.0f;
     for (int w = lane; w < (r >> 5); w += 32) {
@@ -1454,7 +1456,7 @@ static __device__ __forceinline__ float dot_lb2_v3_row(
         }
     }
     acc = warp_sum(acc);
-    return acc * d_fp16(g_arr[row]);
+    return acc * d_fp16(h_arr[row]);
 }
 
 __global__ void k_moe_gate_up_lb2(
