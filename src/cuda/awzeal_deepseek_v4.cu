@@ -1819,6 +1819,14 @@ struct Dsv4Engine {
     int32_t *d_pos;
     int32_t *d_out_tok;
 
+    /* Layer-Split Pipeline Parallelism (PP) across AitherMesh (Spark + 5090 + awnix0) */
+    int      pp_enabled;
+    int      pp_layer_start;
+    int      pp_layer_end;
+    int      pp_has_embed;
+    int      pp_has_head;
+    __half  *d_pp_h16;              /* [hc_mult * n_embd] FP16 wire staging (40 KiB for 552B) */
+
     /* DeepSeek-V4.1 Engram NVMe lookup + GPU projection scratch */
     int      engram_n_layers;
     int      engram_layer_ids[DSV4_MAX_ENGRAM];
@@ -1880,12 +1888,14 @@ static int dsv4_upload_tensor(Dsv4Engine *e, Dsv4Tensor &dst, const void *host_p
 static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     if (e->kv_allocated) return 0;
 
-    /* Assign per-layer pool indices */
+    /* Assign per-layer pool indices (scoped to [pp_layer_start, pp_layer_end) when PP is active) */
+    const int il_s = e->pp_enabled ? e->pp_layer_start : 0;
+    const int il_e = e->pp_enabled ? e->pp_layer_end   : e->n_layer;
     e->n_full_layers = 0;
     e->n_swa_layers  = 0;
     e->n_csa_layers  = 0;
     e->n_hca_layers  = 0;
-    for (int il = 0; il < e->n_layer; il++) {
+    for (int il = il_s; il < il_e; il++) {
         int r = e->L[il].compress_ratio;
         e->L[il].orig_compress_ratio = r;
         /* DeepSeek-V4.1 (552B) uses compress_ratios 1/2 with sparse compressor layers;
@@ -1973,6 +1983,7 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_tok_id,       sizeof(int32_t));
     D4_ALLOC(e->d_pos,          sizeof(int32_t));
     D4_ALLOC(e->d_out_tok,      sizeof(int32_t));
+    D4_ALLOC(e->d_pp_h16,       (size_t)hc_dim * sizeof(__half));
     if (e->engram_n_layers > 0 && e->engram_n_cols > 0 && e->engram_head_dim > 0) {
         size_t er_elems = (size_t)e->engram_n_layers * e->engram_n_cols * e->engram_head_dim;
         D4_ALLOC(e->d_engram_rows, er_elems * sizeof(float));
@@ -2119,6 +2130,18 @@ static void dsv4_prepare_engram_token(Dsv4Engine *e, int slot, int32_t tid, int3
     );
 }
 
+/* =========================== PP FP16 Activation Pack/Unpack =========================== */
+
+__global__ void k_f32_to_fp16(const float * __restrict__ src, __half * __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half(src[i]);
+}
+
+__global__ void k_fp16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+
 /* =========================== Core Single-Token Forward Pass =========================== */
 
 static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) {
@@ -2136,16 +2159,23 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
     const float kq_scale = 1.0f / sqrtf((float)hd);
     const float yarn_freq_scale = (e->yarn_factor > 0.0f) ? (1.0f / e->yarn_factor) : 1.0f;
 
-    /* 1. Embed token -> H0 [hc, n_embd] */
-    k_dsv4_embed_hc<<<(n_embd + 255) / 256, 256, 0, st>>>(
-        e->tok_embd.ptr, e->tok_embd.wtype, e->d_tok_id, e->d_H0, n_embd, hc
-    );
+    const int il_start  = e->pp_enabled ? e->pp_layer_start : 0;
+    const int il_end    = e->pp_enabled ? e->pp_layer_end   : e->n_layer;
+    const int has_embed = e->pp_enabled ? e->pp_has_embed   : 1;
+    const int has_head  = e->pp_enabled ? e->pp_has_head    : 1;
+
+    /* 1. Embed token -> H0 [hc, n_embd] (only on stage 0 / single-node) */
+    if (has_embed) {
+        k_dsv4_embed_hc<<<(n_embd + 255) / 256, 256, 0, st>>>(
+            e->tok_embd.ptr, e->tok_embd.wtype, e->d_tok_id, e->d_H0, n_embd, hc
+        );
+    }
 
     float *H_cur = e->d_H0;
     float *H_nxt = e->d_H1;
 
-    /* 2. Transformer layers */
-    for (int il = 0; il < e->n_layer; il++) {
+    /* 2. Transformer layers [il_start .. il_end) */
+    for (int il = il_start; il < il_end; il++) {
         const Dsv4Layer &L = e->L[il];
 
         /* --- 0. DeepSeek-V4.1 Engram Memory Injection (layers 1 & 14) --- */
@@ -2454,8 +2484,8 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         tmpH = H_cur; H_cur = H_nxt; H_nxt = tmpH;
     }
 
-    /* 3. Final Head (only when logits requested) */
-    if (compute_logits) {
+    /* 3. Final Head (only on final stage / single-node when logits requested) */
+    if (compute_logits && has_head) {
         if (e->hc_head_fn.ptr != nullptr && e->hc_head_scale.ptr != nullptr && e->hc_head_base.ptr != nullptr) {
             k_rmsnorm<<<1, 256, 0, st>>>(H_cur, nullptr, e->d_flat_norm, hc_dim, e->rms_eps);
             k_gemv_any<<<(hc + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
@@ -2754,6 +2784,7 @@ void q4_destroy_v2(void *handle) {
     if (e->d_tok_id) cudaFree(e->d_tok_id);
     if (e->d_pos) cudaFree(e->d_pos);
     if (e->d_out_tok) cudaFree(e->d_out_tok);
+    if (e->d_pp_h16)  cudaFree(e->d_pp_h16);
     if (e->h_out_tok) cudaFreeHost(e->h_out_tok);
     if (e->d_engram_rows) cudaFree(e->d_engram_rows);
     if (e->d_engram_kv) cudaFree(e->d_engram_kv);
@@ -2786,6 +2817,7 @@ int q4_load_layer_tensor(
     (void)keep_on_host;
     Dsv4Engine *e = (Dsv4Engine *)handle;
     if (!e || !suffix || il < 0 || il >= DSV4_MAX_LAYERS) return -1;
+    if (e->pp_enabled && (il < e->pp_layer_start || il >= e->pp_layer_end)) return 0;
     Dsv4Layer &L = e->L[il];
 
     if (wtype == GGML_LB2_BIN && nbytes >= sizeof(lb2_v3_dir)) {
@@ -3111,7 +3143,108 @@ int    q4_set_n_experts(void *handle, int n_experts) {
     return 0;
 }
 int    q4_get_n_experts(void *handle) { Dsv4Engine *e = (Dsv4Engine *)handle; return e ? e->n_experts : 256; }
+void dsv4_set_layer_range(void *handle, int layer_start, int layer_end, int has_embed, int has_head) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e) return;
+    if (layer_start < 0) layer_start = 0;
+    if (layer_end > e->n_layer) layer_end = e->n_layer;
+    if (layer_end < layer_start) layer_end = layer_start;
+    e->pp_enabled     = 1;
+    e->pp_layer_start = layer_start;
+    e->pp_layer_end   = layer_end;
+    e->pp_has_embed   = has_embed ? 1 : 0;
+    e->pp_has_head    = has_head  ? 1 : 0;
+}
+
+int dsv4_pp_step_f32(
+    void *handle, int slot, int32_t tok_id, int32_t pos,
+    const float *in_H, const float *in_pre_prev,
+    float *out_H, float *out_pre_prev,
+    int32_t *out_tok, int compute_logits
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e || slot < 0 || slot >= e->n_slots) return -1;
+    if (dsv4_ensure_kv_and_scratch(e) != 0) return -1;
+    const int hc_dim = e->hc_mult * e->n_embd;
+    const int has_embed = e->pp_enabled ? e->pp_has_embed : 1;
+    const int has_head  = e->pp_enabled ? e->pp_has_head  : 1;
+
+    dsv4_prepare_engram_token(e, slot, tok_id, pos);
+    cudaMemcpyAsync(e->d_tok_id, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    cudaMemcpyAsync(e->d_pos,    &pos,    sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    if (!has_embed) {
+        if (!in_H) return -2;
+        cudaMemcpyAsync(e->d_H0, in_H, (size_t)hc_dim * sizeof(float), cudaMemcpyHostToDevice, e->stream);
+        if (in_pre_prev) {
+            cudaMemcpyAsync(e->d_hc_pre_prev, in_pre_prev, (size_t)e->hc_mult * sizeof(float), cudaMemcpyHostToDevice, e->stream);
+        }
+    }
+    if (e->graph_captured[slot] && (!has_head || compute_logits)) {
+        cudaGraphLaunch(e->graph_exec[slot], e->stream);
+    } else {
+        dsv4_launch_forward_b1(e, slot, compute_logits);
+    }
+    if (!has_head) {
+        if (out_H) {
+            cudaMemcpyAsync(out_H, e->d_H0, (size_t)hc_dim * sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+        }
+        if (out_pre_prev) {
+            cudaMemcpyAsync(out_pre_prev, e->d_hc_pre_prev, (size_t)e->hc_mult * sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+        }
+    } else if (compute_logits && out_tok) {
+        cudaMemcpyAsync(e->h_out_tok, e->d_out_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+    }
+    cudaStreamSynchronize(e->stream);
+    if (has_head && compute_logits && out_tok) *out_tok = *e->h_out_tok;
+    return 0;
+}
+
+int dsv4_pp_step_fp16(
+    void *handle, int slot, int32_t tok_id, int32_t pos,
+    const uint16_t *in_H_f16, const float *in_pre_prev,
+    uint16_t *out_H_f16, float *out_pre_prev,
+    int32_t *out_tok, int compute_logits
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e || slot < 0 || slot >= e->n_slots) return -1;
+    if (dsv4_ensure_kv_and_scratch(e) != 0) return -1;
+    const int hc_dim = e->hc_mult * e->n_embd;
+    const int has_embed = e->pp_enabled ? e->pp_has_embed : 1;
+    const int has_head  = e->pp_enabled ? e->pp_has_head  : 1;
+
+    dsv4_prepare_engram_token(e, slot, tok_id, pos);
+    cudaMemcpyAsync(e->d_tok_id, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    cudaMemcpyAsync(e->d_pos,    &pos,    sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    if (!has_embed) {
+        if (!in_H_f16) return -2;
+        cudaMemcpyAsync(e->d_pp_h16, in_H_f16, (size_t)hc_dim * sizeof(__half), cudaMemcpyHostToDevice, e->stream);
+        k_fp16_to_f32<<<(hc_dim + 255) / 256, 256, 0, e->stream>>>(e->d_pp_h16, e->d_H0, hc_dim);
+        if (in_pre_prev) {
+            cudaMemcpyAsync(e->d_hc_pre_prev, in_pre_prev, (size_t)e->hc_mult * sizeof(float), cudaMemcpyHostToDevice, e->stream);
+        }
+    }
+    if (e->graph_captured[slot] && (!has_head || compute_logits)) {
+        cudaGraphLaunch(e->graph_exec[slot], e->stream);
+    } else {
+        dsv4_launch_forward_b1(e, slot, compute_logits);
+    }
+    if (!has_head) {
+        if (out_H_f16) {
+            k_f32_to_fp16<<<(hc_dim + 255) / 256, 256, 0, e->stream>>>(e->d_H0, e->d_pp_h16, hc_dim);
+            cudaMemcpyAsync(out_H_f16, e->d_pp_h16, (size_t)hc_dim * sizeof(__half), cudaMemcpyDeviceToHost, e->stream);
+        }
+        if (out_pre_prev) {
+            cudaMemcpyAsync(out_pre_prev, e->d_hc_pre_prev, (size_t)e->hc_mult * sizeof(float), cudaMemcpyDeviceToHost, e->stream);
+        }
+    } else if (compute_logits && out_tok) {
+        cudaMemcpyAsync(e->h_out_tok, e->d_out_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+    }
+    cudaStreamSynchronize(e->stream);
+    if (has_head && compute_logits && out_tok) *out_tok = *e->h_out_tok;
+    return 0;
+}
+
 int    q4_abi_version(void) { return 2; }
-int    q4_unified_features(void *handle) { (void)handle; return 0; }
+int    q4_unified_features(void *handle) { (void)handle; return 32768; /* bit 15 = pp_multi_gpu_api */ }
 
 } /* extern "C" */
