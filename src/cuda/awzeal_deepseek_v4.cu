@@ -29,8 +29,10 @@
 #include <math.h>
 #include <float.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define DSV4_MAX_ENGRAM 4
+#define DSV4_ENGRAM_WORKERS 16
 
 /* =========================== GGML Type Constants =========================== */
 
@@ -1848,6 +1850,24 @@ struct Dsv4Engine {
     float   *h_engram_rows;
     float   *d_engram_rows;
     float   *d_engram_kv;
+
+    /* Persistent 16-thread parallel NVMe pread pool (QD=16 instead of serial QD=1!) */
+    struct EngramReadJob {
+        off_t  file_pos;
+        size_t row_b;
+        int    wtype;
+        float *dst;
+    };
+    EngramReadJob engram_jobs[DSV4_MAX_ENGRAM * 64];
+    int           engram_n_jobs;
+    int           engram_pool_init;
+    int           engram_pool_stop;
+    uint64_t      engram_job_gen;
+    int           engram_jobs_done;
+    pthread_t     engram_threads[DSV4_ENGRAM_WORKERS];
+    pthread_mutex_t engram_mtx;
+    pthread_cond_t  engram_cv_start;
+    pthread_cond_t  engram_cv_done;
     int32_t *h_out_tok;             /* pinned host scalar */
 
     cudaStream_t stream;
@@ -2030,6 +2050,109 @@ static inline float h_fp16_to_f32(uint16_t h) {
     return out;
 }
 
+struct EngramWorkerArg {
+    Dsv4Engine *e;
+    int         wid;
+};
+
+static void dsv4_exec_engram_job(const Dsv4Engine *e, int jidx) {
+    const Dsv4Engine::EngramReadJob &job = e->engram_jobs[jidx];
+    const int hdim = e->engram_head_dim;
+    uint8_t row_buf[1024];
+    ssize_t nr = pread(e->engram_fd, row_buf, job.row_b, job.file_pos);
+    if (nr != (ssize_t)job.row_b) {
+        memset(job.dst, 0, (size_t)hdim * sizeof(float));
+        return;
+    }
+    if (job.wtype == GGML_Q8_0) {
+        const int nb = hdim >> 5;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *bp = row_buf + (size_t)b * 34u;
+            uint16_t dh;
+            memcpy(&dh, bp, 2);
+            float d = h_fp16_to_f32(dh);
+            const int8_t *qs = (const int8_t *)(bp + 2);
+            float *outp = job.dst + (b << 5);
+            for (int j = 0; j < 32; j++) outp[j] = d * (float)qs[j];
+        }
+    } else if (job.wtype == GGML_BF16) {
+        const uint16_t *bp = (const uint16_t *)row_buf;
+        for (int j = 0; j < hdim; j++) {
+            uint32_t u = (uint32_t)bp[j] << 16;
+            memcpy(&job.dst[j], &u, 4);
+        }
+    } else if (job.wtype == GGML_F16) {
+        const uint16_t *bp = (const uint16_t *)row_buf;
+        for (int j = 0; j < hdim; j++) job.dst[j] = h_fp16_to_f32(bp[j]);
+    } else {
+        memcpy(job.dst, row_buf, (size_t)hdim * sizeof(float));
+    }
+}
+
+static void *dsv4_engram_worker_fn(void *arg) {
+    EngramWorkerArg *wa = (EngramWorkerArg *)arg;
+    Dsv4Engine *e = wa->e;
+    int wid = wa->wid;
+    free(wa);
+    uint64_t seen_gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&e->engram_mtx);
+        while (!e->engram_pool_stop && e->engram_job_gen == seen_gen) {
+            pthread_cond_wait(&e->engram_cv_start, &e->engram_mtx);
+        }
+        if (e->engram_pool_stop) {
+            pthread_mutex_unlock(&e->engram_mtx);
+            break;
+        }
+        seen_gen = e->engram_job_gen;
+        int n_jobs = e->engram_n_jobs;
+        pthread_mutex_unlock(&e->engram_mtx);
+
+        for (int j = wid; j < n_jobs; j += DSV4_ENGRAM_WORKERS) {
+            dsv4_exec_engram_job(e, j);
+        }
+
+        pthread_mutex_lock(&e->engram_mtx);
+        e->engram_jobs_done++;
+        if (e->engram_jobs_done == DSV4_ENGRAM_WORKERS) {
+            pthread_cond_signal(&e->engram_cv_done);
+        }
+        pthread_mutex_unlock(&e->engram_mtx);
+    }
+    return nullptr;
+}
+
+static void dsv4_ensure_engram_pool(Dsv4Engine *e) {
+    if (e->engram_pool_init) return;
+    pthread_mutex_init(&e->engram_mtx, nullptr);
+    pthread_cond_init(&e->engram_cv_start, nullptr);
+    pthread_cond_init(&e->engram_cv_done, nullptr);
+    e->engram_pool_stop = 0;
+    e->engram_job_gen = 0;
+    e->engram_jobs_done = 0;
+    for (int w = 0; w < DSV4_ENGRAM_WORKERS; w++) {
+        EngramWorkerArg *wa = (EngramWorkerArg *)malloc(sizeof(EngramWorkerArg));
+        wa->e = e; wa->wid = w;
+        pthread_create(&e->engram_threads[w], nullptr, dsv4_engram_worker_fn, wa);
+    }
+    e->engram_pool_init = 1;
+}
+
+static void dsv4_destroy_engram_pool(Dsv4Engine *e) {
+    if (!e->engram_pool_init) return;
+    pthread_mutex_lock(&e->engram_mtx);
+    e->engram_pool_stop = 1;
+    pthread_cond_broadcast(&e->engram_cv_start);
+    pthread_mutex_unlock(&e->engram_mtx);
+    for (int w = 0; w < DSV4_ENGRAM_WORKERS; w++) {
+        pthread_join(e->engram_threads[w], nullptr);
+    }
+    pthread_mutex_destroy(&e->engram_mtx);
+    pthread_cond_destroy(&e->engram_cv_start);
+    pthread_cond_destroy(&e->engram_cv_done);
+    e->engram_pool_init = 0;
+}
+
 static void dsv4_prepare_engram_token(Dsv4Engine *e, int slot, int32_t tid, int32_t pos) {
     if (e->engram_n_layers <= 0 || e->engram_fd < 0 || !e->h_engram_rows || !e->d_engram_rows) return;
     if (slot >= 0 && slot < e->n_slots && e->slot_tok_hist[slot] && pos >= 0 && pos < e->max_ctx) {
@@ -2062,13 +2185,13 @@ static void dsv4_prepare_engram_token(Dsv4Engine *e, int slot, int32_t tid, int3
         toks[s] = (uint64_t)(blocked ? pad : c);
     }
 
-    uint8_t row_buf[1024]; /* 256 elems Q8_0 = 272 B, F16/BF16 = 512 B, F32 = 1024 B */
     const int engram_in = n_cols * hdim;
     const size_t total_elems = (size_t)e->engram_n_layers * engram_in;
-    float tmp_rows[DSV4_MAX_ENGRAM * 64 * 256]; /* max 256 KiB stack/staging? No, use heap if > 32768 */
+    float tmp_rows[DSV4_MAX_ENGRAM * 64 * 256];
     float *stage = (total_elems <= 32768u) ? tmp_rows : (float *)malloc(total_elems * sizeof(float));
     if (!stage) return;
 
+    int nj = 0;
     for (int ei = 0; ei < e->engram_n_layers; ei++) {
         const uint64_t *mult   = e->engram_mult    + (size_t)ei * n_gram;
         const uint32_t *primes = e->engram_primes  + (size_t)ei * n_cols;
@@ -2085,39 +2208,27 @@ static void dsv4_prepare_engram_token(Dsv4Engine *e, int slot, int32_t tid, int3
             for (int h = 0; h < n_head; h++) {
                 const int col = (o - 1) * n_head + h;
                 const uint64_t row_id = (rolling % (uint64_t)primes[col]) + (uint64_t)offs[col];
-                const off_t file_pos = (off_t)(e->engram_file_off[ei] + row_id * row_b);
-                float *dst = dst_layer + (size_t)col * hdim;
-                ssize_t nr = pread(e->engram_fd, row_buf, row_b, file_pos);
-                if (nr != (ssize_t)row_b) {
-                    memset(dst, 0, (size_t)hdim * sizeof(float));
-                    continue;
-                }
-                if (wt == GGML_Q8_0) {
-                    const int nb = hdim >> 5;
-                    for (int b = 0; b < nb; b++) {
-                        const uint8_t *bp = row_buf + (size_t)b * 34u;
-                        uint16_t dh;
-                        memcpy(&dh, bp, 2);
-                        float d = h_fp16_to_f32(dh);
-                        const int8_t *qs = (const int8_t *)(bp + 2);
-                        float *outp = dst + (b << 5);
-                        for (int j = 0; j < 32; j++) outp[j] = d * (float)qs[j];
-                    }
-                } else if (wt == GGML_BF16) {
-                    const uint16_t *bp = (const uint16_t *)row_buf;
-                    for (int j = 0; j < hdim; j++) {
-                        uint32_t u = (uint32_t)bp[j] << 16;
-                        memcpy(&dst[j], &u, 4);
-                    }
-                } else if (wt == GGML_F16) {
-                    const uint16_t *bp = (const uint16_t *)row_buf;
-                    for (int j = 0; j < hdim; j++) dst[j] = h_fp16_to_f32(bp[j]);
-                } else {
-                    memcpy(dst, row_buf, (size_t)hdim * sizeof(float));
-                }
+                e->engram_jobs[nj++] = {
+                    (off_t)(e->engram_file_off[ei] + row_id * row_b),
+                    row_b,
+                    wt,
+                    dst_layer + (size_t)col * hdim
+                };
             }
         }
     }
+
+    /* Dispatch all 48 NVMe preads + Q8_0 dequants in parallel across 16 persistent worker threads (QD=16) */
+    dsv4_ensure_engram_pool(e);
+    pthread_mutex_lock(&e->engram_mtx);
+    e->engram_n_jobs = nj;
+    e->engram_jobs_done = 0;
+    e->engram_job_gen++;
+    pthread_cond_broadcast(&e->engram_cv_start);
+    while (e->engram_jobs_done < DSV4_ENGRAM_WORKERS) {
+        pthread_cond_wait(&e->engram_cv_done, &e->engram_mtx);
+    }
+    pthread_mutex_unlock(&e->engram_mtx);
 
     /* Wait for prior token's stream work (e.g. prefill loop) before overwriting shared pinned h_engram_rows */
     cudaStreamSynchronize(e->stream);
@@ -2790,6 +2901,7 @@ void q4_destroy_v2(void *handle) {
     if (e->d_engram_kv) cudaFree(e->d_engram_kv);
     if (e->h_engram_rows) cudaFreeHost(e->h_engram_rows);
     if (e->engram_token_map) free(e->engram_token_map);
+    dsv4_destroy_engram_pool(e);
     if (e->engram_fd >= 0) close(e->engram_fd);
     for (int s = 0; s < DSV4_MAX_SLOTS; s++) {
         if (e->slot_tok_hist[s]) free(e->slot_tok_hist[s]);
