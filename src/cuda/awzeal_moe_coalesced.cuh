@@ -23,7 +23,7 @@
  */
 #pragma once
 
-#define MOEC_MAX_PAIRS (Q4_MAX_B * Q4_TOPK)   /* 128 */
+#define MOEC_MAX_PAIRS (Q4_MAX_B * Q4_TOPK_MAX)   /* 256 */
 
 /* ------------------------------------------------------------------------------------------ */
 /* 1. Bucket (token, slot) pairs by expert id. Grid = 1, Block = 256 (one thread per expert).  */
@@ -266,7 +266,8 @@ __global__ void k_moec_gate_up_swiglu(
     const int32_t * __restrict__ u_exp, const int32_t * __restrict__ u_off,
     const int32_t * __restrict__ u_cnt, const int32_t * __restrict__ pairs,
     const int32_t * __restrict__ n_unique,
-    float * __restrict__ act_out           /* [B, 8, 512] */
+    float * __restrict__ act_out,          /* [B, top_k, 512] */
+    int top_k
 ) {
     const int u = blockIdx.y;
     if (u >= n_unique[0]) return;
@@ -286,7 +287,8 @@ __global__ void k_moec_gate_up_swiglu(
         for (int t = 0; t < NT; t++) {
             const int p = (t < n) ? pairs[beg + c0 + t] : 0;
             pp[t] = p;
-            xs[t] = X + (size_t)(p >> 3) * Q4_E;   /* p = b*8 + k */
+            const int tok_b = (top_k == 8) ? (p >> 3) : (top_k == 16 ? (p >> 4) : (p / top_k));
+            xs[t] = X + (size_t)tok_b * Q4_E;   /* p = b*top_k + k */
         }
         float g[NT], up[NT];
         if (WT == GGML_PTQ1_0) {
@@ -366,7 +368,8 @@ __global__ void k_moec_gate_up_swiglu_hybrid(
     const int32_t * __restrict__ u_exp, const int32_t * __restrict__ u_off,
     const int32_t * __restrict__ u_cnt, const int32_t * __restrict__ pairs,
     const int32_t * __restrict__ n_unique,
-    float * __restrict__ act_out           /* [B, 8, 512] */
+    float * __restrict__ act_out,          /* [B, top_k, 512] */
+    int top_k
 ) {
     const int u = blockIdx.y;
     if (u >= n_unique[0]) return;
@@ -388,7 +391,8 @@ __global__ void k_moec_gate_up_swiglu_hybrid(
         for (int t = 0; t < NT; t++) {
             const int p = (t < n) ? pairs[beg + c0 + t] : 0;
             pp[t] = p;
-            xs[t] = X + (size_t)(p >> 3) * Q4_E;
+            const int tok_b = (top_k == 8) ? (p >> 3) : (top_k == 16 ? (p >> 4) : (p / top_k));
+            xs[t] = X + (size_t)tok_b * Q4_E;
         }
         float g[NT], up[NT];
         if (WT == GGML_PTQ1_0) {
@@ -488,12 +492,12 @@ __global__ void k_moec_shexp_gate_up_q4k(
 /* ------------------------------------------------------------------------------------------ */
 template<int NT>
 __global__ void k_moec_combine(
-    const float * __restrict__ partial,    /* [B, 8, 2048] */
-    const float * __restrict__ topk_w,     /* [B, 8] */
+    const float * __restrict__ partial,    /* [B, top_k, 2048] */
+    const float * __restrict__ topk_w,     /* [B, top_k] */
     const void * __restrict__ W_down_sh, int sh_t,
     const float * __restrict__ sh_act,     /* [B, 512] */
     const float * __restrict__ d_sh_gate,  /* [B] */
-    float * __restrict__ out, int B        /* [B, 2048] */
+    float * __restrict__ out, int B, int top_k /* [B, 2048] */
 ) {
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -513,11 +517,10 @@ __global__ void k_moec_combine(
             for (int t = 0; t < NT; t++) {
                 if (t < n) {
                     const int b = b0 + t;
-                    const float *tws = topk_w + (size_t)b * Q4_TOPK;
-                    const float *pb  = partial + (size_t)b * Q4_TOPK * Q4_E + r;
+                    const float *tws = topk_w + (size_t)b * top_k;
+                    const float *pb  = partial + (size_t)b * top_k * Q4_E + r;
                     float acc = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < Q4_TOPK; k++) acc += tws[k] * pb[(size_t)k * Q4_E];
+                    for (int k = 0; k < top_k; k++) acc += tws[k] * pb[(size_t)k * Q4_E];
                     out[(size_t)b * Q4_E + r] = acc + sh_v[t] * d_sh_gate[b];
                 }
             }
@@ -545,7 +548,7 @@ static inline void moec_free(MoECBufs *m) {
 
 static inline int moec_alloc(MoECBufs *m, int max_b) {
     *m = {};
-    size_t np = (size_t)max_b * Q4_TOPK;
+    size_t np = (size_t)max_b * Q4_TOPK_MAX;
     if (cudaMalloc(&m->u_exp, np * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&m->u_off, np * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&m->u_cnt, np * sizeof(int32_t)) != cudaSuccess ||
@@ -591,38 +594,38 @@ static inline int moec_shexp_ch_for(int B) {
 static inline void moec_launch_bucket_shexp(
     MoECBufs *m, const int32_t *d_topk_ids, int B,
     const void *W_gate_sh, const void *W_up_sh, const float *X, float *sh_act, cudaStream_t st,
-    int ch_override = 0
+    int ch_override = 0, int top_k = Q4_TOPK
 ) {
     const int ch = moec_ch_for(B, ch_override);
     const int sh_ch = moec_shexp_ch_for(B);
-    k_moec_bucket<<<1, Q4_N_EXP, 0, st>>>(d_topk_ids, B * Q4_TOPK, ch, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique);
+    k_moec_bucket<<<1, Q4_N_EXP, 0, st>>>(d_topk_ids, B * top_k, ch, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique);
     MOEC_DISPATCH_NT(sh_ch, (k_moec_shexp_gate_up_q4k<NT_><<<dim3(Q4_SH_INTER / WARPS_PER_BLK, (B + sh_ch - 1) / sh_ch), WARPS_PER_BLK * 32, 0, st>>>(
         (const block_q4_K *)W_gate_sh, (const block_q4_K *)W_up_sh, X, sh_act, B)));
 }
 
 static inline void moec_launch_gate_up(
     MoECBufs *m, int B, const void *W_gate, const void *W_up, int wtype, const float *X, float *act, cudaStream_t st,
-    int ch_override = 0
+    int ch_override = 0, int top_k = Q4_TOPK
 ) {
     const int ch = moec_ch_for(B, ch_override);
-    const int max_items = B * Q4_TOPK;   /* every item holds >= 1 pair */
+    const int max_items = B * top_k;   /* every item holds >= 1 pair */
     dim3 grid(Q4_MOE_INTER / WARPS_PER_BLK, max_items);
     if (wtype == GGML_PTQ1_0)
         MOEC_DISPATCH_NT(ch, (k_moec_gate_up_swiglu<NT_, GGML_PTQ1_0><<<grid, WARPS_PER_BLK * 32, 0, st>>>(
-            W_gate, W_up, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act)));
+            W_gate, W_up, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act, top_k)));
     else
         MOEC_DISPATCH_NT(ch, (k_moec_gate_up_swiglu<NT_, GGML_Q4_K><<<grid, WARPS_PER_BLK * 32, 0, st>>>(
-            W_gate, W_up, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act)));
+            W_gate, W_up, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act, top_k)));
 }
 
 static inline void moec_launch_down_combine(
     MoECBufs *m, int B, const void *W_down, int down_t, const float *act,
     const float *topk_w, const void *W_down_sh, int sh_t, const float *sh_act, const float *sh_gate,
     float *out, cudaStream_t st,
-    int ch_override = 0
+    int ch_override = 0, int top_k = Q4_TOPK
 ) {
     const int ch = moec_ch_for(B, ch_override);
-    const int max_items = B * Q4_TOPK;
+    const int max_items = B * top_k;
     const dim3 gd(Q4_E / WARPS_PER_BLK, max_items);
     if (down_t == GGML_PTQ1_0)
         MOEC_DISPATCH_NT(ch, (k_moec_down_partial<NT_, GGML_PTQ1_0><<<gd, WARPS_PER_BLK * 32, 0, st>>>(
@@ -635,30 +638,30 @@ static inline void moec_launch_down_combine(
             W_down, act, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, m->partial)));
     const int sh_ch = moec_shexp_ch_for(B);
     MOEC_DISPATCH_NT(sh_ch, (k_moec_combine<NT_><<<dim3(Q4_E / WARPS_PER_BLK, (B + sh_ch - 1) / sh_ch), WARPS_PER_BLK * 32, 0, st>>>(
-        m->partial, topk_w, W_down_sh, sh_t, sh_act, sh_gate, out, B)));
+        m->partial, topk_w, W_down_sh, sh_t, sh_act, sh_gate, out, B, top_k)));
 }
 
 static inline void moec_launch_gate_up_hybrid(
     MoECBufs *m, int B, const void *W_gate, const void *W_up, int wtype,
-    const int32_t *d_dense_slot, const float *X, float *act, cudaStream_t st, int ch_override = 0
+    const int32_t *d_dense_slot, const float *X, float *act, cudaStream_t st, int ch_override = 0, int top_k = Q4_TOPK
 ) {
     const int ch = moec_ch_for(B, ch_override);
-    const int max_items = B * Q4_TOPK;
+    const int max_items = B * top_k;
     dim3 grid(Q4_MOE_INTER / WARPS_PER_BLK, max_items);
     if (wtype == GGML_PTQ1_0)
         MOEC_DISPATCH_NT(ch, (k_moec_gate_up_swiglu_hybrid<NT_, GGML_PTQ1_0><<<grid, WARPS_PER_BLK * 32, 0, st>>>(
-            W_gate, W_up, d_dense_slot, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act)));
+            W_gate, W_up, d_dense_slot, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act, top_k)));
     else
         MOEC_DISPATCH_NT(ch, (k_moec_gate_up_swiglu_hybrid<NT_, GGML_Q4_K><<<grid, WARPS_PER_BLK * 32, 0, st>>>(
-            W_gate, W_up, d_dense_slot, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act)));
+            W_gate, W_up, d_dense_slot, X, m->u_exp, m->u_off, m->u_cnt, m->pairs, m->n_unique, act, top_k)));
 }
 
 static inline void moec_launch_down_partial_hybrid(
     MoECBufs *m, int B, const void *W_down, int down_t, const int32_t *d_dense_slot,
-    const float *act, cudaStream_t st, int ch_override = 0
+    const float *act, cudaStream_t st, int ch_override = 0, int top_k = Q4_TOPK
 ) {
     const int ch = moec_ch_for(B, ch_override);
-    const int max_items = B * Q4_TOPK;
+    const int max_items = B * top_k;
     const dim3 gd(Q4_E / WARPS_PER_BLK, max_items);
     if (down_t == GGML_PTQ1_0)
         MOEC_DISPATCH_NT(ch, (k_moec_down_partial_hybrid<NT_, GGML_PTQ1_0><<<gd, WARPS_PER_BLK * 32, 0, st>>>(
@@ -673,10 +676,10 @@ static inline void moec_launch_down_partial_hybrid(
 
 static inline void moec_launch_only_combine(
     MoECBufs *m, int B, const float *topk_w, const void *W_down_sh, int sh_t,
-    const float *sh_act, const float *sh_gate, float *out, cudaStream_t st, int ch_override = 0
+    const float *sh_act, const float *sh_gate, float *out, cudaStream_t st, int ch_override = 0, int top_k = Q4_TOPK
 ) {
     (void)ch_override;
     const int sh_ch = moec_shexp_ch_for(B);
     MOEC_DISPATCH_NT(sh_ch, (k_moec_combine<NT_><<<dim3(Q4_E / WARPS_PER_BLK, (B + sh_ch - 1) / sh_ch), WARPS_PER_BLK * 32, 0, st>>>(
-        m->partial, topk_w, W_down_sh, sh_t, sh_act, sh_gate, out, B)));
+        m->partial, topk_w, W_down_sh, sh_t, sh_act, sh_gate, out, B, top_k)));
 }

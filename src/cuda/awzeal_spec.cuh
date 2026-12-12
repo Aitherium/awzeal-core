@@ -649,7 +649,8 @@ static void run_forward_spec(Q4Engine *e, SpecCtx *sc, int B) {
 
         launch_gemm_spec_b(L->ffn_gate_inp, GGML_F32, e->d_cur, e->d_router, e->n_exp, Q4_E, B, 1.0f, st);
         k_moe_router_select_and_shgate_b<<<B, 256, 0, st>>>(
-            e->d_router, L->ffn_gate_inp_shexp, e->d_cur, e->d_topk_ids, e->d_topk_w, e->d_sh_gate, e->n_exp);
+            e->d_router, L->ffn_gate_inp_shexp, e->d_cur, e->d_topk_ids, e->d_topk_w, e->d_sh_gate,
+            e->n_exp, e->moe_top_k, e->moe_eq4_rescale);
         SPEC_PROF_MARK(7);
         q4_launch_moe_routed_and_shared(e, L, B, mch, st);
 
