@@ -19,7 +19,50 @@ import os
 import socket
 import struct
 import time
+import urllib.request
 import numpy as np
+
+
+class _HttpRangeReader:
+    def __init__(self, url: str):
+        self.url = url
+        self.pos = 0
+
+    def seek(self, off: int, whence: int = 0):
+        if whence == 0:
+            self.pos = off
+        elif whence == 1:
+            self.pos += off
+        else:
+            raise ValueError("unsupported whence")
+
+    def tell(self) -> int:
+        return self.pos
+
+    def read(self, n: int) -> bytes:
+        if n <= 0:
+            return b""
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read()
+        self.pos += len(data)
+        return data
+
+    def pread(self, n: int, off: int) -> bytes:
+        if n <= 0:
+            return b""
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={off}-{off + n - 1}"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.read()
+
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+
+
+def _open_gguf_src(path: str):
+    if path.startswith("http://") or path.startswith("https://"):
+        return _HttpRangeReader(path)
+    return open(path, "rb")
 
 
 def bind_dsv4_lib(lib_path: str):
@@ -51,7 +94,7 @@ def bind_dsv4_lib(lib_path: str):
 
 
 def parse_gguf(path: str):
-    with open(path, "rb") as f:
+    with _open_gguf_src(path) as f:
         magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
         assert magic == b"GGUF" and ver == 3
 
@@ -193,7 +236,9 @@ def load_pp_stage(
 
     # Configure Engram if any Engram layer falls in [layer_start, layer_end)
     e_lids = kvs.get(f"{arch}.engram.layer_ids", [])
-    fd = os.open(gguf_path, os.O_RDONLY)
+    is_http = gguf_path.startswith("http://") or gguf_path.startswith("https://")
+    http_rdr = _HttpRangeReader(gguf_path) if is_http else None
+    fd = -1 if is_http else os.open(gguf_path, os.O_RDONLY)
     engram_fd = -1
     if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
         if engram_gguf:
@@ -225,6 +270,9 @@ def load_pp_stage(
         )
         print(f"[pp-stage] Engram configured from {engram_gguf or gguf_path} (fd={engram_fd}, layers={e_lids})", flush=True)
 
+    def _pread(nb: int, off: int) -> bytes:
+        return http_rdr.pread(nb, off) if http_rdr is not None else os.pread(fd, nb, off)
+
     t0 = time.time()
     loaded = 0
     for name, (dims, tt, off) in tensors.items():
@@ -236,7 +284,7 @@ def load_pp_stage(
             ):
                 continue
             nb = tensor_nbytes(dims, tt)
-            raw = os.pread(fd, nb, data_start + off)
+            raw = _pread(nb, data_start + off)
             assert lib.q4_load_global(h, name.encode(), raw, nb, tt) == 0
             loaded += 1
         else:
@@ -245,10 +293,11 @@ def load_pp_stage(
                 continue
             suf = ".".join(name.split(".")[2:])
             nb = tensor_nbytes(dims, tt)
-            raw = os.pread(fd, nb, data_start + off)
+            raw = _pread(nb, data_start + off)
             assert lib.q4_load_layer_tensor(h, il, suf.encode(), raw, nb, tt, 0) == 0
             loaded += 1
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
     if capture:
         assert lib.q4_capture_graph(h) == 0
     print(
@@ -351,7 +400,7 @@ def run_worker(args) -> None:
 
 
 def load_gguf_vocab(path: str) -> list[str]:
-    with open(path, "rb") as f:
+    with _open_gguf_src(path) as f:
         magic, ver, _, n_kv = struct.unpack("<4sIQQ", f.read(24))
         assert magic == b"GGUF" and ver == 3
 
@@ -516,9 +565,49 @@ def run_ping_bench_client(host: str, port: int, hc_dim: int, fp16: bool, iters: 
     )
 
 
+def run_single(args) -> None:
+    lib = bind_dsv4_lib(args.lib)
+    vocab = load_gguf_vocab(args.engram_gguf or args.gguf)
+    h, hc, n_embd, engram_fd = load_pp_stage(
+        lib, args.gguf, 0, 40,
+        has_embed=1, has_head=1, max_ctx=args.max_ctx, capture=args.capture,
+        engram_gguf=args.engram_gguf,
+    )
+    out_tok = ctypes.c_int32(0)
+    prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
+    try:
+        t0 = time.perf_counter()
+        pos = 0
+        for i, tid in enumerate(prompt_ids):
+            comp_log = 1 if (i + 1 == len(prompt_ids)) else 0
+            rc = lib.dsv4_pp_step_f32(h, 0, tid, pos, 0, 0, 0, 0, ctypes.byref(out_tok), comp_log)
+            assert rc == 0
+            pos += 1
+        ttft_ms = (time.perf_counter() - t0) * 1000.0
+        gen_ids = [out_tok.value]
+        t_dec0 = time.perf_counter()
+        for _ in range(args.max_tokens - 1):
+            if out_tok.value in (1, 2):
+                break
+            rc = lib.dsv4_pp_step_f32(h, 0, out_tok.value, pos, 0, 0, 0, 0, ctypes.byref(out_tok), 1)
+            assert rc == 0
+            pos += 1
+            gen_ids.append(out_tok.value)
+        dec_s = time.perf_counter() - t_dec0
+        tps = (len(gen_ids) - 1) / dec_s if dec_s > 0 and len(gen_ids) > 1 else 0.0
+        text = "".join(vocab[t].replace("Ġ", " ").replace("Ċ", "\n") for t in gen_ids if 0 <= t < len(vocab))
+        print(f"[single] TTFT={ttft_ms:.1f} ms | batch=1 decode={tps:.2f} tok/s ({len(gen_ids)} tok)", flush=True)
+        print(f"[single] generated_ids={gen_ids}", flush=True)
+        print(f"[single] text={text!r}", flush=True)
+    finally:
+        lib.q4_destroy_v2(h)
+        if engram_fd >= 0:
+            os.close(engram_fd)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="AitherMesh 40 KiB / 80 KiB Layer-Split PP Transport")
-    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator"], required=True)
+    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator", "single"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
     ap.add_argument("--peer-host", default="100.64.0.2")
@@ -545,6 +634,8 @@ def main() -> int:
         run_worker(args)
     elif args.mode == "coordinator":
         run_coordinator(args)
+    elif args.mode == "single":
+        run_single(args)
     return 0
 
 
