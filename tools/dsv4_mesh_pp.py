@@ -27,6 +27,10 @@ class _HttpRangeReader:
     def __init__(self, url: str):
         self.url = url
         self.pos = 0
+        # Buffer the first 24 MiB in ONE request so parse_gguf() does zero per-field HTTP hops
+        req = urllib.request.Request(self.url, headers={"Range": "bytes=0-25165823"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            self._hdr = r.read()
 
     def seek(self, off: int, whence: int = 0):
         if whence == 0:
@@ -42,6 +46,10 @@ class _HttpRangeReader:
     def read(self, n: int) -> bytes:
         if n <= 0:
             return b""
+        if self.pos + n <= len(self._hdr):
+            data = self._hdr[self.pos : self.pos + n]
+            self.pos += len(data)
+            return data
         req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"})
         with urllib.request.urlopen(req, timeout=60) as r:
             data = r.read()
@@ -399,7 +407,8 @@ def run_worker(args) -> None:
             os.close(engram_fd)
 
 
-def load_gguf_vocab(path: str) -> list[str]:
+def load_gguf_tokenizer(path: str) -> tuple[list[str], list[str]]:
+    tokens, merges = [], []
     with _open_gguf_src(path) as f:
         magic, ver, _, n_kv = struct.unpack("<4sIQQ", f.read(24))
         assert magic == b"GGUF" and ver == 3
@@ -429,9 +438,102 @@ def load_gguf_vocab(path: str) -> list[str]:
             if k == "tokenizer.ggml.tokens" and vt == 9:
                 et, cnt = struct.unpack("<IQ", f.read(12))
                 assert et == 8
-                return [read_str() for _ in range(cnt)]
-            skip_val(vt)
-    return []
+                tokens = [read_str() for _ in range(cnt)]
+            elif k == "tokenizer.ggml.merges" and vt == 9:
+                et, cnt = struct.unpack("<IQ", f.read(12))
+                assert et == 8
+                merges = [read_str() for _ in range(cnt)]
+            else:
+                skip_val(vt)
+    return tokens, merges
+
+
+class GgufBpeTokenizer:
+    def __init__(self, path: str):
+        self.vocab, merges = load_gguf_tokenizer(path)
+        self.tok2id = {s: i for i, s in enumerate(self.vocab)}
+        self.ranks = {tuple(m.split(" ", 1)): i for i, m in enumerate(merges) if " " in m}
+        bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+        cs = bs[:]
+        n = 0
+        for b in range(256):
+            if b not in bs:
+                bs.append(b)
+                cs.append(256 + n)
+                n += 1
+        self.b2u = {b: chr(c) for b, c in zip(bs, cs)}
+        self.u2b = {chr(c): b for b, c in zip(bs, cs)}
+        self.bos_id = self.tok2id.get("<｜begin▁of▁sentence｜>", 0)
+        self.eos_id = self.tok2id.get("<｜end▁of▁sentence｜>", 1)
+
+    def _bpe(self, word: str) -> list[str]:
+        syms = list(word)
+        while len(syms) > 1:
+            best_i, best_r = -1, 10**9
+            for i in range(len(syms) - 1):
+                r = self.ranks.get((syms[i], syms[i + 1]))
+                if r is not None and r < best_r:
+                    best_r, best_i = r, i
+            if best_i < 0:
+                break
+            syms = syms[:best_i] + [syms[best_i] + syms[best_i + 1]] + syms[best_i + 2 :]
+        return syms
+
+    def encode_text(self, text: str) -> list[int]:
+        import re
+        ids = []
+        for chunk in re.findall(r"\s+|[^\s]+", text):
+            u = "".join(self.b2u[b] for b in chunk.encode("utf-8"))
+            for p in self._bpe(u):
+                tid = self.tok2id.get(p)
+                if tid is not None:
+                    ids.append(tid)
+        return ids
+
+    def encode_chat(self, messages: list[dict], enable_thinking: bool = False) -> list[int]:
+        ids = [self.bos_id]
+        sys_parts = [m.get("content", "") for m in messages if m.get("role") == "system" and m.get("content")]
+        if sys_parts:
+            ids.extend(self.encode_text("\n\n".join(sys_parts) + "\n\n"))
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content") or ""
+            if role == "system":
+                continue
+            elif role == "user":
+                u_tok = self.tok2id.get("<｜User｜>")
+                if u_tok is not None:
+                    ids.append(u_tok)
+                ids.extend(self.encode_text(content))
+            elif role == "assistant":
+                a_tok = self.tok2id.get("<｜Assistant｜>")
+                if a_tok is not None:
+                    ids.append(a_tok)
+                ids.extend(self.encode_text(content))
+                ids.append(self.eos_id)
+        a_tok = self.tok2id.get("<｜Assistant｜>")
+        if a_tok is not None:
+            ids.append(a_tok)
+        if not enable_thinking:
+            for t in ("<think>", "Ċ", "</think>", "Ċ"):
+                tid = self.tok2id.get(t)
+                if tid is not None:
+                    ids.append(tid)
+        return ids
+
+    def decode(self, ids: list[int]) -> str:
+        raw = bytearray()
+        for tid in ids:
+            if 0 <= tid < len(self.vocab):
+                for ch in self.vocab[tid]:
+                    b = self.u2b.get(ch)
+                    if b is not None:
+                        raw.append(b)
+        return raw.decode("utf-8", "replace")
+
+
+def load_gguf_vocab(path: str) -> list[str]:
+    return load_gguf_tokenizer(path)[0]
 
 
 def run_coordinator(args) -> None:
@@ -605,9 +707,156 @@ def run_single(args) -> None:
             os.close(engram_fd)
 
 
+def run_serve_gguf(args) -> None:
+    import re
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    target_path = os.path.abspath(args.gguf)
+    target_name = os.path.basename(target_path)
+
+    class RangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if os.path.basename(self.path) != target_name:
+                self.send_error(404); return
+            sz = os.path.getsize(target_path)
+            rng = self.headers.get("Range")
+            start, end = 0, sz - 1
+            if rng and rng.startswith("bytes="):
+                m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                if m:
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else sz - 1
+            length = end - start + 1
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{sz}")
+            self.end_headers()
+            with open(target_path, "rb") as f:
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(4 * 1024 * 1024, rem))
+                    if not chunk: break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
+    print(f"[serve-gguf] READY on {args.host}:{args.port} serving {target_name}", flush=True)
+    ThreadingHTTPServer((args.host, args.port), RangeHandler).serve_forever()
+
+
+def run_openai_coordinator(args) -> None:
+    import json
+    import threading
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    lib = bind_dsv4_lib(args.lib)
+    tok = GgufBpeTokenizer(args.gguf)
+    h, hc, n_embd, engram_fd = load_pp_stage(
+        lib, args.gguf, args.layer_start, args.layer_end,
+        has_embed=1, has_head=0, max_ctx=args.max_ctx, capture=args.capture,
+        engram_gguf=args.engram_gguf,
+    )
+    hc_dim = hc * n_embd
+    out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
+    out_pre = np.empty(hc, dtype=np.float32)
+    sock = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    lock = threading.Lock()
+    stats = {"requests": 0, "last_tps": 0.0, "last_ttft_ms": 0.0}
+
+    def step_remote(tid: int, pos: int, comp_log: int) -> int:
+        rc = lib.dsv4_pp_step_fp16(
+            h, 0, tid, pos, 0, 0,
+            out_h_f16.ctypes.data, out_pre.ctypes.data, 0, 0,
+        )
+        assert rc == 0
+        flags = (1 if comp_log else 0) | 2
+        sock.sendall(struct.pack("<4i", 0, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes())
+        return struct.unpack("<i", recv_exact(sock, 4))[0]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path.rstrip("/") in ("/health", "/v1/models"):
+                self._send(200, {"status": "ok", "model": "aitherapex-552b-full384", "mode": "2node-pp-fp16", **stats})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path.rstrip("/") != "/v1/chat/completions":
+                self._send(404, {"error": "not found"}); return
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n))
+            msgs = body.get("messages") or []
+            max_toks = min(int(body.get("max_tokens") or 512), args.max_ctx - 64)
+            enable_think = bool(body.get("enable_thinking", False))
+            prompt_ids = tok.encode_chat(msgs, enable_thinking=enable_think)
+            if len(prompt_ids) >= args.max_ctx - 8:
+                prompt_ids = prompt_ids[-(args.max_ctx - 64):]
+            with lock:
+                t0 = time.perf_counter()
+                pos = 0
+                next_tok = 0
+                for i, tid in enumerate(prompt_ids):
+                    next_tok = step_remote(tid, pos, 1 if (i + 1 == len(prompt_ids)) else 0)
+                    pos += 1
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
+                gen_ids = []
+                finish = "length"
+                t_dec = time.perf_counter()
+                if next_tok in (tok.eos_id, 1, 2):
+                    finish = "stop"
+                else:
+                    gen_ids.append(next_tok)
+                    for _ in range(max_toks - 1):
+                        if pos >= args.max_ctx - 1:
+                            break
+                        next_tok = step_remote(next_tok, pos, 1)
+                        pos += 1
+                        if next_tok in (tok.eos_id, 1, 2):
+                            finish = "stop"
+                            break
+                        gen_ids.append(next_tok)
+                dec_s = time.perf_counter() - t_dec
+                tps = len(gen_ids) / dec_s if dec_s > 0 and gen_ids else 0.0
+                stats["requests"] += 1
+                stats["last_tps"] = round(tps, 2)
+                stats["last_ttft_ms"] = round(ttft_ms, 1)
+            text = tok.decode(gen_ids)
+            print(f"[openai-pp] req#{stats['requests']} prompt={len(prompt_ids)} gen={len(gen_ids)} finish={finish} ttft={ttft_ms:.0f}ms tps={tps:.2f}", flush=True)
+            self._send(200, {
+                "id": f"chatcmpl-pp-{stats['requests']}",
+                "object": "chat.completion",
+                "model": body.get("model", "aitherapex-552b-full384"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": len(gen_ids), "total_tokens": len(prompt_ids) + len(gen_ids)},
+            })
+
+    srv = HTTPServer((args.host, args.port), Handler)
+    print(f"[openai-pp] READY on http://{args.host}:{args.port}/v1/chat/completions -> peer {args.peer_host}:{args.peer_port}", flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        sock.close()
+        lib.q4_destroy_v2(h)
+        if engram_fd >= 0:
+            os.close(engram_fd)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="AitherMesh 40 KiB / 80 KiB Layer-Split PP Transport")
-    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator", "single"], required=True)
+    ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator", "openai-coordinator", "single", "serve-gguf"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
     ap.add_argument("--peer-host", default="100.64.0.2")
@@ -634,8 +883,12 @@ def main() -> int:
         run_worker(args)
     elif args.mode == "coordinator":
         run_coordinator(args)
+    elif args.mode == "openai-coordinator":
+        run_openai_coordinator(args)
     elif args.mode == "single":
         run_single(args)
+    elif args.mode == "serve-gguf":
+        run_serve_gguf(args)
     return 0
 
 
