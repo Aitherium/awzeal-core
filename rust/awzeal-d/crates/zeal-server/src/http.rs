@@ -4,7 +4,10 @@
 //! Zero Tokio locks ever block the GPU scheduler thread; client disconnects immediately
 //! trigger request cancellation via `CancelOnDrop` (both blocking and SSE streaming).
 
-use crate::backend::{SamplingParams, message_contains_vision_input};
+use crate::backend::{
+    MOE_TOPK_DEFAULT, MOE_TOPK_MAX, MOE_TOPK_MIN, MoeRoutingConfig, SamplingParams,
+    message_contains_vision_input,
+};
 use crate::nvml::NvmlReader;
 use crate::priority::parse_request_priority;
 use crate::scheduler::{ContinuousBatchScheduler, DoneStats, StreamEvent, SubmitParams};
@@ -191,6 +194,25 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
                 "temperature", "top_p", "top_k", "min_p",
                 "repetition_penalty", "presence_penalty", "frequency_penalty", "seed"
             ],
+            "moe_routing": {
+                "dynamic_per_request": info.moe_routing_supported,
+                "default_top_k": info.default_moe_routing.top_k,
+                "default_eq4_rescale": info.default_moe_routing.eq4_rescale,
+                "default_mode": info.default_moe_routing.mode_label(),
+                "active_top_k": snap.active_moe_routing.top_k,
+                "active_eq4_rescale": snap.active_moe_routing.eq4_rescale,
+                "active_mode": snap.active_moe_routing.mode_label(),
+                "trained_top_k": MOE_TOPK_DEFAULT,
+                "min_top_k": MOE_TOPK_MIN,
+                "max_top_k": MOE_TOPK_MAX.min(info.n_experts.max(1) as i32),
+                "supported_modes": [
+                    { "name": "fast", "moe_top_k": 8, "moe_eq4_rescale": false },
+                    { "name": "eq4_high_effort", "moe_top_k": 16, "moe_eq4_rescale": true },
+                    { "name": "custom", "moe_top_k_range": [MOE_TOPK_MIN, MOE_TOPK_MAX.min(info.n_experts.max(1) as i32)], "moe_eq4_rescale": [false, true] }
+                ],
+                "request_fields": ["moe_top_k", "moe_eq4_rescale"],
+                "request_headers": ["X-Awzeal-MoE-TopK", "X-Awzeal-MoE-Eq4"],
+            },
             "hadamard_block": info.hadamard_block,
             "quant_policy": info.quant_policy,
             "last_single_tps": snap.last_single_tps,
@@ -577,6 +599,109 @@ fn parse_f32_field(body: &Map<String, Value>, key: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve per-request MoE routing `(moe_top_k, moe_eq4_rescale)` from optional JSON body fields
+/// (`moe_top_k`, `moe_eq4_rescale`) and HTTP headers (`X-Awzeal-MoE-TopK`, `X-Awzeal-MoE-Eq4`).
+/// Explicit JSON body fields take precedence over HTTP headers; omitted fields fall back to
+/// `default_cfg`. Returns an error string (mapped to HTTP 400) on out-of-range or malformed values.
+pub fn parse_request_moe_routing(
+    headers: &HeaderMap,
+    body: &Map<String, Value>,
+    default_cfg: MoeRoutingConfig,
+    n_experts: usize,
+) -> Result<MoeRoutingConfig, String> {
+    let max_k = MOE_TOPK_MAX.min(n_experts.max(1) as i32);
+
+    let mut top_k = default_cfg.top_k;
+    let mut eq4_rescale = default_cfg.eq4_rescale;
+
+    if let Some(hv) = headers.get("x-awzeal-moe-topk") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-MoE-TopK header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            let parsed = s.parse::<i32>().map_err(|_| {
+                format!("Invalid X-Awzeal-MoE-TopK={s:?}; expected integer in {MOE_TOPK_MIN}..={max_k}")
+            })?;
+            top_k = parsed;
+        }
+    }
+
+    if let Some(hv) = headers.get("x-awzeal-moe-eq4") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-MoE-Eq4 header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            eq4_rescale = parse_bool_str(s).ok_or_else(|| {
+                format!("Invalid X-Awzeal-MoE-Eq4={s:?}; expected 0|1|false|true")
+            })?;
+        }
+    }
+
+    if let Some(val) = body.get("moe_top_k") {
+        if !val.is_null() {
+            let parsed = match val {
+                Value::Number(n) => n
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid moe_top_k={val}; expected integer in {MOE_TOPK_MIN}..={max_k}"
+                        )
+                    })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid moe_top_k={val}; expected integer in {MOE_TOPK_MIN}..={max_k}"
+                    ));
+                }
+            };
+            top_k = parsed;
+        }
+    }
+
+    if let Some(val) = body.get("moe_eq4_rescale") {
+        if !val.is_null() {
+            eq4_rescale = match val {
+                Value::Bool(b) => *b,
+                Value::Number(n) => match n.as_i64() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => {
+                        return Err(format!(
+                            "Invalid moe_eq4_rescale={val}; expected boolean (true|false)"
+                        ));
+                    }
+                },
+                Value::String(s) => parse_bool_str(s).ok_or_else(|| {
+                    format!("Invalid moe_eq4_rescale={val}; expected boolean (true|false)")
+                })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid moe_eq4_rescale={val}; expected boolean (true|false)"
+                    ));
+                }
+            };
+        }
+    }
+
+    if top_k < MOE_TOPK_MIN || top_k > max_k {
+        return Err(format!(
+            "moe_top_k={top_k} out of range; expected integer in {MOE_TOPK_MIN}..={max_k}"
+        ));
+    }
+
+    Ok(MoeRoutingConfig { top_k, eq4_rescale })
+}
+
 async fn handle_chat_completions(
     req: Request<Incoming>,
     headers: HeaderMap,
@@ -679,6 +804,20 @@ async fn handle_chat_completions(
     let has_tools = tools_opt.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     let priority = parse_request_priority(&headers, Some(&body_val));
+    let moe_routing = match parse_request_moe_routing(
+        &headers,
+        body,
+        state.scheduler.engine_info.default_moe_routing,
+        state.scheduler.engine_info.n_experts,
+    ) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
     let lora_scales = match state.scheduler.resolve_request_lora(body.get("lora")) {
         Ok(s) => s,
         Err(msg) => {
@@ -767,6 +906,7 @@ async fn handle_chat_completions(
         priority,
         vision: vision_data,
         lora_scales,
+        moe_routing,
     });
 
     if !stream_flag {
@@ -1062,4 +1202,63 @@ pub async fn spawn_http_server(
         shutdown_tx: Some(shutdown_tx),
         join: Some(join),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn parse_moe_routing_defaults_headers_json_and_validation() {
+        let def = MoeRoutingConfig {
+            top_k: 8,
+            eq4_rescale: false,
+        };
+        let empty_hdrs = HeaderMap::new();
+        let empty_body = Map::new();
+
+        // 1. Omitted -> engine defaults
+        assert_eq!(
+            parse_request_moe_routing(&empty_hdrs, &empty_body, def, 256).unwrap(),
+            def
+        );
+
+        // 2. Headers only
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("X-Awzeal-MoE-TopK", HeaderValue::from_static("16"));
+        hdrs.insert("X-Awzeal-MoE-Eq4", HeaderValue::from_static("1"));
+        assert_eq!(
+            parse_request_moe_routing(&hdrs, &empty_body, def, 256).unwrap(),
+            MoeRoutingConfig {
+                top_k: 16,
+                eq4_rescale: true
+            }
+        );
+
+        // 3. JSON body overrides headers
+        let body: Map<String, Value> = serde_json::from_value(json!({
+            "moe_top_k": 8,
+            "moe_eq4_rescale": false
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_request_moe_routing(&hdrs, &body, def, 256).unwrap(),
+            MoeRoutingConfig {
+                top_k: 8,
+                eq4_rescale: false
+            }
+        );
+
+        // 4. Bounds & malformed rejections
+        let bad_hi: Map<String, Value> = serde_json::from_value(json!({"moe_top_k": 17})).unwrap();
+        assert!(parse_request_moe_routing(&empty_hdrs, &bad_hi, def, 256).is_err());
+
+        let bad_lo: Map<String, Value> = serde_json::from_value(json!({"moe_top_k": 0})).unwrap();
+        assert!(parse_request_moe_routing(&empty_hdrs, &bad_lo, def, 256).is_err());
+
+        let mut bad_hdr = HeaderMap::new();
+        bad_hdr.insert("X-Awzeal-MoE-Eq4", HeaderValue::from_static("maybe"));
+        assert!(parse_request_moe_routing(&bad_hdr, &empty_body, def, 256).is_err());
+    }
 }

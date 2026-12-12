@@ -3,7 +3,7 @@
 //! Exclusively owned by the dedicated GPU OS thread (`awzeal-gpu-sched`).
 //! Zero Python, zero Tokio locks across CUDA launches, zero per-step heap allocations.
 
-use crate::backend::{EngineInfo, InferenceBackend, PromptTokenizer, SamplingParams};
+use crate::backend::{EngineInfo, InferenceBackend, MoeRoutingConfig, PromptTokenizer, SamplingParams};
 use crate::config::{Cli, KvQuant, PkvConfig, PleMode, SpecConfig};
 use crate::prefix_kv::PrefixKvOps;
 use crate::speculative::SpecBackendOps;
@@ -206,6 +206,8 @@ pub struct RealQwen4Backend {
     sam_pool: HashMap<usize, FfiSamDrafter>,
     next_sam_id: usize,
     idiom_bank: Option<Vec<Vec<i32>>>,
+    active_moe_routing: MoeRoutingConfig,
+    warned_unsupported_moe_routing: bool,
 }
 
 impl RealQwen4Backend {
@@ -286,6 +288,12 @@ impl RealQwen4Backend {
         } else {
             "awzeal-qwen4-v2"
         };
+        let (def_top_k, def_eq4) = engine.default_moe_routing();
+        let default_moe_routing = MoeRoutingConfig {
+            top_k: def_top_k,
+            eq4_rescale: def_eq4,
+        };
+        let moe_routing_supported = engine.moe_routing_supported();
         let info = EngineInfo {
             engine_name: engine_label.to_string(),
             gguf_path: cli.gguf.clone(),
@@ -334,6 +342,8 @@ impl RealQwen4Backend {
             eos_id: tok_arc.eos_id(),
             stop_ids,
             n_experts: engine.n_experts().max(1) as usize,
+            moe_routing_supported,
+            default_moe_routing,
             hadamard_block,
             quant_policy,
             features,
@@ -354,6 +364,8 @@ impl RealQwen4Backend {
             sam_pool: HashMap::new(),
             next_sam_id: 1,
             idiom_bank,
+            active_moe_routing: default_moe_routing,
+            warned_unsupported_moe_routing: false,
         };
 
         Ok((
@@ -602,6 +614,30 @@ impl InferenceBackend for RealQwen4Backend {
                 }
             }
         }
+    }
+
+    fn set_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {
+        if routing == self.active_moe_routing {
+            return Ok(());
+        }
+        if !self.engine.moe_routing_supported() {
+            if !self.warned_unsupported_moe_routing {
+                self.warned_unsupported_moe_routing = true;
+                tracing::warn!(
+                    requested_top_k = routing.top_k,
+                    requested_eq4 = routing.eq4_rescale,
+                    default_top_k = self.info.default_moe_routing.top_k,
+                    default_eq4 = self.info.default_moe_routing.eq4_rescale,
+                    "loaded libawzeal_qwen4_v2.so does not export q4_set_moe_routing; using engine default"
+                );
+            }
+            return Ok(());
+        }
+        self.engine
+            .set_moe_routing(routing.top_k, routing.eq4_rescale)
+            .map_err(|e| e.to_string())?;
+        self.active_moe_routing = routing;
+        Ok(())
     }
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32 {

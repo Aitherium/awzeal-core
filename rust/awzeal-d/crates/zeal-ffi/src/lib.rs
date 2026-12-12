@@ -18,7 +18,7 @@ pub use ffi::{
     AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheHandle, PleCacheLib,
     PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta, SpecEngineStats,
     DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH, Q4_N_LAYERS, Q4_PAGE_SIZE,
-    Q4_PLE_HEADS, Q4_VOCAB_SIZE,
+    Q4_PLE_HEADS, Q4_TOPK_DEFAULT, Q4_TOPK_MAX, Q4_VOCAB_SIZE,
 };
 pub use gguf::{
     ggml_block_size, GgufFile, GgufTensor, GgufValue, MmapRegion, SafeTensorEntry, SafeTensorsFile,

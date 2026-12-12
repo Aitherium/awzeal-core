@@ -12,6 +12,7 @@ use crate::error::{Result, ZealError};
 use crate::ffi::{
     to_cstring, AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheLib, SamDrafter,
     SpecEngineStats, DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH,
+    Q4_TOPK_DEFAULT, Q4_TOPK_MAX,
 };
 use crate::gguf::{GgufFile, SafeTensorsFile};
 use crate::ple::{
@@ -1765,6 +1766,91 @@ impl Qwen4Engine {
             });
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ Dynamic MoE Top-K / Eq. 4 Routing
+
+    pub fn moe_routing_supported(&self) -> bool {
+        self.lib.q4_set_moe_routing.is_some()
+    }
+
+    /// Set active per-call MoE routing `(top_k, eq4_rescale)` on the live CUDA engine.
+    /// `top_k` must be in `1..=min(Q4_TOPK_MAX, n_experts)`.
+    pub fn set_moe_routing(&mut self, top_k: i32, eq4_rescale: bool) -> Result<()> {
+        let Some(f_set) = self.lib.q4_set_moe_routing else {
+            return Err(ZealError::MissingSymbol("q4_set_moe_routing"));
+        };
+        if top_k < 1 || top_k > Q4_TOPK_MAX || top_k > self.n_experts {
+            return Err(ZealError::InvalidArgument(format!(
+                "moe_top_k={top_k} out of bounds (expected 1..={})",
+                Q4_TOPK_MAX.min(self.n_experts)
+            )));
+        }
+        let rc = unsafe { f_set(self.handle, top_k as c_int, if eq4_rescale { 1 } else { 0 }) };
+        if rc != 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_set_moe_routing",
+                rc: rc as i64,
+            });
+        }
+        Ok(())
+    }
+
+    /// Query the currently active MoE routing `(top_k, eq4_rescale)` on the live engine.
+    pub fn moe_routing(&self) -> (i32, bool) {
+        if let Some(f_get) = self.lib.q4_get_moe_routing {
+            let mut tk: c_int = Q4_TOPK_DEFAULT;
+            let mut eq4: c_int = 0;
+            if unsafe { f_get(self.handle, &mut tk, &mut eq4) } == 0 {
+                return (tk, eq4 != 0);
+            }
+        }
+        self.default_moe_routing()
+    }
+
+    /// Query the env-initialized default MoE routing `(top_k, eq4_rescale)` on the live engine.
+    pub fn default_moe_routing(&self) -> (i32, bool) {
+        if let Some(f_def) = self.lib.q4_get_default_moe_routing {
+            let mut tk: c_int = Q4_TOPK_DEFAULT;
+            let mut eq4: c_int = 0;
+            if unsafe { f_def(self.handle, &mut tk, &mut eq4) } == 0 {
+                return (tk, eq4 != 0);
+            }
+        }
+        let tk = std::env::var("AWZEAL_MOE_TOPK")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(Q4_TOPK_DEFAULT)
+            .clamp(1, Q4_TOPK_MAX.min(self.n_experts.max(1)));
+        let eq4 = std::env::var("AWZEAL_MOE_EQ4_RESCALE")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0"
+            })
+            .unwrap_or(false);
+        (tk, eq4)
+    }
+
+    pub fn reset_moe_routing(&mut self) -> Result<()> {
+        let Some(f_rst) = self.lib.q4_reset_moe_routing else {
+            return Ok(());
+        };
+        let rc = unsafe { f_rst(self.handle) };
+        if rc != 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_reset_moe_routing",
+                rc: rc as i64,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn routing_graph_slots_used(&self) -> i32 {
+        self.lib
+            .q4_routing_graph_slots_used
+            .map(|f| unsafe { f(self.handle) })
+            .unwrap_or(0)
     }
 }
 

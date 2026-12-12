@@ -34,6 +34,12 @@ pub const Q4_PAGE_SIZE: usize = 64;
 /// Default number of PLE heads per token.
 pub const Q4_PLE_HEADS: usize = 16;
 
+/// Trained / default MoE routed top-k experts per token.
+pub const Q4_TOPK_DEFAULT: i32 = 8;
+
+/// Maximum runtime MoE routed top-k experts per token (`Q4_TOPK_MAX`).
+pub const Q4_TOPK_MAX: i32 = 16;
+
 // ---------------------------------------------------------------------------
 // Function pointer type aliases — 1:1 with extern "C" exports
 // ---------------------------------------------------------------------------
@@ -152,6 +158,16 @@ pub type FnQ4KvFormat = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 pub type FnQ4KvPageBytes = unsafe extern "C" fn(handle: *mut c_void) -> usize;
 pub type FnQ4SetNExperts = unsafe extern "C" fn(handle: *mut c_void, n_experts: c_int) -> c_int;
 pub type FnQ4GetNExperts = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4MoeRoutingAbi = unsafe extern "C" fn() -> c_int;
+pub type FnQ4SetMoeRouting =
+    unsafe extern "C" fn(handle: *mut c_void, top_k: c_int, eq4_rescale: c_int) -> c_int;
+pub type FnQ4GetMoeRouting = unsafe extern "C" fn(
+    handle: *mut c_void,
+    out_top_k: *mut c_int,
+    out_eq4_rescale: *mut c_int,
+) -> c_int;
+pub type FnQ4ResetMoeRouting = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4RoutingGraphSlotsUsed = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 pub type FnQ4AbiVersion = unsafe extern "C" fn() -> c_int;
 pub type FnQ4UnifiedFeatures = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 
@@ -716,6 +732,12 @@ pub struct AwzealLib {
     pub q4_kv_page_bytes: Option<FnQ4KvPageBytes>,
     pub q4_set_n_experts: Option<FnQ4SetNExperts>,
     pub q4_get_n_experts: Option<FnQ4GetNExperts>,
+    pub q4_moe_routing_abi: Option<FnQ4MoeRoutingAbi>,
+    pub q4_set_moe_routing: Option<FnQ4SetMoeRouting>,
+    pub q4_get_moe_routing: Option<FnQ4GetMoeRouting>,
+    pub q4_get_default_moe_routing: Option<FnQ4GetMoeRouting>,
+    pub q4_reset_moe_routing: Option<FnQ4ResetMoeRouting>,
+    pub q4_routing_graph_slots_used: Option<FnQ4RoutingGraphSlotsUsed>,
     pub q4_dynexp_abi: Option<FnQ4AbiVersion>,
     pub q4_unified_abi: Option<FnQ4AbiVersion>,
     pub q4_unified_features: Option<FnQ4UnifiedFeatures>,
@@ -821,6 +843,7 @@ impl std::fmt::Debug for AwzealLib {
             .field("has_mtp", &self.q4_mtp_init.is_some())
             .field("has_mmproj", &self.q4_mmproj_load.is_some())
             .field("has_lora", &self.q4_lora_register.is_some())
+            .field("has_moe_routing", &self.q4_set_moe_routing.is_some())
             .finish()
     }
 }
@@ -898,6 +921,12 @@ impl AwzealLib {
                 q4_kv_page_bytes: load_opt(&lib, b"q4_kv_page_bytes\0"),
                 q4_set_n_experts: load_opt(&lib, b"q4_set_n_experts\0"),
                 q4_get_n_experts: load_opt(&lib, b"q4_get_n_experts\0"),
+                q4_moe_routing_abi: load_opt(&lib, b"q4_moe_routing_abi\0"),
+                q4_set_moe_routing: load_opt(&lib, b"q4_set_moe_routing\0"),
+                q4_get_moe_routing: load_opt(&lib, b"q4_get_moe_routing\0"),
+                q4_get_default_moe_routing: load_opt(&lib, b"q4_get_default_moe_routing\0"),
+                q4_reset_moe_routing: load_opt(&lib, b"q4_reset_moe_routing\0"),
+                q4_routing_graph_slots_used: load_opt(&lib, b"q4_routing_graph_slots_used\0"),
                 q4_dynexp_abi: load_opt(&lib, b"q4_dynexp_abi\0"),
                 q4_unified_abi: load_opt(&lib, b"q4_unified_abi\0"),
                 q4_unified_features: load_opt(&lib, b"q4_unified_features\0"),
@@ -994,6 +1023,11 @@ impl AwzealLib {
     /// Query compile-time dynexp ABI version (no GPU handle required).
     pub fn dynexp_abi(&self) -> Option<i32> {
         self.q4_dynexp_abi.map(|f| unsafe { f() })
+    }
+
+    /// Query compile-time dynamic MoE top-k / Eq. 4 routing ABI version (no GPU handle required).
+    pub fn moe_routing_abi(&self) -> Option<i32> {
+        self.q4_moe_routing_abi.map(|f| unsafe { f() })
     }
 
     /// Query compile-time LB2 v3 ABI version (no GPU handle required).

@@ -765,3 +765,235 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
     srv.shutdown().await;
     sched.shutdown();
 }
+
+#[tokio::test]
+async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolation() {
+    use parking_lot::Mutex;
+    use zeal_server::backend::MoeRoutingConfig;
+
+    let routing_log: Arc<Mutex<Vec<(&'static str, Vec<usize>, MoeRoutingConfig)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let backend = MockBackend::new(4, 16384, 512, KvQuant::Tq2, 2, 2, true)
+        .with_moe_routing_log(Arc::clone(&routing_log));
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 256,
+        prefill_chunk_busy: 64,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 8,
+            min_tokens: 128,
+        },
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // 1. /health exposes active default + supported dynamic MoE routing modes
+    let (st, health) = http_get_json(addr, "/health").await;
+    assert_eq!(st, StatusCode::OK);
+    let mr = &health["moe_routing"];
+    assert_eq!(mr["dynamic_per_request"], true);
+    assert_eq!(mr["default_top_k"], 8);
+    assert_eq!(mr["default_eq4_rescale"], false);
+    assert_eq!(mr["min_top_k"], 1);
+    assert_eq!(mr["max_top_k"], 16);
+    assert!(mr["supported_modes"].as_array().unwrap().len() >= 2);
+    assert_eq!(mr["request_fields"], json!(["moe_top_k", "moe_eq4_rescale"]));
+    assert_eq!(mr["request_headers"], json!(["X-Awzeal-MoE-TopK", "X-Awzeal-MoE-Eq4"]));
+
+    // 2. JSON body overrides to k=16 + Eq. 4
+    routing_log.lock().clear();
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "high effort logic check"}],
+            "moe_top_k": 16,
+            "moe_eq4_rescale": true,
+            "max_tokens": 12
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    {
+        let entries = routing_log.lock();
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|(_, _, c)| *c == MoeRoutingConfig::eq4_high_effort()),
+            "expected all ops on k=16/eq4=true, got {entries:?}"
+        );
+    }
+
+    // 3. HTTP headers X-Awzeal-MoE-TopK + X-Awzeal-MoE-Eq4 propagate cleanly
+    routing_log.lock().clear();
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Awzeal-MoE-TopK", "16"), ("X-Awzeal-MoE-Eq4", "1")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "header routed eq4"}],
+            "max_tokens": 12
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    {
+        let entries = routing_log.lock();
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|(_, _, c)| *c == MoeRoutingConfig::eq4_high_effort()),
+            "expected header routing k=16/eq4=true, got {entries:?}"
+        );
+    }
+
+    // 4. JSON body overrides HTTP header when both are supplied
+    routing_log.lock().clear();
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Awzeal-MoE-TopK", "16"), ("X-Awzeal-MoE-Eq4", "1")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "json overrides header"}],
+            "moe_top_k": 8,
+            "moe_eq4_rescale": false,
+            "max_tokens": 12
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    {
+        let entries = routing_log.lock();
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|(_, _, c)| *c == MoeRoutingConfig::fast()),
+            "expected JSON override k=8/eq4=false, got {entries:?}"
+        );
+    }
+
+    // 5. Out-of-bounds / malformed routing parameters return 400 Bad Request
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "bad k"}],
+            "moe_top_k": 32,
+            "max_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Awzeal-MoE-Eq4", "invalid")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "bad eq4"}],
+            "max_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Concurrent mixed batch (k=8 fast + k=16 Eq.4) runs simultaneously with homogeneous grouping
+    routing_log.lock().clear();
+    let t_fast = tokio::spawn(async move {
+        http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            &[("X-Awzeal-MoE-TopK", "8"), ("X-Awzeal-MoE-Eq4", "0")],
+            &json!({
+                "model": "aitherzeal-35b",
+                "messages": [{"role": "user", "content": "[LONG_STREAM] concurrent fast"}],
+                "max_tokens": 24
+            }),
+        )
+        .await
+    });
+    let t_eq4 = tokio::spawn(async move {
+        http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            &[("X-Awzeal-MoE-TopK", "16"), ("X-Awzeal-MoE-Eq4", "1")],
+            &json!({
+                "model": "aitherzeal-35b",
+                "messages": [{"role": "user", "content": "[LONG_STREAM] concurrent eq4"}],
+                "max_tokens": 24
+            }),
+        )
+        .await
+    });
+    let (st_fast, _) = t_fast.await.unwrap();
+    let (st_eq4, _) = t_eq4.await.unwrap();
+    assert_eq!(st_fast, StatusCode::OK);
+    assert_eq!(st_eq4, StatusCode::OK);
+    {
+        let entries = routing_log.lock();
+        let saw_fast = entries.iter().any(|(op, _, c)| *op == "decode" && *c == MoeRoutingConfig::fast());
+        let saw_eq4 = entries.iter().any(|(op, _, c)| *op == "decode" && *c == MoeRoutingConfig::eq4_high_effort());
+        assert!(saw_fast && saw_eq4, "expected both fast and eq4 decode groups in {entries:?}");
+    }
+
+    // 7. Prefix-KV cache isolates k=8 vs k=16+Eq.4 (zero cross-contamination) while hitting within same mode
+    let long_prefix = "AitherZeal dynamic MoE top-k prefix KV isolation test block. ".repeat(6);
+    let send_pkv = |hdrs: &'static [(&'static str, &'static str)], suffix: &'static str| {
+        let prompt = format!("{long_prefix}{suffix}");
+        async move {
+            let (st, raw) = http_post_raw(
+                addr,
+                "/v1/chat/completions",
+                hdrs,
+                &json!({
+                    "model": "aitherzeal-35b",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 8
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let resp: Value = serde_json::from_slice(&raw).unwrap();
+            resp["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+        }
+    };
+
+    const H_FAST: &[(&str, &str)] = &[("X-Awzeal-MoE-TopK", "8"), ("X-Awzeal-MoE-Eq4", "0")];
+    const H_EQ4: &[(&str, &str)] = &[("X-Awzeal-MoE-TopK", "16"), ("X-Awzeal-MoE-Eq4", "1")];
+    assert_eq!(send_pkv(H_FAST, "t1").await, 0);
+    assert!(send_pkv(H_FAST, "t2").await >= 128);
+    // k=16+Eq.4 MUST NOT reuse k=8 prefix KV!
+    assert_eq!(send_pkv(H_EQ4, "t3").await, 0);
+    // Second k=16+Eq.4 request with same prefix HITS its own isolated entry!
+    assert!(send_pkv(H_EQ4, "t4").await >= 128);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}

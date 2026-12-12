@@ -3,6 +3,7 @@
 //! Coordinates radix lookup/restore, snapshot boundary planning, chunk clamping,
 //! and in-flight leader/follower deduplication on the dedicated GPU scheduler thread.
 
+use crate::backend::MoeRoutingConfig;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -48,6 +49,31 @@ pub fn compute_lora_key(scales: &[(usize, f32)]) -> u64 {
         h = pkv_mix(h, ((aid as u64) << 32) | ((q as u32) as u64));
     }
     if h == 0 { 1 } else { h }
+}
+
+/// Canonical 64-bit Prefix-KV isolation key combining active LoRA scales AND per-request MoE routing.
+/// Returns `0` when no LoRA is active AND `routing == default_routing`, preserving full legacy base-key parity.
+/// Non-default `(moe_top_k, moe_eq4_rescale)` gets an isolated non-zero key so k=8 and k=16+Eq.4 prefixes
+/// NEVER cross-contaminate KV/GDN recurrent state while still getting full Prefix-KV hits within the same mode.
+pub fn compute_pkv_key(
+    scales: &[(usize, f32)],
+    routing: MoeRoutingConfig,
+    default_routing: MoeRoutingConfig,
+) -> u64 {
+    let lora_k = compute_lora_key(scales);
+    if routing == default_routing {
+        return lora_k;
+    }
+    let tag: u64 = 0x4D4F_4552_0000_0000u64
+        | (((routing.top_k as u32) as u64) << 8)
+        | u64::from(routing.eq4_rescale);
+    let base = if lora_k == 0 {
+        0x517C_C1B7_2722_0A95u64
+    } else {
+        lora_k
+    };
+    let h = pkv_mix(base, tag);
+    if h == 0 { 2 } else { h }
 }
 
 #[derive(Debug, Default, Clone)]

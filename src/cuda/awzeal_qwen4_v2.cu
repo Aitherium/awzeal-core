@@ -67,6 +67,7 @@ typedef __int64 off_t;
  * Q4_TOPK <= n_exp <= 256 (64 / 128 / 256 verified). n_exp == 256 is bit-identical to the fixed-256 engine. */
 #define Q4_TOPK           8
 #define Q4_TOPK_MAX       16   /* runtime AWZEAL_MOE_TOPK upper bound (supports k=4, k=8, k=16 + Eq. 4 rescale) */
+#define Q4_ROUTING_GRAPH_SLOTS 4  /* cached decode CUDA-graph profiles keyed by (moe_top_k, moe_eq4_rescale) */
 #define Q4_MOE_INTER      512
 #define Q4_SH_INTER       512
 #define Q4_GDN_HK         16
@@ -2549,8 +2550,10 @@ struct Q4Engine {
 
     /* Expert-coalesced MoE dispatch (AWZEAL_MOE_COALESCED=0 disables -> legacy per-token kernels) */
     int             use_moec;
-    int             moe_top_k;       /* AWZEAL_MOE_TOPK (1..Q4_TOPK_MAX, default 8) */
-    int             moe_eq4_rescale; /* AWZEAL_MOE_EQ4_RESCALE (0=renorm top_k, 1=Eq. 4 sum(top_8) denom) */
+    int             moe_top_k;               /* active per-call top_k (1..Q4_TOPK_MAX, default 8) */
+    int             moe_eq4_rescale;         /* active per-call Eq. 4 rescale (0=renorm top_k, 1=Eq. 4 sum(top_8) denom) */
+    int             default_moe_top_k;       /* env-initialized default AWZEAL_MOE_TOPK (1..Q4_TOPK_MAX) */
+    int             default_moe_eq4_rescale; /* env-initialized default AWZEAL_MOE_EQ4_RESCALE (0/1) */
     float          *d_lb2_z;   /* [Q4_MAX_B*Q4_TOPK_MAX, 1024] latent scratch (allocated on first LB2 tensor) */
     float          *d_lb2_gu;  /* [Q4_MAX_B*8, 1024] */
     float          *d_lb2_dn;  /* [Q4_MAX_B*8, 2048] */
@@ -2563,15 +2566,21 @@ struct Q4Engine {
     unsigned int   *d_rs_cnt;
     long long       rs_tokens;
 
-    /* Bucketed CUDA Graphs for decode B in {1, 2, 4, 8, 16} (indices 0..4) */
-    int             graph_ready[5];
-    cudaGraph_t     graph[5];
-    cudaGraphExec_t graph_exec[5];
-    /* Bucketed CUDA Graphs for LoRA-active decode B in {1, 2, 4, 8, 16} (lazy-captured on first LoRA decode,
-     * invalidated on q4_lora_register/q4_lora_set_tensor; kill switch: AWZEAL_LORA_CUDA_GRAPH=0) */
-    int             lora_graph_ready[5]; /* 0 = uncaptured, 1 = ready, -1 = capture failed */
-    cudaGraph_t     lora_graph[5];
-    cudaGraphExec_t lora_graph_exec[5];
+    /* Per-routing-profile bucketed CUDA Graphs for decode B in {1, 2, 4, 8, 16} (indices 0..4).
+     * Keyed by (moe_top_k, moe_eq4_rescale) so k=8 (fast) and k=16+Eq.4 (high-effort) BOTH stay
+     * CUDA-graph fast on the same live server without recapture thrash! */
+    int             graphs_enabled; /* set to 1 once q4_capture_graph() has validated GPU weights */
+    struct {
+        int             in_use;
+        int             top_k;
+        int             eq4_rescale;
+        int             graph_ready[5];      /* 0 = uncaptured, 1 = ready, -1 = capture failed */
+        cudaGraph_t     graph[5];
+        cudaGraphExec_t graph_exec[5];
+        int             lora_graph_ready[5]; /* 0 = uncaptured, 1 = ready, -1 = capture failed */
+        cudaGraph_t     lora_graph[5];
+        cudaGraphExec_t lora_graph_exec[5];
+    }               routing_graphs[Q4_ROUTING_GRAPH_SLOTS];
 #ifdef AWZEAL_PREFIX_KV_BUILD
     /* Shared-prefix KV cache state (awzeal_prefix_kv.cuh); NULL when AWZEAL_PREFIX_KV=0 */
     void           *pkv;
@@ -3025,9 +3034,23 @@ static inline void q4_df2_pkv_restore_hook(Q4Engine *, int, int) {}
 #include "awzeal_mtp.cuh"
 #endif
 
+static void q4_invalidate_lora_graphs(Q4Engine *e);
+static void q4_invalidate_all_graphs(Q4Engine *e);
+
 #ifndef AWZEAL_NO_DFLASH2
 #include "awzeal_dflash2.cuh"
 #endif
+
+static int q4_has_any_captured_graph(const Q4Engine *e) {
+    if (!e) return 0;
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].graph_ready[bi] == 1 || e->routing_graphs[s].lora_graph_ready[bi] == 1) return 1;
+        }
+    }
+    return 0;
+}
 
 /* Bind the engine's live routed-expert count exactly once (all layers share it). Fails closed on any mismatch and
  * after CUDA-graph capture (graphs bake the router GEMM row count). */
@@ -3041,7 +3064,7 @@ static int q4_bind_n_exp(Q4Engine *e, long n, const char *src) {
         fprintf(stderr, "[awzeal-qwen4-v2] expert_count mismatch: engine bound to %d, %s says %ld\n", e->n_exp, src, n);
         return -1;
     }
-    for (int bi = 0; bi < 5; bi++) if (e->graph_ready[bi] || e->lora_graph_ready[bi] == 1) return -2;
+    if (q4_has_any_captured_graph(e)) return -2;
     e->n_exp = (int)n;
     e->n_exp_locked = 1;
     if (n != Q4_N_EXP) fprintf(stderr, "[awzeal-qwen4-v2] dynexp: %ld routed experts/layer (from %s)\n", n, src);
@@ -3051,28 +3074,54 @@ static int q4_bind_n_exp(Q4Engine *e, long n, const char *src) {
 static void q4_invalidate_lora_graphs(Q4Engine *e) {
     if (!e) return;
     int any = 0;
-    for (int bi = 0; bi < 5; bi++) if (e->lora_graph_ready[bi] == 1) any = 1;
-    if (any && e->stream) cudaStreamSynchronize(e->stream);
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->lora_graph_ready[bi] == 1) {
-            cudaGraphExecDestroy(e->lora_graph_exec[bi]);
-            cudaGraphDestroy(e->lora_graph[bi]);
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].lora_graph_ready[bi] == 1) any = 1;
         }
-        e->lora_graph_ready[bi] = 0;
     }
+    if (any && e->stream) cudaStreamSynchronize(e->stream);
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].lora_graph_ready[bi] == 1) {
+                cudaGraphExecDestroy(e->routing_graphs[s].lora_graph_exec[bi]);
+                cudaGraphDestroy(e->routing_graphs[s].lora_graph[bi]);
+            }
+            e->routing_graphs[s].lora_graph_ready[bi] = 0;
+        }
+    }
+}
+
+static void q4_invalidate_all_graphs(Q4Engine *e) {
+    if (!e) return;
+    q4_invalidate_lora_graphs(e);
+    int any = 0;
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].graph_ready[bi] == 1) any = 1;
+        }
+    }
+    if (any && e->stream) cudaStreamSynchronize(e->stream);
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].graph_ready[bi] == 1) {
+                cudaGraphExecDestroy(e->routing_graphs[s].graph_exec[bi]);
+                cudaGraphDestroy(e->routing_graphs[s].graph[bi]);
+            }
+            e->routing_graphs[s].graph_ready[bi] = 0;
+        }
+        e->routing_graphs[s].in_use = 0;
+    }
+    e->graphs_enabled = 0;
 }
 
 /* Tear down a fully- or partially-constructed Q4Engine (safe when any pointer is still NULL). */
 static void q4_destroy_v2_impl(Q4Engine *e) {
     if (!e) return;
-    q4_invalidate_lora_graphs(e);
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->graph_ready[bi]) {
-            cudaGraphExecDestroy(e->graph_exec[bi]);
-            cudaGraphDestroy(e->graph[bi]);
-            e->graph_ready[bi] = 0;
-        }
-    }
+    q4_invalidate_all_graphs(e);
     q4_lora_destroy(e);
 #ifdef AWZEAL_PREFIX_KV_BUILD
     pkv_destroy(e);
@@ -3345,6 +3394,8 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
         int eq4 = (ev && ev[0] && ev[0] != '0') ? 1 : 0;
         e->moe_top_k = tk;
         e->moe_eq4_rescale = eq4;
+        e->default_moe_top_k = tk;
+        e->default_moe_eq4_rescale = eq4;
         const char *mv = getenv("AWZEAL_MOE_COALESCED");
         e->use_moec = (mv && mv[0] == '0') ? 0 : 1;
         if (e->use_moec && moec_alloc(&e->moec, (int)B) != 0) {
@@ -3668,59 +3719,8 @@ int q4_load_layer_tensor(void *handle, int il, const char *suffix, const void *h
     return 0;
 }
 
-int q4_capture_graph(void *handle) {
-    Q4Engine *e = (Q4Engine *)handle;
-    for (int il = 0; il < Q4_N_LAYERS; il++) {
-        const Q4Layer *L = &e->L[il];
-        if (!L->exp_on_gpu) return -1;
-        if (L->is_hybrid_moe) {
-            if (!L->ffn_gate_up_lb2 || !L->ffn_down_lb2 || !L->d_exp_dense_slot) return -1;
-            if (L->n_dense_exps > 0 && (!L->ffn_gate_exps || !L->ffn_up_exps || !L->ffn_down_exps ||
-                L->loaded_dense_gate < L->n_dense_exps || L->loaded_dense_up < L->n_dense_exps ||
-                L->loaded_dense_down < L->n_dense_exps)) return -1;
-        }
-    }
-    const int buckets[5] = {1, 2, 4, 8, 16};
-    int ok_count = 0;
-    for (int bi = 0; bi < 5; bi++) {
-        int Bp = buckets[bi];
-        if (Bp > e->n_slots && bi > 0) continue;
-        if (e->graph_ready[bi]) { ok_count++; continue; }
-        /* Point all Bp capture lanes safely to dummy slot n_slots at pos 0 */
-        for (int b = 0; b < Bp; b++) {
-            e->h_toks[b] = 0;
-            e->h_slots[b] = e->n_slots;
-            e->h_positions[b] = 0;
-        }
-        cudaMemcpyAsync(e->d_toks,      e->h_toks,      Bp * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_slots,     e->h_slots,     Bp * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_positions, e->h_positions, Bp * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaStreamSynchronize(e->stream);
-
-        cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal);
-        run_forward_b(e, Bp, 0, -1, 1);
-        cudaError_t err = cudaStreamEndCapture(e->stream, &e->graph[bi]);
-        if (err == cudaSuccess && cudaGraphInstantiate(&e->graph_exec[bi], e->graph[bi], 0) == cudaSuccess) {
-            e->graph_ready[bi] = 1;
-            ok_count++;
-        } else {
-            fprintf(stderr, "[awzeal-qwen4-v2] CUDA Graph B=%d capture warning: %s\n", Bp, cudaGetErrorString(err));
-        }
-    }
-    return (ok_count > 0) ? 0 : -2;
-}
-
-/* Lazy-capture a bucketed CUDA Graph with all currently-registered LoRA adapter hooks baked in.
- * Because k_lora_proj_{a,b}_b read e->d_slots and ls->d_slot_scales dynamically on GPU (skipping
- * any slot whose scale == 0.0f), ONE graph per bucket handles arbitrary per-slot adapter & scale
- * mixes at full CUDA-Graph decode speed without recapturing per request! */
-static int q4_ensure_lora_graph(Q4Engine *e, int bi, int Bp) {
-    const char *ev = getenv("AWZEAL_LORA_CUDA_GRAPH");
-    if (ev && ev[0] == '0') return 0;
-    if (bi < 0 || bi >= 5) return 0;
-    if (e->lora_graph_ready[bi] == 1) return 1;
-    if (e->lora_graph_ready[bi] < 0) return 0;
-    if (!q4_lora_is_active(e)) return 0;
+static int q4_layers_ready_for_graph(const Q4Engine *e) {
+    if (!e) return 0;
     for (int il = 0; il < Q4_N_LAYERS; il++) {
         const Q4Layer *L = &e->L[il];
         if (!L->exp_on_gpu) return 0;
@@ -3731,9 +3731,42 @@ static int q4_ensure_lora_graph(Q4Engine *e, int bi, int Bp) {
                 L->loaded_dense_down < L->n_dense_exps)) return 0;
         }
     }
+    return 1;
+}
+
+static int q4_find_or_alloc_routing_graph_slot(Q4Engine *e, int top_k, int eq4_rescale) {
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (e->routing_graphs[s].in_use &&
+            e->routing_graphs[s].top_k == top_k &&
+            e->routing_graphs[s].eq4_rescale == eq4_rescale) {
+            return s;
+        }
+    }
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) {
+            memset(&e->routing_graphs[s], 0, sizeof(e->routing_graphs[s]));
+            e->routing_graphs[s].in_use = 1;
+            e->routing_graphs[s].top_k = top_k;
+            e->routing_graphs[s].eq4_rescale = eq4_rescale;
+            return s;
+        }
+    }
+    return -1;
+}
+
+static int q4_capture_routing_graph_bucket(Q4Engine *e, int slot_idx, int bi, int Bp, int is_lora) {
+    if (!e || slot_idx < 0 || slot_idx >= Q4_ROUTING_GRAPH_SLOTS || bi < 0 || bi >= 5) return 0;
+    int *ready_arr = is_lora ? e->routing_graphs[slot_idx].lora_graph_ready : e->routing_graphs[slot_idx].graph_ready;
+    cudaGraph_t *g_arr = is_lora ? e->routing_graphs[slot_idx].lora_graph : e->routing_graphs[slot_idx].graph;
+    cudaGraphExec_t *ge_arr = is_lora ? e->routing_graphs[slot_idx].lora_graph_exec : e->routing_graphs[slot_idx].graph_exec;
+
+    if (ready_arr[bi] == 1) return 1;
+    if (ready_arr[bi] < 0) return 0;
+    if (!q4_layers_ready_for_graph(e)) return 0;
+
     for (int b = 0; b < Bp; b++) {
         e->h_toks[b]      = 0;
-        e->h_slots[b]     = e->n_slots; /* safe dummy slot (always scale=0.0f) */
+        e->h_slots[b]     = e->n_slots; /* safe dummy slot (never touches live slots; LoRA scale=0.0f) */
         e->h_positions[b] = 0;
         memset(e->h_ple_emb + (size_t)b * Q4_E, 0, Q4_E * sizeof(float));
     }
@@ -3743,45 +3776,94 @@ static int q4_ensure_lora_graph(Q4Engine *e, int bi, int Bp) {
     cudaMemcpyAsync(e->d_positions, e->h_positions, (size_t)Bp * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
     cudaStreamSynchronize(e->stream);
 
+    int saved_rs = e->rs_on;
+    e->rs_on = 0; /* never count dummy capture tokens in route stats */
     cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal);
     run_forward_b(e, Bp, 0, -1, 1);
-    cudaError_t err = cudaStreamEndCapture(e->stream, &e->lora_graph[bi]);
-    if (err == cudaSuccess && cudaGraphInstantiate(&e->lora_graph_exec[bi], e->lora_graph[bi], 0) == cudaSuccess) {
-        e->lora_graph_ready[bi] = 1;
-        int n_reg = 0;
-        const Q4LoraState *ls = q4_lora_of(e);
-        if (ls) {
-            for (int a = 0; a < Q4_LORA_MAX_ADAPTERS; a++) if (ls->adapters[a].registered) n_reg++;
+    cudaError_t err = cudaStreamEndCapture(e->stream, &g_arr[bi]);
+    e->rs_on = saved_rs;
+
+    if (err == cudaSuccess && cudaGraphInstantiate(&ge_arr[bi], g_arr[bi], 0) == cudaSuccess) {
+        ready_arr[bi] = 1;
+        if (is_lora) {
+            int n_reg = 0;
+            const Q4LoraState *ls = q4_lora_of(e);
+            if (ls) {
+                for (int a = 0; a < Q4_LORA_MAX_ADAPTERS; a++) if (ls->adapters[a].registered) n_reg++;
+            }
+            fprintf(stderr, "[awzeal-qwen4-v2] LoRA CUDA Graph B=%d captured (top_k=%d eq4=%d, %d adapters)\n",
+                    Bp, e->moe_top_k, e->moe_eq4_rescale, n_reg);
+        } else if (e->moe_top_k != e->default_moe_top_k || e->moe_eq4_rescale != e->default_moe_eq4_rescale) {
+            fprintf(stderr, "[awzeal-qwen4-v2] Dynamic MoE CUDA Graph B=%d captured (top_k=%d eq4=%d)\n",
+                    Bp, e->moe_top_k, e->moe_eq4_rescale);
         }
-        fprintf(stderr, "[awzeal-qwen4-v2] LoRA CUDA Graph B=%d captured (%d registered adapters)\n", Bp, n_reg);
         return 1;
     }
-    if (err == cudaSuccess) cudaGraphDestroy(e->lora_graph[bi]);
+    if (err == cudaSuccess) cudaGraphDestroy(g_arr[bi]);
     cudaGetLastError();
-    e->lora_graph_ready[bi] = -1;
-    fprintf(stderr, "[awzeal-qwen4-v2] LoRA CUDA Graph B=%d capture warning: %s (eager fallback)\n",
-            Bp, cudaGetErrorString(err));
+    ready_arr[bi] = -1;
+    fprintf(stderr, "[awzeal-qwen4-v2] %sCUDA Graph B=%d (top_k=%d eq4=%d) capture warning: %s (eager fallback)\n",
+            is_lora ? "LoRA " : "", Bp, e->moe_top_k, e->moe_eq4_rescale, cudaGetErrorString(err));
     return 0;
 }
 
+int q4_capture_graph(void *handle) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!q4_layers_ready_for_graph(e)) return -1;
+    e->graphs_enabled = 1;
+    int s = q4_find_or_alloc_routing_graph_slot(e, e->moe_top_k, e->moe_eq4_rescale);
+    if (s < 0) return -2;
+    const int buckets[5] = {1, 2, 4, 8, 16};
+    int ok_count = 0;
+    for (int bi = 0; bi < 5; bi++) {
+        int Bp = buckets[bi];
+        if (Bp > e->n_slots && bi > 0) continue;
+        if (q4_capture_routing_graph_bucket(e, s, bi, Bp, 0)) ok_count++;
+    }
+    return (ok_count > 0) ? 0 : -2;
+}
+
+/* Select (or lazy-capture) the bucketed CUDA Graph matching BOTH batch bucket B and the active
+ * (moe_top_k, moe_eq4_rescale) routing profile (+ LoRA state). Falls back cleanly to eager launches
+ * if graphs are disabled, routing profile cache is full, or capture fails. */
 static inline int q4_select_decode_graph(Q4Engine *e, int B, int *out_Bp, cudaGraphExec_t *out_exec) {
+    if (!e || !e->graphs_enabled || e->rs_on) {
+        *out_Bp = B;
+        *out_exec = nullptr;
+        return 0;
+    }
     int bi = -1, Bp = B;
-    if      (B == 1 && e->graph_ready[0]) { bi = 0; Bp = 1; }
-    else if (B <= 2 && e->graph_ready[1]) { bi = 1; Bp = 2; }
-    else if (B <= 4 && e->graph_ready[2]) { bi = 2; Bp = 4; }
-    else if (B <= 8 && e->graph_ready[3]) { bi = 3; Bp = 8; }
-    else if (B <= 16 && e->graph_ready[4]) { bi = 4; Bp = 16; }
+    if      (B == 1)                            { bi = 0; Bp = 1; }
+    else if (B <= 2  && 2  <= e->n_slots)       { bi = 1; Bp = 2; }
+    else if (B <= 4  && 4  <= e->n_slots)       { bi = 2; Bp = 4; }
+    else if (B <= 8  && 8  <= e->n_slots)       { bi = 3; Bp = 8; }
+    else if (B <= 16 && 16 <= e->n_slots)       { bi = 4; Bp = 16; }
 
     if (bi >= 0) {
-        if (!q4_lora_is_active(e)) {
-            *out_Bp = Bp;
-            *out_exec = e->graph_exec[bi];
-            return 1;
-        }
-        if (q4_ensure_lora_graph(e, bi, Bp)) {
-            *out_Bp = Bp;
-            *out_exec = e->lora_graph_exec[bi];
-            return 1;
+        int s = q4_find_or_alloc_routing_graph_slot(e, e->moe_top_k, e->moe_eq4_rescale);
+        if (s >= 0) {
+            if (!q4_lora_is_active(e)) {
+                if (e->routing_graphs[s].graph_ready[bi] == 0) {
+                    q4_capture_routing_graph_bucket(e, s, bi, Bp, 0);
+                }
+                if (e->routing_graphs[s].graph_ready[bi] == 1) {
+                    *out_Bp = Bp;
+                    *out_exec = e->routing_graphs[s].graph_exec[bi];
+                    return 1;
+                }
+            } else {
+                const char *ev = getenv("AWZEAL_LORA_CUDA_GRAPH");
+                if (!(ev && ev[0] == '0')) {
+                    if (e->routing_graphs[s].lora_graph_ready[bi] == 0) {
+                        q4_capture_routing_graph_bucket(e, s, bi, Bp, 1);
+                    }
+                    if (e->routing_graphs[s].lora_graph_ready[bi] == 1) {
+                        *out_Bp = Bp;
+                        *out_exec = e->routing_graphs[s].lora_graph_exec[bi];
+                        return 1;
+                    }
+                }
+            }
         }
     }
     *out_Bp = B;
@@ -4303,10 +4385,16 @@ int q4_lora_graph_ready(void *handle) {
     Q4Engine *e = (Q4Engine *)handle;
     if (!e) return 0;
     int mask = 0;
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->lora_graph_ready[bi] == 1) mask |= (1 << bi);
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (!e->routing_graphs[s].in_use) continue;
+        if (e->routing_graphs[s].top_k != e->moe_top_k ||
+            e->routing_graphs[s].eq4_rescale != e->moe_eq4_rescale) continue;
+        for (int bi = 0; bi < 5; bi++) {
+            if (e->routing_graphs[s].lora_graph_ready[bi] == 1) mask |= (1 << bi);
+        }
+        return mask;
     }
-    return mask;
+    return 0;
 }
 
 int q4_lora_clear_slot(void *handle, int slot) {
@@ -4400,5 +4488,53 @@ int q4_compute_logprobs_topk_f32(
 }
 
 int q4_max_batch_size(void) { return Q4_MAX_B; }
+
+/* ==================== Per-Request Dynamic MoE Top-K + EMNLP 2026 Eq. 4 Routing API ==================== */
+
+int q4_moe_routing_abi(void) { return 1; }
+
+int q4_set_moe_routing(void *handle, int top_k, int eq4_rescale) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    if (top_k < 1 || top_k > Q4_TOPK_MAX || top_k > e->n_exp) return -2;
+    if (eq4_rescale != 0 && eq4_rescale != 1) return -3;
+    e->moe_top_k = top_k;
+    e->moe_eq4_rescale = eq4_rescale;
+    return 0;
+}
+
+int q4_get_moe_routing(void *handle, int *out_top_k, int *out_eq4_rescale) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    if (out_top_k) *out_top_k = e->moe_top_k;
+    if (out_eq4_rescale) *out_eq4_rescale = e->moe_eq4_rescale;
+    return 0;
+}
+
+int q4_get_default_moe_routing(void *handle, int *out_top_k, int *out_eq4_rescale) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    if (out_top_k) *out_top_k = e->default_moe_top_k;
+    if (out_eq4_rescale) *out_eq4_rescale = e->default_moe_eq4_rescale;
+    return 0;
+}
+
+int q4_reset_moe_routing(void *handle) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    e->moe_top_k = e->default_moe_top_k;
+    e->moe_eq4_rescale = e->default_moe_eq4_rescale;
+    return 0;
+}
+
+int q4_routing_graph_slots_used(void *handle) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return 0;
+    int n = 0;
+    for (int s = 0; s < Q4_ROUTING_GRAPH_SLOTS; s++) {
+        if (e->routing_graphs[s].in_use) n++;
+    }
+    return n;
+}
 
 } /* extern "C" */

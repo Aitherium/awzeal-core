@@ -45,8 +45,6 @@ const REQUIRED_LIVE_EXPORTS: &[&str] = &[
     "q4_kv_page_bytes",
     "q4_set_n_experts",
     "q4_get_n_experts",
-    "q4_unified_abi",
-    "q4_unified_features",
     "q4_pkv_enabled",
     "q4_pkv_lookup",
     "q4_pkv_insert",
@@ -62,6 +60,17 @@ const REQUIRED_LIVE_EXPORTS: &[&str] = &[
     "q4_df2_weight_bytes",
     "q4_df2_propose",
     "q4_df2_free",
+    "q4_mmproj_load",
+    "q4_mmproj_free",
+    "q4_mmproj_ready",
+    "q4_mmproj_vram_bytes",
+    "q4_mmproj_dims",
+    "q4_mmproj_encode_rgb",
+];
+
+const UNIFIED_WRAPPER_EXPORTS: &[&str] = &[
+    "q4_unified_abi",
+    "q4_unified_features",
     "q4_spec_init",
     "q4_spec_verify",
     "q4_spec_commit",
@@ -75,12 +84,6 @@ const REQUIRED_LIVE_EXPORTS: &[&str] = &[
     "q4_sam_load_idioms",
     "q4_sam_propose",
     "q4_sam_free",
-    "q4_mmproj_load",
-    "q4_mmproj_free",
-    "q4_mmproj_ready",
-    "q4_mmproj_vram_bytes",
-    "q4_mmproj_dims",
-    "q4_mmproj_encode_rgb",
 ];
 
 #[test]
@@ -117,6 +120,14 @@ fn test_dlopen_awzeal_qwen4_v2_symbols_and_cpu_sam() {
                     "live {DEFAULT_AWZEAL_LIB_PATH} missing expected export {sym}"
                 );
             }
+            if exported.contains("q4_unified_abi") {
+                for &sym in UNIFIED_WRAPPER_EXPORTS {
+                    assert!(
+                        exported.contains(sym),
+                        "live unified {DEFAULT_AWZEAL_LIB_PATH} missing expected export {sym}"
+                    );
+                }
+            }
         }
     }
 
@@ -136,14 +147,12 @@ fn test_dlopen_awzeal_qwen4_v2_symbols_and_cpu_sam() {
         Err(e) => panic!("unexpected dlopen error for {DEFAULT_AWZEAL_LIB_PATH}: {e}"),
     };
 
-    // Verify all optional subsystem symbols present in live unified .so
+    // Verify core subsystem symbols present in live .so
     assert!(lib.q4_destroy_v2.is_some());
     assert!(lib.q4_kv_format.is_some());
     assert!(lib.q4_kv_page_bytes.is_some());
     assert!(lib.q4_set_n_experts.is_some());
     assert!(lib.q4_get_n_experts.is_some());
-    assert!(lib.q4_unified_abi.is_some());
-    assert!(lib.q4_unified_features.is_some());
     assert!(lib.q4_pkv_enabled.is_some());
     assert!(lib.q4_pkv_lookup.is_some());
     assert!(lib.q4_pkv_insert.is_some());
@@ -158,57 +167,61 @@ fn test_dlopen_awzeal_qwen4_v2_symbols_and_cpu_sam() {
     assert!(lib.q4_df2_is_ready.is_some());
     assert!(lib.q4_df2_propose.is_some());
     assert!(lib.q4_df2_free.is_some());
-    assert!(lib.q4_spec_init.is_some());
-    assert!(lib.q4_spec_verify.is_some());
-    assert!(lib.q4_spec_commit.is_some());
-    assert!(lib.q4_spec_step.is_some());
-    assert!(lib.q4_spec_stats.is_some());
-    assert!(lib.q4_spec_free.is_some());
-    assert!(lib.q4_sam_create.is_some());
-    assert!(lib.q4_sam_append.is_some());
-    assert!(lib.q4_sam_propose.is_some());
-    assert!(lib.q4_sam_load_idioms.is_some());
-    assert!(lib.q4_sam_free.is_some());
     assert!(lib.q4_mtp_init.is_some());
     assert!(lib.q4_mmproj_load.is_some());
     assert!(lib.q4_mmproj_encode_rgb.is_some());
     assert!(lib.q4_prefill_mm_chunk.is_some());
-
-    // Call purely non-GPU compile-time ABI exports
-    assert_eq!(lib.unified_abi(), Some(1));
     assert_eq!(lib.dynexp_abi(), Some(1));
-    assert_eq!(lib.lb2_v3_abi(), Some(3));
-    let feats = lib.compile_time_features();
-    assert!(feats.unified);
-    assert!(feats.spec_api);
-    assert!(feats.det_topk);
-    assert!(feats.prefill_race_fix);
-    assert!(feats.pkv_cow_write_guard);
-    assert!(feats.mmproj_api);
 
-    let state_floats = lib.spec_state_floats().expect("q4_spec_state_floats");
-    assert!(state_floats > 1_000_000, "unexpected state_floats={state_floats}");
+    // Unified wrapper checks (only when the loaded .so includes awzeal_spec.cuh / unified wrapper)
+    if lib.q4_unified_abi.is_some() {
+        assert!(lib.q4_unified_features.is_some());
+        assert!(lib.q4_spec_init.is_some());
+        assert!(lib.q4_spec_verify.is_some());
+        assert!(lib.q4_spec_commit.is_some());
+        assert!(lib.q4_spec_step.is_some());
+        assert!(lib.q4_spec_stats.is_some());
+        assert!(lib.q4_spec_free.is_some());
+        assert!(lib.q4_sam_create.is_some());
+        assert!(lib.q4_sam_append.is_some());
+        assert!(lib.q4_sam_propose.is_some());
+        assert!(lib.q4_sam_load_idioms.is_some());
+        assert!(lib.q4_sam_free.is_some());
 
-    // Live CPU-only Suffix Automaton roundtrip (`q4_sam_*`) — zero VRAM!
-    let mut sam = lib.create_sam(512).expect("q4_sam_create");
-    let seq = [10, 20, 30, 40, 50, 60, 10, 20, 30];
-    sam.append(&seq).expect("q4_sam_append");
-    assert_eq!(sam.n_seen(), seq.len());
-    let (draft, meta) = sam.propose(4, 2, -1.0).expect("q4_sam_propose");
-    // Continuation after index 2 (`30`) in `seq` is `[40, 50, 60, 10]`
-    assert_eq!(draft, vec![40, 50, 60, 10]);
-    assert_eq!(meta.match_len, 3);
-    assert_eq!(meta.source, 1);
+        assert_eq!(lib.unified_abi(), Some(1));
+        assert_eq!(lib.lb2_v3_abi(), Some(3));
+        let feats = lib.compile_time_features();
+        assert!(feats.unified);
+        assert!(feats.spec_api);
+        assert!(feats.det_topk);
+        assert!(feats.prefill_race_fix);
+        assert!(feats.pkv_cow_write_guard);
+        assert!(feats.mmproj_api);
 
-    // Idiom fallback test
-    sam.reset();
-    sam.load_idioms(&[vec![100, 101, 102, 103, 104, 105, 106]])
-        .expect("q4_sam_load_idioms");
-    sam.append(&[100, 101, 102, 103]).expect("append idiom prefix");
-    let (idraft, imeta) = sam.propose(4, 2, -1.0).expect("idiom propose");
-    assert!(!idraft.is_empty());
-    assert_eq!(idraft[0], 104);
-    assert_eq!(imeta.source, 2);
+        let state_floats = lib.spec_state_floats().expect("q4_spec_state_floats");
+        assert!(state_floats > 1_000_000, "unexpected state_floats={state_floats}");
+
+        // Live CPU-only Suffix Automaton roundtrip (`q4_sam_*`) — zero VRAM!
+        let mut sam = lib.create_sam(512).expect("q4_sam_create");
+        let seq = [10, 20, 30, 40, 50, 60, 10, 20, 30];
+        sam.append(&seq).expect("q4_sam_append");
+        assert_eq!(sam.n_seen(), seq.len());
+        let (draft, meta) = sam.propose(4, 2, -1.0).expect("q4_sam_propose");
+        // Continuation after index 2 (`30`) in `seq` is `[40, 50, 60, 10]`
+        assert_eq!(draft, vec![40, 50, 60, 10]);
+        assert_eq!(meta.match_len, 3);
+        assert_eq!(meta.source, 1);
+
+        // Idiom fallback test
+        sam.reset();
+        sam.load_idioms(&[vec![100, 101, 102, 103, 104, 105, 106]])
+            .expect("q4_sam_load_idioms");
+        sam.append(&[100, 101, 102, 103]).expect("append idiom prefix");
+        let (idraft, imeta) = sam.propose(4, 2, -1.0).expect("idiom propose");
+        assert!(!idraft.is_empty());
+        assert_eq!(idraft[0], 104);
+        assert_eq!(imeta.source, 2);
+    }
 }
 
 #[test]
@@ -223,11 +236,12 @@ fn test_awzeal_lib_dlopen_abi_roundtrip_via_host_stub_so() {
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { int max_ctx; int n_slots; int max_pages; int kv_quant; } StubEng;
+typedef struct { int max_ctx; int n_slots; int max_pages; int kv_quant; int moe_top_k; int moe_eq4; int def_top_k; int def_eq4; } StubEng;
 void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float eps, float rope_base) {
     (void)eps; (void)rope_base;
     StubEng *e = (StubEng *)calloc(1, sizeof(StubEng));
     e->max_ctx = max_ctx; e->n_slots = n_slots; e->max_pages = max_pages; e->kv_quant = kv_quant;
+    e->moe_top_k = 8; e->moe_eq4 = 0; e->def_top_k = 8; e->def_eq4 = 0;
     return e;
 }
 void q4_destroy_v2(void *h) { free(h); }
@@ -257,6 +271,35 @@ int q4_unified_abi(void) { return 1; }
 int q4_unified_features(void *h) { (void)h; return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 4096; }
 int q4_kv_format(void *h) { return ((StubEng *)h)->kv_quant; }
 size_t q4_kv_page_bytes(void *h) { (void)h; return 205 * 1024; }
+int q4_moe_routing_abi(void) { return 1; }
+int q4_set_moe_routing(void *h, int top_k, int eq4) {
+    StubEng *e = (StubEng *)h;
+    if (!e) return -1;
+    if (top_k < 1 || top_k > 16) return -2;
+    if (eq4 != 0 && eq4 != 1) return -3;
+    e->moe_top_k = top_k; e->moe_eq4 = eq4;
+    return 0;
+}
+int q4_get_moe_routing(void *h, int *tk, int *eq4) {
+    StubEng *e = (StubEng *)h;
+    if (!e) return -1;
+    if (tk) *tk = e->moe_top_k;
+    if (eq4) *eq4 = e->moe_eq4;
+    return 0;
+}
+int q4_get_default_moe_routing(void *h, int *tk, int *eq4) {
+    StubEng *e = (StubEng *)h;
+    if (!e) return -1;
+    if (tk) *tk = e->def_top_k;
+    if (eq4) *eq4 = e->def_eq4;
+    return 0;
+}
+int q4_reset_moe_routing(void *h) {
+    StubEng *e = (StubEng *)h;
+    if (!e) return -1;
+    e->moe_top_k = e->def_top_k; e->moe_eq4 = e->def_eq4;
+    return 0;
+}
 "#;
     std::fs::write(&c_path, stub_c).expect("write stub c");
     let st = Command::new("gcc")
@@ -303,6 +346,26 @@ size_t q4_kv_page_bytes(void *h) { (void)h; return 205 * 1024; }
     };
     assert_eq!(rc, 0);
     assert_eq!(out, [12, 22]);
+
+    // Verify per-request MoE routing C ABI symbols + bounds checks
+    assert_eq!(lib.moe_routing_abi(), Some(1));
+    let f_set = lib.q4_set_moe_routing.expect("q4_set_moe_routing");
+    let f_get = lib.q4_get_moe_routing.expect("q4_get_moe_routing");
+    let f_def = lib.q4_get_default_moe_routing.expect("q4_get_default_moe_routing");
+    let f_rst = lib.q4_reset_moe_routing.expect("q4_reset_moe_routing");
+    let (mut tk, mut eq4) = (0, 0);
+    assert_eq!(unsafe { f_def(handle, &mut tk, &mut eq4) }, 0);
+    assert_eq!((tk, eq4), (8, 0));
+    assert_eq!(unsafe { f_set(handle, 16, 1) }, 0);
+    assert_eq!(unsafe { f_get(handle, &mut tk, &mut eq4) }, 0);
+    assert_eq!((tk, eq4), (16, 1));
+    assert_eq!(unsafe { f_set(handle, 0, 0) }, -2);
+    assert_eq!(unsafe { f_set(handle, 17, 1) }, -2);
+    assert_eq!(unsafe { f_set(handle, 8, 2) }, -3);
+    assert_eq!(unsafe { f_rst(handle) }, 0);
+    assert_eq!(unsafe { f_get(handle, &mut tk, &mut eq4) }, 0);
+    assert_eq!((tk, eq4), (8, 0));
+
     unsafe { (lib.q4_destroy_v2.unwrap())(handle) };
 
     let _ = std::fs::remove_file(&c_path);

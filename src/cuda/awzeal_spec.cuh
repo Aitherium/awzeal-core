@@ -36,6 +36,10 @@
 #define SPEC_PROF_MARK(sec) ((void)0)
 #endif
 
+#ifndef SPEC_ROUTING_SLOTS
+#define SPEC_ROUTING_SLOTS 4
+#endif
+
 struct SpecCtx {
     Q4Engine *e;
     int max_k;
@@ -53,11 +57,16 @@ struct SpecCtx {
     int32_t *h_draft_next, *h_samp, *h_emit;
     float   *h_p, *h_u, *h_temp_topp;
     uint64_t *h_seed;
-    cudaGraph_t     graph[SPEC_MAX_K + 1];
-    cudaGraphExec_t gexec[SPEC_MAX_K + 1];
-    int             gready[SPEC_MAX_K + 1];
-    int             graph_tried[SPEC_MAX_K + 1];
-    int             graph_df2_sig[SPEC_MAX_K + 1];
+    struct {
+        int             in_use;
+        int             top_k;
+        int             eq4_rescale;
+        cudaGraph_t     graph[SPEC_MAX_K + 1];
+        cudaGraphExec_t gexec[SPEC_MAX_K + 1];
+        int             gready[SPEC_MAX_K + 1];
+        int             graph_tried[SPEC_MAX_K + 1];
+        int             graph_df2_sig[SPEC_MAX_K + 1];
+    }               rgraphs[SPEC_ROUTING_SLOTS];
     /* stats */
     unsigned long long n_verify, n_rows, n_emit, n_rollback;
 };
@@ -703,26 +712,53 @@ static void spec_launch_forward(Q4Engine *e, SpecCtx *sc, int K) {
         cur_df2_sig = 1 ^ (e->df2_cap_layers[0] << 2) ^ (e->df2_cap_layers[4] << 8);
     }
 #endif
-    if (sc->gready[K] && sc->graph_df2_sig[K] != cur_df2_sig) {
-        cudaGraphExecDestroy(sc->gexec[K]);
-        cudaGraphDestroy(sc->graph[K]);
-        sc->gready[K] = 0;
-        sc->graph_tried[K] = 0;
+    int slot = -1;
+    for (int s = 0; s < SPEC_ROUTING_SLOTS; s++) {
+        if (sc->rgraphs[s].in_use &&
+            sc->rgraphs[s].top_k == e->moe_top_k &&
+            sc->rgraphs[s].eq4_rescale == e->moe_eq4_rescale) {
+            slot = s;
+            break;
+        }
     }
-    if (!sc->graph_tried[K] && getenv("AWZEAL_SPEC_NO_GRAPH") == nullptr) {
-        sc->graph_tried[K] = 1;
-        sc->graph_df2_sig[K] = cur_df2_sig;
+    if (slot < 0) {
+        for (int s = 0; s < SPEC_ROUTING_SLOTS; s++) {
+            if (!sc->rgraphs[s].in_use) {
+                memset(&sc->rgraphs[s], 0, sizeof(sc->rgraphs[s]));
+                sc->rgraphs[s].in_use = 1;
+                sc->rgraphs[s].top_k = e->moe_top_k;
+                sc->rgraphs[s].eq4_rescale = e->moe_eq4_rescale;
+                slot = s;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        run_forward_spec(e, sc, K);
+        return;
+    }
+    auto *rg = &sc->rgraphs[slot];
+    if (rg->gready[K] && rg->graph_df2_sig[K] != cur_df2_sig) {
+        cudaGraphExecDestroy(rg->gexec[K]);
+        cudaGraphDestroy(rg->graph[K]);
+        rg->gready[K] = 0;
+        rg->graph_tried[K] = 0;
+    }
+    if (!rg->graph_tried[K] && getenv("AWZEAL_SPEC_NO_GRAPH") == nullptr) {
+        rg->graph_tried[K] = 1;
+        rg->graph_df2_sig[K] = cur_df2_sig;
         cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal);
         run_forward_spec(e, sc, K);
-        cudaError_t err = cudaStreamEndCapture(e->stream, &sc->graph[K]);
-        if (err == cudaSuccess && cudaGraphInstantiate(&sc->gexec[K], sc->graph[K], 0) == cudaSuccess) {
-            sc->gready[K] = 1;
+        cudaError_t err = cudaStreamEndCapture(e->stream, &rg->graph[K]);
+        if (err == cudaSuccess && cudaGraphInstantiate(&rg->gexec[K], rg->graph[K], 0) == cudaSuccess) {
+            rg->gready[K] = 1;
         } else {
-            fprintf(stderr, "[awzeal-spec] CUDA graph K=%d capture failed (%s) -> eager launches\n", K, cudaGetErrorString(err));
+            fprintf(stderr, "[awzeal-spec] CUDA graph K=%d (top_k=%d eq4=%d) capture failed (%s) -> eager launches\n",
+                    K, e->moe_top_k, e->moe_eq4_rescale, cudaGetErrorString(err));
             cudaGetLastError();
         }
     }
-    if (sc->gready[K]) cudaGraphLaunch(sc->gexec[K], e->stream);
+    if (rg->gready[K]) cudaGraphLaunch(rg->gexec[K], e->stream);
     else run_forward_spec(e, sc, K);
 }
 
@@ -802,8 +838,14 @@ void q4_spec_free(void *handle) {
     for (int i = 0; i < 8; i++) {
         SpecCtx *sc = g_spec_ctx[i];
         if (!sc || sc->e != (Q4Engine *)handle) continue;
-        for (int k = 0; k <= SPEC_MAX_K; k++) {
-            if (sc->gready[k]) { cudaGraphExecDestroy(sc->gexec[k]); cudaGraphDestroy(sc->graph[k]); }
+        for (int s = 0; s < SPEC_ROUTING_SLOTS; s++) {
+            if (!sc->rgraphs[s].in_use) continue;
+            for (int k = 0; k <= SPEC_MAX_K; k++) {
+                if (sc->rgraphs[s].gready[k]) {
+                    cudaGraphExecDestroy(sc->rgraphs[s].gexec[k]);
+                    cudaGraphDestroy(sc->rgraphs[s].graph[k]);
+                }
+            }
         }
         cudaFree(sc->ck_ssm); cudaFree(sc->ck_conv); cudaFree(sc->ck_ple); cudaFree(sc->ck_acc);
         cudaFree(sc->d_draft_next); cudaFree(sc->d_emit); cudaFree(sc->d_p); cudaFree(sc->d_u);

@@ -14,10 +14,12 @@
 //!   * Automatic GPU sampling (`q4_batch_decode_sampled`) vs fast Rust host sampling ONLY when needed
 //!   * Non-blocking snapshot cache (`Arc<RwLock<SchedulerSnapshot>>`) for `/health`, `/slots`, `/v1/plane/status`.
 
-use crate::backend::{EngineInfo, InferenceBackend, PromptTokenizer, SamplingParams};
+use crate::backend::{
+    EngineInfo, InferenceBackend, MoeRoutingConfig, PromptTokenizer, SamplingParams,
+};
 use crate::config::{PkvConfig, SpecConfig};
 use crate::flux::{FluxEventBus, RollingPerfTracker, UsageLedger};
-use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_lora_key};
+use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key};
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
 use crate::vision::VisionPrefillData;
@@ -79,6 +81,7 @@ pub struct SubmitParams {
     pub priority: PrioritySpec,
     pub vision: Option<VisionPrefillData>,
     pub lora_scales: Vec<(usize, f32)>,
+    pub moe_routing: MoeRoutingConfig,
 }
 
 pub struct RequestHandle {
@@ -108,6 +111,8 @@ pub struct SlotInfo {
     pub req_id: Option<String>,
     pub source: Option<String>,
     pub age_s: f64,
+    pub moe_top_k: Option<i32>,
+    pub moe_eq4_rescale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -154,6 +159,7 @@ pub struct SchedulerSnapshot {
     pub stats: SchedulerCounters,
     pub prefix_kv: Value,
     pub speculative: Value,
+    pub active_moe_routing: MoeRoutingConfig,
 }
 
 struct GenRequest {
@@ -190,6 +196,7 @@ struct GenRequest {
     vision: Option<VisionPrefillData>,
     lora_scales: Vec<(usize, f32)>,
     lora_key: u64,
+    moe_routing: MoeRoutingConfig,
 }
 
 impl GenRequest {
@@ -308,6 +315,8 @@ impl ContinuousBatchScheduler {
                 req_id: None,
                 source: None,
                 age_s: 0.0,
+                moe_top_k: None,
+                moe_eq4_rescale: None,
             })
             .collect();
 
@@ -334,6 +343,7 @@ impl ContinuousBatchScheduler {
             stats: SchedulerCounters::default(),
             prefix_kv: json!({ "enabled": cfg.pkv.enabled && backend.pkv_enabled() }),
             speculative: json!({ "enabled": false }),
+            active_moe_routing: info.default_moe_routing,
         };
 
         let inbox = Arc::new((
@@ -357,6 +367,7 @@ impl ContinuousBatchScheduler {
         let spec_cfg = cfg.spec.clone();
         let pkv_cfg = cfg.pkv.clone();
 
+        let default_moe_routing = info.default_moe_routing;
         let handle = thread::Builder::new()
             .name("awzeal-gpu-sched".into())
             .spawn(move || {
@@ -416,6 +427,7 @@ impl ContinuousBatchScheduler {
                     spec_max_batch: spec_cfg.max_batch,
                     spec_stats: SpecStats::default(),
                     dcut: DCutController::new(2),
+                    active_moe_routing: default_moe_routing,
                     rng_counter: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
@@ -554,10 +566,17 @@ impl ContinuousBatchScheduler {
                 ("source", json!(params.priority.source)),
                 ("model", json!(self.model_id)),
                 ("prompt_tokens", json!(prompt_ids.len())),
+                ("moe_top_k", json!(params.moe_routing.top_k)),
+                ("moe_eq4_rescale", json!(params.moe_routing.eq4_rescale)),
             ],
         );
 
         let seed_state = params.sampling.seed;
+        let pkv_key = compute_pkv_key(
+            &params.lora_scales,
+            params.moe_routing,
+            self.engine_info.default_moe_routing,
+        );
         let (lock, cv) = &*self.inbox;
         {
             let mut inbox = lock.lock();
@@ -597,8 +616,9 @@ impl ContinuousBatchScheduler {
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
                 vision: params.vision,
-                lora_key: compute_lora_key(&params.lora_scales),
+                lora_key: pkv_key,
                 lora_scales: params.lora_scales,
+                moe_routing: params.moe_routing,
             });
             inbox.pending.push(PendingItem(req));
             cv.notify_one();
@@ -724,11 +744,20 @@ struct SchedRunner<B: InferenceBackend> {
     spec_max_batch: usize,
     spec_stats: SpecStats,
     dcut: DCutController,
+    active_moe_routing: MoeRoutingConfig,
 
     rng_counter: u64,
 }
 
 impl<B: InferenceBackend> SchedRunner<B> {
+    fn apply_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {
+        if routing != self.active_moe_routing {
+            self.backend.set_moe_routing(routing)?;
+            self.active_moe_routing = routing;
+        }
+        Ok(())
+    }
+
     fn next_seed(&mut self) -> u64 {
         self.rng_counter = self.rng_counter.wrapping_add(0x9E3779B97F4A7C15);
         self.rng_counter
@@ -796,6 +825,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
         info.req_id = None;
         info.source = None;
         info.age_s = 0.0;
+        info.moe_top_k = None;
+        info.moe_eq4_rescale = None;
         self.slot_is_interactive[slot] = false;
         self.slot_acquired_at[slot] = None;
         self.free_slots.push(slot);
@@ -1079,6 +1110,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
             info.req_id = Some(req.req_id.clone());
             info.source = Some(req.priority.source.clone());
             info.age_s = 0.0;
+            info.moe_top_k = Some(req.moe_routing.top_k);
+            info.moe_eq4_rescale = Some(req.moe_routing.eq4_rescale);
 
             let views: Vec<PrefillView<'_>> = self
                 .prefilling
@@ -1282,7 +1315,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let is_last = req.prefill_pos + take == req.prompt_ids.len();
 
         let t0 = Instant::now();
-        let res = if let Some(vis) = req.vision.as_mut() {
+        let res = if let Err(err) = self.apply_moe_routing(req.moe_routing) {
+            Err(err)
+        } else if let Some(vis) = req.vision.as_mut() {
             let mut encode_err: Option<String> = None;
             if !vis.encoded {
                 let mut combined: Vec<f32> = Vec::new();
@@ -1466,6 +1501,10 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let mut out_emit = [0i32; 16];
 
         let t0 = Instant::now();
+        if let Err(err) = self.apply_moe_routing(req.moe_routing) {
+            tracing::warn!(error = %err, "apply_moe_routing failed before spec_step");
+            return (false, draft_dt, false);
+        }
         let n = self.backend.spec_step(
             slot,
             &toks,
@@ -1580,6 +1619,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             speculative: self
                 .spec_stats
                 .to_json(self.spec_enabled, self.spec_k, &self.spec_drafter),
+            active_moe_routing: self.active_moe_routing,
         };
         *self.snapshot.write() = snap;
     }
@@ -1689,101 +1729,125 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     if self.spec_enabled {
                         self.spec_stats.plain_steps += 1;
                     }
-                    let mut batch: Vec<Box<GenRequest>> =
+                    let batch_all: Vec<Box<GenRequest>> =
                         self.decoding.drain(..batch_len).collect();
-                    let use_host_sample = batch.iter().any(|r| r.sampling.needs_host_sampling());
 
-                    for (bi, r) in batch.iter_mut().enumerate() {
-                        c_slots[bi] = r.slot.unwrap_or(0) as i32;
-                        c_toks[bi] = r.next_tok;
-                        c_pos[bi] = r.hist.len().saturating_sub(1) as i32;
-                        c_temps[bi] = r.sampling.effective_gpu_temperature();
-                        c_top_ps[bi] = r.sampling.top_p;
-                        c_seeds[bi] = if let Some(st) = r.seed_state.as_mut() {
-                            *st = st.wrapping_add(0x9E3779B97F4A7C15);
-                            *st
+                    // Group active decoding requests by homogeneous MoE routing profile so mixed
+                    // k=8 (fast) and k=16+Eq.4 (high-effort) concurrent batches each execute on
+                    // their exact requested routing configuration and hit their own cached CUDA graphs.
+                    let mut routing_groups: Vec<(MoeRoutingConfig, Vec<Box<GenRequest>>)> =
+                        Vec::new();
+                    for r in batch_all {
+                        if let Some((_, grp)) =
+                            routing_groups.iter_mut().find(|(cfg, _)| *cfg == r.moe_routing)
+                        {
+                            grp.push(r);
                         } else {
-                            self.next_seed()
-                        };
+                            routing_groups.push((r.moe_routing, vec![r]));
+                        }
                     }
 
-                    let t0 = Instant::now();
-                    let rc = if use_host_sample {
-                        let hists: Vec<&[i32]> = batch.iter().map(|r| r.hist.as_slice()).collect();
-                        let params: Vec<&SamplingParams> =
-                            batch.iter().map(|r| &r.sampling).collect();
-                        let gen_ids: Vec<&[i32]> =
-                            batch.iter().map(|r| r.gen_ids.as_slice()).collect();
-                        self.backend.batch_decode_host_sampled(
-                            &c_slots[..batch_len],
-                            &c_toks[..batch_len],
-                            &c_pos[..batch_len],
-                            &hists,
-                            &params,
-                            &gen_ids,
-                            &c_seeds[..batch_len],
-                            &mut c_out[..batch_len],
-                        )
-                    } else {
-                        let hists: Vec<&[i32]> = batch.iter().map(|r| r.hist.as_slice()).collect();
-                        self.backend.batch_decode_sampled(
-                            &c_slots[..batch_len],
-                            &c_toks[..batch_len],
-                            &c_pos[..batch_len],
-                            &hists,
-                            &c_temps[..batch_len],
-                            &c_top_ps[..batch_len],
-                            &c_seeds[..batch_len],
-                            &mut c_out[..batch_len],
-                        )
-                    };
-                    let step_s = t0.elapsed().as_secs_f64().max(1e-6);
-                    tick_gpu_s += step_s;
-                    self.stats.decode_steps += 1;
-                    self.stats.decode_gpu_s += step_s;
+                    let mut still_alive = Vec::with_capacity(batch_len);
+                    for (group_routing, mut batch) in routing_groups {
+                        let g_len = batch.len();
+                        let use_host_sample = batch.iter().any(|r| r.sampling.needs_host_sampling());
 
-                    if let Err(err) = rc {
-                        for r in batch {
-                            r.send_event(StreamEvent::Error(err.clone()));
-                            self.finish_req(r, Some("error"));
-                        }
-                    } else {
-                        if batch_len == 1 {
-                            self.last_single_tps = ((1.0 / step_s) * 100.0).round() / 100.0;
-                        }
-                        self.last_batch_tps = ((batch_len as f64 / step_s) * 100.0).round() / 100.0;
-                        self.last_batch_size = batch_len;
-
-                        if self.prefilling.iter().any(|r| !r.is_interactive()) {
-                            let any_inter = batch.iter().any(|r| r.is_interactive());
-                            let share = if any_inter {
-                                self.bg_prefill_share_interactive
+                        for (bi, r) in batch.iter_mut().enumerate() {
+                            c_slots[bi] = r.slot.unwrap_or(0) as i32;
+                            c_toks[bi] = r.next_tok;
+                            c_pos[bi] = r.hist.len().saturating_sub(1) as i32;
+                            c_temps[bi] = r.sampling.effective_gpu_temperature();
+                            c_top_ps[bi] = r.sampling.top_p;
+                            c_seeds[bi] = if let Some(st) = r.seed_state.as_mut() {
+                                *st = st.wrapping_add(0x9E3779B97F4A7C15);
+                                *st
                             } else {
-                                self.bg_prefill_share
+                                self.next_seed()
                             };
-                            self.bg_credit =
-                                (self.bg_credit + step_s * share / (1.0 - share)).min(1.0);
                         }
 
-                        let mut still_alive = Vec::with_capacity(batch_len);
-                        for (bi, mut r) in batch.into_iter().enumerate() {
-                            r.decode_steps += 1;
-                            if let Some(slot) = r.slot {
-                                self.slot_info[slot].pos = r.hist.len();
+                        let t0 = Instant::now();
+                        let rc = if let Err(err) = self.apply_moe_routing(group_routing) {
+                            Err(err)
+                        } else if use_host_sample {
+                            let hists: Vec<&[i32]> =
+                                batch.iter().map(|r| r.hist.as_slice()).collect();
+                            let params: Vec<&SamplingParams> =
+                                batch.iter().map(|r| &r.sampling).collect();
+                            let gen_ids: Vec<&[i32]> =
+                                batch.iter().map(|r| r.gen_ids.as_slice()).collect();
+                            self.backend.batch_decode_host_sampled(
+                                &c_slots[..g_len],
+                                &c_toks[..g_len],
+                                &c_pos[..g_len],
+                                &hists,
+                                &params,
+                                &gen_ids,
+                                &c_seeds[..g_len],
+                                &mut c_out[..g_len],
+                            )
+                        } else {
+                            let hists: Vec<&[i32]> =
+                                batch.iter().map(|r| r.hist.as_slice()).collect();
+                            self.backend.batch_decode_sampled(
+                                &c_slots[..g_len],
+                                &c_toks[..g_len],
+                                &c_pos[..g_len],
+                                &hists,
+                                &c_temps[..g_len],
+                                &c_top_ps[..g_len],
+                                &c_seeds[..g_len],
+                                &mut c_out[..g_len],
+                            )
+                        };
+                        let step_s = t0.elapsed().as_secs_f64().max(1e-6);
+                        tick_gpu_s += step_s;
+                        self.stats.decode_steps += 1;
+                        self.stats.decode_gpu_s += step_s;
+
+                        if let Err(err) = rc {
+                            for r in batch {
+                                r.send_event(StreamEvent::Error(err.clone()));
+                                self.finish_req(r, Some("error"));
                             }
-                            let tok_id = c_out[bi];
-                            let (finished, _) = self.emit_tokens_batch(&mut r, &[tok_id]);
-                            if finished {
-                                self.finish_req(r, None);
-                            } else {
-                                r.next_tok = tok_id;
-                                r.hist.push(tok_id);
-                                still_alive.push(r);
+                        } else {
+                            if g_len == 1 {
+                                self.last_single_tps = ((1.0 / step_s) * 100.0).round() / 100.0;
+                            }
+                            self.last_batch_tps =
+                                ((g_len as f64 / step_s) * 100.0).round() / 100.0;
+                            self.last_batch_size = g_len;
+
+                            if self.prefilling.iter().any(|r| !r.is_interactive()) {
+                                let any_inter = batch.iter().any(|r| r.is_interactive());
+                                let share = if any_inter {
+                                    self.bg_prefill_share_interactive
+                                } else {
+                                    self.bg_prefill_share
+                                };
+                                self.bg_credit =
+                                    (self.bg_credit + step_s * share / (1.0 - share)).min(1.0);
+                            }
+
+                            for (bi, mut r) in batch.into_iter().enumerate() {
+                                r.decode_steps += 1;
+                                if let Some(slot) = r.slot {
+                                    self.slot_info[slot].pos = r.hist.len();
+                                }
+                                let tok_id = c_out[bi];
+                                let (finished, _) = self.emit_tokens_batch(&mut r, &[tok_id]);
+                                if finished {
+                                    self.finish_req(r, None);
+                                } else {
+                                    r.next_tok = tok_id;
+                                    r.hist.push(tok_id);
+                                    still_alive.push(r);
+                                }
                             }
                         }
-                        still_alive.append(&mut self.decoding);
-                        self.decoding = still_alive;
                     }
+                    still_alive.append(&mut self.decoding);
+                    self.decoding = still_alive;
                 }
             }
 

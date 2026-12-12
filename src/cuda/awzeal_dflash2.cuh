@@ -1494,13 +1494,7 @@ int q4_df2_init(void *handle, int mask_token_id, int is_causal, int quant_mode) 
     q4_df2_free_impl(e);
 
     /* Invalidate cached decode CUDA graphs so future captures include target hidden-state capture! */
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->graph_ready[bi]) {
-            cudaGraphExecDestroy(e->graph_exec[bi]);
-            cudaGraphDestroy(e->graph[bi]);
-            e->graph_ready[bi] = 0;
-        }
-    }
+    q4_invalidate_all_graphs(e);
 
     DFlash2Ctx *df = (DFlash2Ctx *)calloc(1, sizeof(DFlash2Ctx));
     if (!df) return -2;
@@ -1580,13 +1574,7 @@ int q4_df2_set_cap_layers(void *handle, const int32_t *layers5) {
     Q4Engine *e = (Q4Engine *)handle;
     if (!e || !layers5) return -1;
     for (int i = 0; i < DF2_NCAP; i++) e->df2_cap_layers[i] = layers5[i];
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->graph_ready[bi]) {
-            cudaGraphExecDestroy(e->graph_exec[bi]);
-            cudaGraphDestroy(e->graph[bi]);
-            e->graph_ready[bi] = 0;
-        }
-    }
+    q4_invalidate_all_graphs(e);
     return 0;
 }
 
@@ -1687,13 +1675,7 @@ int q4_df2_finalize(void *handle) {
     df->ready = 1;
     /* If bucketed decode graphs were captured before DFlash2 attached, invalidate them so plain B=1..16
      * steps capture k_df2_scatter_cap rather than running stale pre-DFlash2 graphs. */
-    for (int bi = 0; bi < 5; bi++) {
-        if (e->graph_ready[bi]) {
-            cudaGraphExecDestroy(e->graph_exec[bi]);
-            cudaGraphDestroy(e->graph[bi]);
-            e->graph_ready[bi] = 0;
-        }
-    }
+    q4_invalidate_all_graphs(e);
     fprintf(stderr, "[awzeal-dflash2] ready tensors=%d resident=%.2f MiB quant_mode=%d cap_layers=[%d,%d,%d,%d,%d]\n",
             df->n_loaded, (double)df->weight_bytes / 1048576.0, df->quant_mode,
             e->df2_cap_layers[0], e->df2_cap_layers[1], e->df2_cap_layers[2],

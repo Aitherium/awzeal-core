@@ -4,12 +4,58 @@
 use crate::config::KvQuant;
 use crate::prefix_kv::PrefixKvOps;
 use crate::speculative::SpecBackendOps;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use zeal_ffi::IncrementalUtf8Decoder;
+
+pub const MOE_TOPK_MIN: i32 = 1;
+pub const MOE_TOPK_DEFAULT: i32 = 8;
+pub const MOE_TOPK_MAX: i32 = 16;
+
+/// Per-request MoE top-k routing configuration (EMNLP 2026 Eq. 4 rescale support).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoeRoutingConfig {
+    pub top_k: i32,
+    pub eq4_rescale: bool,
+}
+
+impl Default for MoeRoutingConfig {
+    fn default() -> Self {
+        Self {
+            top_k: MOE_TOPK_DEFAULT,
+            eq4_rescale: false,
+        }
+    }
+}
+
+impl MoeRoutingConfig {
+    pub fn fast() -> Self {
+        Self {
+            top_k: MOE_TOPK_DEFAULT,
+            eq4_rescale: false,
+        }
+    }
+
+    pub fn eq4_high_effort() -> Self {
+        Self {
+            top_k: MOE_TOPK_MAX,
+            eq4_rescale: true,
+        }
+    }
+
+    pub fn mode_label(self) -> &'static str {
+        match (self.top_k, self.eq4_rescale) {
+            (8, false) => "fast",
+            (16, true) => "eq4_high_effort",
+            _ => "custom",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplingParams {
@@ -126,6 +172,8 @@ pub struct EngineInfo {
     pub eos_id: i32,
     pub stop_ids: HashSet<i32>,
     pub n_experts: usize,
+    pub moe_routing_supported: bool,
+    pub default_moe_routing: MoeRoutingConfig,
     pub hadamard_block: Option<u64>,
     pub quant_policy: Option<String>,
     pub features: Value,
@@ -173,6 +221,10 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
     fn set_slot_rope_delta(&mut self, _slot: usize, _rope_delta: i32) {}
 
     fn apply_slot_lora(&mut self, _slot: usize, _scales: &[(usize, f32)]) {}
+
+    fn set_moe_routing(&mut self, _routing: MoeRoutingConfig) -> Result<(), String> {
+        Ok(())
+    }
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32;
 
@@ -531,6 +583,8 @@ pub struct MockBackend {
     pkv_inserts: i64,
     pkv_saved_tokens: i64,
     spec_ready: bool,
+    active_moe_routing: MoeRoutingConfig,
+    moe_routing_log: Option<Arc<Mutex<Vec<(&'static str, Vec<usize>, MoeRoutingConfig)>>>>,
 }
 
 impl MockBackend {
@@ -583,6 +637,8 @@ impl MockBackend {
             eos_id: MOCK_EOS_ID,
             stop_ids,
             n_experts: 256,
+            moe_routing_supported: true,
+            default_moe_routing: MoeRoutingConfig::default(),
             hadamard_block: Some(512),
             quant_policy: Some("PTQ1_0-mock".to_string()),
             features: json!({
@@ -608,11 +664,27 @@ impl MockBackend {
             pkv_inserts: 0,
             pkv_saved_tokens: 0,
             spec_ready: false,
+            active_moe_routing: MoeRoutingConfig::default(),
+            moe_routing_log: None,
         }
     }
 
     pub fn with_lora_adapters(mut self, adapters: Vec<LoraAdapterEntry>) -> Self {
         self.info.lora_adapters = adapters;
+        self
+    }
+
+    pub fn with_default_moe_routing(mut self, cfg: MoeRoutingConfig) -> Self {
+        self.info.default_moe_routing = cfg;
+        self.active_moe_routing = cfg;
+        self
+    }
+
+    pub fn with_moe_routing_log(
+        mut self,
+        log: Arc<Mutex<Vec<(&'static str, Vec<usize>, MoeRoutingConfig)>>>,
+    ) -> Self {
+        self.moe_routing_log = Some(log);
         self
     }
 
@@ -796,6 +868,14 @@ impl InferenceBackend for MockBackend {
         }
     }
 
+    fn set_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {
+        if routing.top_k < MOE_TOPK_MIN || routing.top_k > MOE_TOPK_MAX {
+            return Err(format!("invalid mock moe_top_k={}", routing.top_k));
+        }
+        self.active_moe_routing = routing;
+        Ok(())
+    }
+
     fn prefill_chunk(
         &mut self,
         slot: usize,
@@ -804,6 +884,9 @@ impl InferenceBackend for MockBackend {
         start_pos: usize,
         is_last: bool,
     ) -> Result<i32, String> {
+        if let Some(ref log) = self.moe_routing_log {
+            log.lock().push(("prefill", vec![slot], self.active_moe_routing));
+        }
         if !self.prefill_delay.is_zero() {
             thread::sleep(self.prefill_delay);
         }
@@ -851,6 +934,10 @@ impl InferenceBackend for MockBackend {
         _seeds: &[u64],
         out_ids: &mut [i32],
     ) -> Result<(), String> {
+        if let Some(ref log) = self.moe_routing_log {
+            let slot_vec: Vec<usize> = slots.iter().map(|&s| s.max(0) as usize).collect();
+            log.lock().push(("decode", slot_vec, self.active_moe_routing));
+        }
         if !self.step_delay.is_zero() {
             thread::sleep(self.step_delay);
         }
@@ -897,6 +984,9 @@ impl InferenceBackend for MockBackend {
         _seed: u64,
         out_emit: &mut [i32; 16],
     ) -> i32 {
+        if let Some(ref log) = self.moe_routing_log {
+            log.lock().push(("spec", vec![slot], self.active_moe_routing));
+        }
         if !self.step_delay.is_zero() {
             thread::sleep(self.step_delay);
         }
