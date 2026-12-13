@@ -178,41 +178,367 @@ impl LoopSteerGlobalStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectMode {
+    /// Inside `<think>...</think>`: keep sharp thresholds so thinking canaries pivot cleanly.
+    Think,
+    /// Normal content prose outside `<think>`: tightened short-period (4×) and rolling
+    /// n-gram overlap (0.72) to avoid false positives on 3-line choruses/tables/prose.
+    Prose,
+    /// Structured JSON / code / markdown-table output outside `<think>`: requires verbatim
+    /// exact suffix repetition (`3..=11` repeated 4×, `12..=128` repeated 2×) or extreme
+    /// verbatim collapse (bigram novelty < 0.16 / n-gram overlap >= 0.85, skipping fuzzy
+    /// rolling n-gram checks when distinct JSON objects are actively being emitted).
+    Structured,
+}
+
+#[inline]
+fn content_after_think(emitted_text: &str) -> &str {
+    if let Some(idx) = emitted_text.rfind("</think>") {
+        &emitted_text[idx + "</think>".len()..]
+    } else {
+        emitted_text
+    }
+}
+
+#[inline]
+fn tail_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Count JSON key-value colons (`"key":`) in a byte slice, ignoring escaped quotes (`\"`).
+fn count_json_kv_colons(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'"' {
+            // Skip escaped quotes `\"` (odd number of preceding backslashes)
+            let mut bs = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs % 2 == 0 {
+                let mut k = i + 1;
+                while k < n && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if k < n && bytes[k] == b':' {
+                    count += 1;
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Detect whether the emitted content (after any `</think>`) is structured JSON, JSONL,
+/// source code, or a markdown table.
+pub fn is_structured_output(emitted_text: &str) -> bool {
+    let content = content_after_think(emitted_text);
+    let trimmed = content.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. Currently inside an open markdown fenced code/data block (``` ... )
+    if content.matches("```").count() % 2 == 1 {
+        return true;
+    }
+
+    let tail = tail_slice(content, 2048);
+    let bytes = tail.as_bytes();
+    let kv_colons = count_json_kv_colons(bytes);
+    let mut braces = 0usize;
+    let mut brackets = 0usize;
+    let mut semicolons = 0usize;
+    for &b in bytes {
+        match b {
+            b'{' | b'}' => braces += 1,
+            b'[' | b']' => brackets += 1,
+            b';' => semicolons += 1,
+            _ => {}
+        }
+    }
+
+    // 2. JSON / JSONL object or array key-value density
+    let starts_json = trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("```json")
+        || trimmed.starts_with("```JSON")
+        || trimmed.starts_with("```jsonl");
+    if (starts_json && kv_colons >= 2) || (kv_colons >= 3 && (braces >= 2 || brackets >= 2)) {
+        return true;
+    }
+
+    // 3. Markdown pipe tables and unfenced source code
+    let mut pipe_table_lines = 0usize;
+    let mut code_kw_lines = 0usize;
+    for line in tail.lines() {
+        let lt = line.trim();
+        if lt.starts_with('|') && lt.bytes().filter(|&b| b == b'|').count() >= 2 {
+            pipe_table_lines += 1;
+        }
+        if lt.starts_with("def ")
+            || lt.starts_with("fn ")
+            || lt.starts_with("pub fn ")
+            || lt.starts_with("pub struct ")
+            || lt.starts_with("pub enum ")
+            || lt.starts_with("struct ")
+            || lt.starts_with("impl ")
+            || lt.starts_with("class ")
+            || lt.starts_with("import ")
+            || lt.starts_with("from ")
+            || lt.starts_with("const ")
+            || lt.starts_with("let ")
+            || lt.starts_with("var ")
+            || lt.starts_with("function ")
+            || lt.starts_with("interface ")
+            || lt.starts_with("type ")
+            || lt.starts_with("package ")
+            || lt.starts_with("#include ")
+            || lt.starts_with("SELECT ")
+            || lt.starts_with("CREATE TABLE ")
+            || lt.starts_with("return ")
+        {
+            code_kw_lines += 1;
+        }
+    }
+    if pipe_table_lines >= 3 {
+        return true;
+    }
+    if code_kw_lines >= 3 && (braces >= 4 || semicolons >= 4 || code_kw_lines >= 5) {
+        return true;
+    }
+
+    false
+}
+
+/// Normalize a JSON object slice by stripping ASCII whitespace outside string literals so
+/// object-equality checks ignore indentation differences.
+fn normalize_json_fragment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if !ch.is_ascii_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Return `true` when the recent content tail is actively emitting distinct, non-cycling
+/// JSON objects whose values vary (e.g., Kimodo clip arrays, Plutus multi-agent arrays,
+/// code-review JSONL findings). Returns `false` if objects repeat verbatim, form a
+/// multi-object cycle (e.g. `A, B, A, B` or restarting an earlier sequence), or if the
+/// model has stalled for >= 512 bytes without closing an object.
+pub fn has_distinct_recent_json_objects(emitted_text: &str) -> bool {
+    let content = content_after_think(emitted_text);
+    let tail = tail_slice(content, 4096);
+    let bytes = tail.as_bytes();
+
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut completed: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => open_stack.push(i),
+            b'}' => {
+                if let Some(start) = open_stack.pop() {
+                    let depth = open_stack.len();
+                    let slice = &bytes[start..=i];
+                    if slice.len() >= 12 && count_json_kv_colons(slice) >= 1 {
+                        completed.push((depth, start, i));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if completed.is_empty() {
+        return false;
+    }
+
+    let min_depth = completed.iter().map(|&(d, _, _)| d).min().unwrap();
+    let items: Vec<(usize, usize)> = completed
+        .into_iter()
+        .filter(|&(d, _, _)| d == min_depth)
+        .map(|(_, s, e)| (s, e))
+        .collect();
+
+    if items.len() < 2 {
+        return false;
+    }
+
+    let last_end = items.last().unwrap().1;
+    let trailing = &tail[last_end + 1..];
+    if trailing.len() >= 512 {
+        return false;
+    }
+
+    // Keep at most the last 16 complete item objects to bound work to O(1).
+    let keep_from = items.len().saturating_sub(16);
+    let norm_items: Vec<String> = items[keep_from..]
+        .iter()
+        .map(|&(s, e)| normalize_json_fragment(&tail[s..=e]))
+        .collect();
+    let m = norm_items.len();
+
+    // 1. Reject any immediate or k-object suffix cycle (A, A or A, B, A, B or A, B, C, A, B, C)
+    for k in 1..=(m / 2) {
+        if norm_items[m - 2 * k..m - k] == norm_items[m - k..m] {
+            return false;
+        }
+    }
+
+    // 2. Reject a repeated consecutive pair (e.g. [A, B, C, D, A, B] restarting an array)
+    if m >= 3 {
+        let last_pair = (&norm_items[m - 2], &norm_items[m - 1]);
+        for i in 0..m - 2 {
+            if (&norm_items[i], &norm_items[i + 1]) == last_pair {
+                return false;
+            }
+        }
+    }
+
+    // 3. Reject when the last closed object appeared earlier AND the in-progress trailing
+    //    object is already reproducing the object that followed it (e.g. [A, B, C, A, B_prefix]).
+    if let Some(open_rel) = trailing.find('{') {
+        let trailing_norm = normalize_json_fragment(&trailing[open_rel..]);
+        if trailing_norm.len() >= 24 {
+            let last_obj = &norm_items[m - 1];
+            for i in 0..m - 1 {
+                if &norm_items[i] == last_obj
+                    && i + 1 < m - 1
+                    && norm_items[i + 1].starts_with(&trailing_norm)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
 /// Fast `< 1 µs/tok` rolling loop detector over generated token IDs.
 ///
-/// Catches three distinct failure modes seen in low-bit MoE quantization:
-/// 1. Exact short/medium/long suffix cycles (`period` 3..=7 repeated 3×; 8..=128 repeated 2×).
-/// 2. Rolling bigram novelty collapse over the last 96 tokens (`unique_bigrams / 95 < 0.28`),
-///    which catches counting/incrementing loops (`Verse 194 ... Verse 195`) and short loops.
-/// 3. Rolling 4-gram overlap over the last 240 tokens (`>= 55%` of the last 120 tokens'
-///    4-grams copied verbatim from the preceding 120 tokens), catching long template/dialogue
-///    loops even when a few counter or speaker tokens vary.
+/// Defaults to `DetectMode::Prose` (tightened content thresholds). Callers with `<think>`
+/// state and `emitted_text` should use [`detect_loop_in_context`].
 pub fn detect_loop(gen_ids: &[i32]) -> Option<LoopDetection> {
+    detect_loop_with_mode(gen_ids, DetectMode::Prose)
+}
+
+/// Run the loop detector under an explicit [`DetectMode`].
+pub fn detect_loop_with_mode(gen_ids: &[i32], mode: DetectMode) -> Option<LoopDetection> {
+    detect_loop_inner(gen_ids, mode, false)
+}
+
+/// Context-aware loop detector used by [`LoopSteerState::observe_after_emit`]:
+/// - Keeps `<think>` mode sharp (`DetectMode::Think`) for clean canary pivots.
+/// - Runs tightened `DetectMode::Prose` on normal content outside `<think>`.
+/// - Lazily classifies structured JSON / code / table output (`is_structured_output`) ONLY
+///   when `Prose` fires (zero overhead on normal non-looping steps), re-checking under
+///   strict `DetectMode::Structured` and suppressing fuzzy n-gram overlap when distinct
+///   structured JSON objects are actively being emitted.
+pub fn detect_loop_in_context(
+    gen_ids: &[i32],
+    in_think: bool,
+    emitted_text: &str,
+) -> Option<LoopDetection> {
+    if in_think {
+        return detect_loop_inner(gen_ids, DetectMode::Think, false);
+    }
+    let prose_det = detect_loop_inner(gen_ids, DetectMode::Prose, false)?;
+    if !is_structured_output(emitted_text) {
+        return Some(prose_det);
+    }
+    let distinct_json = has_distinct_recent_json_objects(emitted_text);
+    detect_loop_inner(gen_ids, DetectMode::Structured, distinct_json)
+}
+
+fn detect_loop_inner(
+    gen_ids: &[i32],
+    mode: DetectMode,
+    skip_fuzzy_ngram: bool,
+) -> Option<LoopDetection> {
     let n = gen_ids.len();
     if n < 12 {
         return None;
     }
 
-    // 1a. Short exact suffix repeats (period 3..=7 repeated 3 consecutive times)
-    let max_short = (n / 3).min(7);
-    for p in 3..=max_short {
-        let a = &gen_ids[n - 3 * p..n - 2 * p];
-        let b = &gen_ids[n - 2 * p..n - p];
-        let c = &gen_ids[n - p..n];
-        if a == b && b == c {
-            return Some(LoopDetection {
-                reason: LoopReason::ExactSuffixRepeat,
-                period: p,
-                novelty: 0.0,
-                span_len: 3 * p,
-            });
+    let (short_max_p, short_reps, long_min_p, bigram_thresh, r3_thresh, r4_thresh) = match mode {
+        DetectMode::Think => (7usize, 3usize, 8usize, 0.32f32, 0.50f32, 0.55f32),
+        DetectMode::Prose => (7usize, 4usize, 8usize, 0.32f32, 0.72f32, 0.72f32),
+        DetectMode::Structured => (11usize, 4usize, 12usize, 0.16f32, 0.85f32, 0.85f32),
+    };
+
+    // 1a. Short exact suffix repeats (Think: 3..=7 × 3; Prose: 3..=7 × 4; Structured: 3..=11 × 4)
+    let max_short = (n / short_reps).min(short_max_p);
+    if max_short >= 3 {
+        for p in 3..=max_short {
+            let tail = &gen_ids[n - p..n];
+            let mut all_match = true;
+            for r in 2..=short_reps {
+                if &gen_ids[n - r * p..n - (r - 1) * p] != tail {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                return Some(LoopDetection {
+                    reason: LoopReason::ExactSuffixRepeat,
+                    period: p,
+                    novelty: 0.0,
+                    span_len: short_reps * p,
+                });
+            }
         }
     }
 
-    // 1b. Medium & long exact suffix repeats (period 8..=128 repeated 2 consecutive times)
+    // 1b. Medium & long exact suffix repeats (Think/Prose: 8..=128 × 2; Structured: 12..=128 × 2)
     let max_long = (n / 2).min(128);
-    if max_long >= 8 {
-        for p in 8..=max_long {
+    if max_long >= long_min_p {
+        for p in long_min_p..=max_long {
             let a = &gen_ids[n - 2 * p..n - p];
             let b = &gen_ids[n - p..n];
             if a == b {
@@ -235,7 +561,7 @@ pub fn detect_loop(gen_ids: &[i32]) -> Option<LoopDetection> {
             seen.insert((pair[0], pair[1]));
         }
         let novelty = seen.len() as f32 / (BIGRAM_WIN - 1) as f32;
-        if novelty < 0.32 {
+        if novelty < bigram_thresh {
             return Some(LoopDetection {
                 reason: LoopReason::LowBigramNovelty,
                 period: seen.len(),
@@ -243,6 +569,10 @@ pub fn detect_loop(gen_ids: &[i32]) -> Option<LoopDetection> {
                 span_len: BIGRAM_WIN,
             });
         }
+    }
+
+    if skip_fuzzy_ngram {
+        return None;
     }
 
     // 3. Rolling 4-gram overlap across two consecutive 80-token halves (160 tokens total)
@@ -262,7 +592,7 @@ pub fn detect_loop(gen_ids: &[i32]) -> Option<LoopDetection> {
             }
         }
         let overlap = hits as f32 / total as f32;
-        if overlap >= 0.50 {
+        if overlap >= r3_thresh {
             return Some(LoopDetection {
                 reason: LoopReason::RollingNgramRepeat,
                 period: HALF,
@@ -293,7 +623,7 @@ pub fn detect_loop(gen_ids: &[i32]) -> Option<LoopDetection> {
             }
         }
         let overlap = hits as f32 / total as f32;
-        if overlap >= 0.55 {
+        if overlap >= r4_thresh {
             return Some(LoopDetection {
                 reason: LoopReason::RollingNgramRepeat,
                 period: LONG_TAIL,
@@ -469,7 +799,7 @@ impl LoopSteerState {
             return None;
         }
 
-        let det = detect_loop(gen_ids)?;
+        let det = detect_loop_in_context(gen_ids, self.in_think, emitted_text)?;
 
         self.steers += 1;
         self.last_trigger_gen_len = gen_ids.len();
@@ -618,16 +948,47 @@ mod tests {
 
     #[test]
     fn detects_short_and_long_exact_suffix_repeats() {
-        // Short period 4 repeated 3x (like "Make a sandwich\n")
-        let mut ids = vec![100, 101, 102];
+        // Short period 4 repeated 3x (like a 3-line chorus "Make a sandwich\n"):
+        // Think mode stays sharp (catches 3x); Prose & Structured allow 3x and catch at 4x.
+        let mut ids3 = vec![100, 101, 102];
         for _ in 0..3 {
-            ids.extend_from_slice(&[50, 51, 52, 53]);
+            ids3.extend_from_slice(&[50, 51, 52, 53]);
         }
-        let d = detect_loop(&ids).expect("should detect 3x period-4 loop");
-        assert_eq!(d.reason, LoopReason::ExactSuffixRepeat);
-        assert_eq!(d.period, 4);
+        assert!(
+            detect_loop(&ids3).is_none(),
+            "Prose mode must not false-trigger on 3x short chorus"
+        );
+        let d_think = detect_loop_with_mode(&ids3, DetectMode::Think)
+            .expect("Think mode must still catch 3x period-4 loop");
+        assert_eq!(d_think.reason, LoopReason::ExactSuffixRepeat);
+        assert_eq!(d_think.period, 4);
 
-        // Long period 40 repeated 2x
+        // 4x period-4 (16 tokens) triggers in Prose and Structured too
+        let mut ids4 = ids3.clone();
+        ids4.extend_from_slice(&[50, 51, 52, 53]);
+        let d4 = detect_loop(&ids4).expect("Prose mode must catch 4x period-4 loop");
+        assert_eq!(d4.reason, LoopReason::ExactSuffixRepeat);
+        assert_eq!(d4.period, 4);
+        let d4_struct = detect_loop_with_mode(&ids4, DetectMode::Structured)
+            .expect("Structured mode must catch 4x period-4 loop");
+        assert_eq!(d4_struct.reason, LoopReason::ExactSuffixRepeat);
+
+        // Period 9 repeated 2x: caught in Prose/Think (8..=128 × 2), allowed in Structured (needs 4x for 3..=11)
+        let mut p9_2x = vec![1, 2];
+        let seg9: Vec<i32> = (300..309).collect();
+        p9_2x.extend_from_slice(&seg9);
+        p9_2x.extend_from_slice(&seg9);
+        assert!(detect_loop(&p9_2x).is_some());
+        assert!(detect_loop_with_mode(&p9_2x, DetectMode::Structured).is_none());
+        let mut p9_4x = p9_2x.clone();
+        p9_4x.extend_from_slice(&seg9);
+        p9_4x.extend_from_slice(&seg9);
+        let d_p9 = detect_loop_with_mode(&p9_4x, DetectMode::Structured)
+            .expect("Structured mode must catch 4x period-9 loop");
+        assert_eq!(d_p9.reason, LoopReason::ExactSuffixRepeat);
+        assert_eq!(d_p9.period, 9);
+
+        // Long period 40 repeated 2x triggers across all modes
         let mut long_ids = vec![1, 2, 3, 4, 5];
         let cycle: Vec<i32> = (100..140).collect();
         long_ids.extend_from_slice(&cycle);
@@ -635,6 +996,7 @@ mod tests {
         let d2 = detect_loop(&long_ids).expect("should detect 2x period-40 loop");
         assert_eq!(d2.reason, LoopReason::ExactSuffixRepeat);
         assert_eq!(d2.period, 40);
+        assert!(detect_loop_with_mode(&long_ids, DetectMode::Structured).is_some());
 
         // Multi-paragraph 224-token essay cycle (exceeds 128-tok suffix & 80-tok adjacent half)
         let essay: Vec<i32> = (2000..2224).collect();
@@ -763,5 +1125,301 @@ mod tests {
         assert!((logits[1] - (-3.0)).abs() < 1e-6);
         assert!((logits[2] - 3.0).abs() < 1e-6);
         assert!((logits[3] - 6.5).abs() < 1e-6);
+    }
+
+    /// Simple deterministic word/punctuation BPE-like tokenizer for unit-testing real
+    /// JSON / prose streams at realistic ~30-60 token/object granularity.
+    fn approx_bpe_tokenize(text: &str) -> Vec<(i32, String)> {
+        let mut vocab: HashMap<String, i32> = HashMap::new();
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else if b.is_ascii_whitespace() {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            let piece = text[start..i].to_string();
+            let next_id = 1000 + vocab.len() as i32;
+            let tid = *vocab.entry(piece.clone()).or_insert(next_id);
+            out.push((tid, piece));
+        }
+        out
+    }
+
+    #[test]
+    fn structured_output_classifier_handles_json_code_tables_and_prose() {
+        let kimodo = r#"[
+  {
+    "clip": "kimodo_point_crowd",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 2.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_walk_wave",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.3
+  }
+]"#;
+        assert!(is_structured_output(kimodo));
+        assert!(is_structured_output(&format!(
+            "<think>Planning clips carefully.</think>\n{kimodo}"
+        )));
+
+        let plutus = r#"{"votes":[{"agent":"greed","stance":"BEARISH","confidence":0.65,"thesis":"Drawdown."},{"agent":"umbra","stance":"BEARISH","confidence":0.65,"thesis":"Volatility."}]}"#;
+        assert!(is_structured_output(plutus));
+
+        let table = "| Name | Score | Latency |\n|---|---|---|\n| fast | 0.83 | 138 |\n| eq4 | 0.87 | 125 |\n";
+        assert!(is_structured_output(table));
+
+        let fenced = "Here is the script:\n```python\ndef run(x):\n    return x + 1\n";
+        assert!(is_structured_output(fenced));
+
+        let prose = "Verse 1\nGrab a slice of bread\nSpread the peanut butter\nSpread the jelly\nPut it together\n\nChorus\nMake a sandwich\nMake a sandwich\nMake a sandwich\n";
+        assert!(!is_structured_output(prose));
+    }
+
+    #[test]
+    fn kimodo_plutus_and_review_json_arrays_trigger_zero_steers() {
+        let cfg = LoopSteerConfig {
+            default_enabled: true,
+            ..LoopSteerConfig::default()
+        };
+        let toks = test_tokens();
+
+        // 1. Exact Kimodo multi-object JSON array shape from loop_steer_harvest.jsonl
+        //    including tight-default clips differing primarily in clip name & a single float.
+        let kimodo_json = r#"[
+  {
+    "clip": "kimodo_point_crowd",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 2.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_walk_wave",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.3
+  },
+  {
+    "clip": "kimodo_pose_flow",
+    "dur_s": 1.5,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_stretch",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_step_back",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.6,
+    "walk_dz": -0.35
+  },
+  {
+    "clip": "kimodo_bow_crowd",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_side_step",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  }
+]"#;
+
+        // 2. Exact Plutus multi-agent JSON array shape from loop_steer_harvest.jsonl
+        let plutus_json = r#"{"expected_return_pct":-12.0,"votes":[{"agent":"plutus","stance":"BEARISH","confidence":0.75,"thesis":"Quant model predicts -2.844% and the 5-day return is -8.126%, confirming a sustained downtrend."},{"agent":"greed","stance":"BEARISH","confidence":0.65,"thesis":"The 5-day return of -8.126% and the 1.561% daily move indicate a shock-driven drawdown rather than a stable trend."},{"agent":"umbra","stance":"BEARISH","confidence":0.65,"thesis":"The live snapshot shows a 5-day return of -8.126% and a 5-day ATR of 2.0%, indicating elevated volatility."},{"agent":"athena","stance":"NEUTRAL","confidence":0.55,"thesis":"The 500B backlog target and towed-array win are positive catalysts, but the 2.0% ATR means risk is not yet clear enough to buy."},{"agent":"analyst","stance":"BEARISH","confidence":0.75,"thesis":"Kalshi shows no contract and the world model has no prediction, so the market is not confirming a bullish catalyst."}]}"#;
+
+        // 3. Exact Code-review JSONL findings shape from loop_steer_harvest.jsonl
+        let review_jsonl = concat!(
+            "{\"severity\": \"minor\", \"file\": \"AitherOS/Library/packs/aitherium_collective_core/collective_areas.py\", \"line\": 10, \"quote\": \"def _csv(value: Any) -> List[str]:\", \"problem\": \"Rename function to match intended name.\"}\n",
+            "{\"severity\": \"minor\", \"file\": \"AitherOS/Library/packs/aitherium_collective_profile/jobcmds.py\", \"line\": 21, \"quote\": \"if not isinstance(item, dict) or \\\"pull_request\\\" in item:\", \"problem\": \"Guard silently drops non-dict items.\"}\n",
+            "{\"severity\": \"minor\", \"file\": \"AitherOS/Library/packs/aitherium_collective_profile/jobcmds.py\", \"line\": 112, \"quote\": \"def jobs_list(ctx, deps):\", \"problem\": \"Unused ctx parameter inside handler.\"}\n",
+            "{\"severity\": \"minor\", \"file\": \"AitherOS/Library/packs/aitherium_collective_work/collective_ops.py\", \"line\": 10, \"quote\": \"def _remind(host, guild: str):\", \"problem\": \"Wire reminder helper into event path.\"}\n",
+            "{\"severity\": \"major\", \"file\": \"AitherOS/Library/packs/aitherium_collective_work/collective_ops.py\", \"line\": 100, \"quote\": \"if not question or len(choices) < 2:\", \"problem\": \"Off-by-one choice validation threshold.\"}\n"
+        );
+
+        for (label, sample) in [
+            ("kimodo_bpe", kimodo_json),
+            ("plutus_bpe", plutus_json),
+            ("review_jsonl_bpe", review_jsonl),
+        ] {
+            let mut st = LoopSteerState::new(true, false);
+            let mut gen = Vec::new();
+            let mut emitted = String::new();
+            for (tid, piece) in approx_bpe_tokenize(sample) {
+                gen.push(tid);
+                emitted.push_str(&piece);
+                let ev = st.observe_after_emit(&gen, &[tid], &emitted, &cfg, &toks);
+                assert!(
+                    ev.is_none(),
+                    "{label} false-triggered at pos={} with {ev:?}",
+                    gen.len()
+                );
+            }
+            assert_eq!(st.steers, 0, "{label} must produce 0 steers");
+
+            // Also verify byte-level tokenization (MockTokenizer granularity)
+            let mut st_b = LoopSteerState::new(true, false);
+            let mut gen_b = Vec::new();
+            let mut emitted_b = String::new();
+            for ch in sample.chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                emitted_b.push_str(s);
+                let mut new_ids = Vec::new();
+                for &b in s.as_bytes() {
+                    gen_b.push(b as i32);
+                    new_ids.push(b as i32);
+                }
+                let ev = st_b.observe_after_emit(&gen_b, &new_ids, &emitted_b, &cfg, &toks);
+                assert!(
+                    ev.is_none(),
+                    "{label} (bytes) false-triggered at pos={} with {ev:?}",
+                    gen_b.len()
+                );
+            }
+            assert_eq!(st_b.steers, 0, "{label} (bytes) must produce 0 steers");
+        }
+    }
+
+    #[test]
+    fn catches_verbatim_json_object_loop_and_multi_object_cycle_and_all_four_families() {
+        let cfg = LoopSteerConfig {
+            default_enabled: true,
+            ..LoopSteerConfig::default()
+        };
+        let toks = test_tokens();
+
+        // 1. Verbatim identical Kimodo JSON object repeated 2x (exact harvest Line 10 case)
+        let dup_kimodo = r#"[
+  {
+    "clip": "kimodo_point_crowd",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_point_crowd",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },"#;
+        let mut st = LoopSteerState::new(true, false);
+        let mut gen = Vec::new();
+        let mut emitted = String::new();
+        let mut triggered = None;
+        for (tid, piece) in approx_bpe_tokenize(dup_kimodo) {
+            gen.push(tid);
+            emitted.push_str(&piece);
+            if let Some(ev) = st.observe_after_emit(&gen, &[tid], &emitted, &cfg, &toks) {
+                triggered = Some(ev);
+                break;
+            }
+        }
+        let ev = triggered.expect("verbatim duplicate Kimodo JSON object must still trigger");
+        assert_eq!(ev.detection.reason, LoopReason::ExactSuffixRepeat);
+
+        // 2. Multi-object Plutus JSON array restart cycle (A, B, C, A, B, C)
+        let obj_a = r#"{"agent":"plutus","stance":"BEARISH","confidence":0.75,"thesis":"Quant predicts -2.844% and 5-day return is -8.126% confirming downtrend."}"#;
+        let obj_b = r#"{"agent":"greed","stance":"BEARISH","confidence":0.65,"thesis":"Shock of -0.343 and 5-day return of -8.126% indicate a shock-driven drawdown."}"#;
+        let obj_c = r#"{"agent":"analyst","stance":"BEARISH","confidence":0.75,"thesis":"Kalshi shows no contract and world model has no prediction so no bullish catalyst."}"#;
+        let cycle_plutus = format!("[{obj_a},{obj_b},{obj_c},{obj_a},{obj_b},{obj_c}]");
+        assert!(
+            !has_distinct_recent_json_objects(&cycle_plutus),
+            "cycling Plutus JSON array must not be classified as distinct"
+        );
+        let mut st_cyc = LoopSteerState::new(true, false);
+        let mut gen_c = Vec::new();
+        let mut emitted_c = String::new();
+        let mut cyc_ev = None;
+        for (tid, piece) in approx_bpe_tokenize(&cycle_plutus) {
+            gen_c.push(tid);
+            emitted_c.push_str(&piece);
+            if let Some(ev) = st_cyc.observe_after_emit(&gen_c, &[tid], &emitted_c, &cfg, &toks) {
+                cyc_ev = Some(ev);
+                break;
+            }
+        }
+        assert!(
+            cyc_ev.is_some(),
+            "restarting multi-object Plutus JSON cycle must be caught"
+        );
+
+        // 3. Extreme verbatim collapse in Structured mode (bigram novelty < 0.16)
+        //    Build an aperiodic 96-token sequence with only 9 unique bigrams (9/95 = 0.095 < 0.16)
+        //    and no exact suffix repeat of period <= 128.
+        let bits: [i32; 16] = [505, 506, 505, 505, 506, 505, 506, 506, 505, 505, 505, 506, 505, 506, 505, 505];
+        let mut collapse_ids = Vec::new();
+        for &sep in &bits {
+            collapse_ids.extend_from_slice(&[500, 501, 502, 503, 504, sep]);
+        }
+        let d_col = detect_loop_with_mode(&collapse_ids, DetectMode::Structured)
+            .expect("extreme bigram novelty < 0.16 must trigger in Structured mode");
+        assert_eq!(d_col.reason, LoopReason::LowBigramNovelty);
+
+        // 4. Tightened Rule 3 threshold check: 60% adjacent 4-gram overlap triggers Think
+        //    (>= 0.50) but NOT Prose (< 0.72), while 80% overlap triggers Prose (>= 0.72)
+        //    but NOT Structured (< 0.85), and 90% triggers all three!
+        let make_overlap_160 = |shared_prefix: usize| -> Vec<i32> {
+            let mut v: Vec<i32> = (1000..1080).collect();
+            v.extend_from_slice(&(1000..1000 + shared_prefix as i32).collect::<Vec<_>>());
+            v.extend_from_slice(&(2000..2000 + (80 - shared_prefix) as i32).collect::<Vec<_>>());
+            v
+        };
+        let ov_60 = make_overlap_160(50); // ~47/77 = 0.610
+        assert!(detect_loop_with_mode(&ov_60, DetectMode::Think).is_some());
+        assert!(detect_loop_with_mode(&ov_60, DetectMode::Prose).is_none());
+        assert!(detect_loop_with_mode(&ov_60, DetectMode::Structured).is_none());
+
+        let ov_80 = make_overlap_160(64); // 61/77 = 0.792
+        assert!(detect_loop_with_mode(&ov_80, DetectMode::Think).is_some());
+        assert!(detect_loop_with_mode(&ov_80, DetectMode::Prose).is_some());
+        assert!(detect_loop_with_mode(&ov_80, DetectMode::Structured).is_none());
+
+        let ov_90 = make_overlap_160(73); // 70/77 = 0.909
+        assert!(detect_loop_with_mode(&ov_90, DetectMode::Think).is_some());
+        assert!(detect_loop_with_mode(&ov_90, DetectMode::Prose).is_some());
+        assert!(detect_loop_with_mode(&ov_90, DetectMode::Structured).is_some());
     }
 }

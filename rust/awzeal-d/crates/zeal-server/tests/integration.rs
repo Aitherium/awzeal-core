@@ -1165,3 +1165,353 @@ async fn loop_steer_controlled_reflection_content_escape_and_toggle() {
     srv.shutdown().await;
     sched.shutdown();
 }
+
+#[tokio::test]
+async fn loop_steer_structured_json_zero_false_positives_and_catches_verbatim_json_loop() {
+    use zeal_server::backend::{EngineInfo, InferenceBackend, SamplingParams};
+    use zeal_server::prefix_kv::PrefixKvOps;
+    use zeal_server::speculative::SpecBackendOps;
+
+    struct ScriptedJsonBackend {
+        inner: MockBackend,
+        scripts: Vec<Vec<i32>>,
+        cursors: Vec<usize>,
+        prompt_bufs: Vec<Vec<u8>>,
+    }
+
+    impl ScriptedJsonBackend {
+        fn new(n_slots: usize) -> Self {
+            Self {
+                inner: MockBackend::new(n_slots, 16384, 512, KvQuant::Tq2, 0, 0, false),
+                scripts: vec![Vec::new(); n_slots],
+                cursors: vec![0; n_slots],
+                prompt_bufs: vec![Vec::new(); n_slots],
+            }
+        }
+
+        fn build_script(prompt: &str, eos_id: i32) -> Vec<i32> {
+            let reply = if prompt.contains("[KIMODO_JSON]") {
+                r#"[
+  {
+    "clip": "kimodo_point_crowd",
+    "dur_s": 1.8,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 2.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_walk_wave",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.3
+  },
+  {
+    "clip": "kimodo_pose_flow",
+    "dur_s": 1.5,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_stretch",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  },
+  {
+    "clip": "kimodo_step_back",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.6,
+    "walk_dz": -0.35
+  },
+  {
+    "clip": "kimodo_bow_crowd",
+    "dur_s": 2.0,
+    "jump_vy": 0.0,
+    "slam": false,
+    "spin": 0.0,
+    "walk_dz": 0.0
+  }
+]"#
+                .to_string()
+            } else if prompt.contains("[PLUTUS_JSON]") {
+                r#"{"expected_return_pct":-12.0,"votes":[{"agent":"plutus","stance":"BEARISH","confidence":0.75,"thesis":"Quant model predicts -2.844% and the 5-day return is -8.126%, confirming a sustained downtrend."},{"agent":"greed","stance":"BEARISH","confidence":0.65,"thesis":"The 5-day return of -8.126% and the 1.561% daily move indicate a shock-driven drawdown rather than a stable trend."},{"agent":"umbra","stance":"BEARISH","confidence":0.65,"thesis":"The live snapshot shows a 5-day return of -8.126% and a 5-day ATR of 2.0%, indicating elevated volatility."},{"agent":"athena","stance":"NEUTRAL","confidence":0.55,"thesis":"The 500B backlog target and towed-array win are positive catalysts, but the 2.0% ATR means risk is not yet clear enough to buy."},{"agent":"analyst","stance":"BEARISH","confidence":0.75,"thesis":"Kalshi shows no contract and the world model has no prediction, so the market is not confirming a bullish catalyst."}]}"#
+                    .to_string()
+            } else if prompt.contains("[JSON_VERBATIM_LOOP]") {
+                let dup_obj = r#"{"clip":"kimodo_point_crowd","dur_s":1.8,"jump_vy":0.0,"slam":false,"spin":0.0,"walk_dz":0.0},"#;
+                format!("[{}", dup_obj.repeat(12))
+            } else {
+                "{}".to_string()
+            };
+            let mut ids: Vec<i32> = reply.as_bytes().iter().map(|&b| b as i32).collect();
+            ids.push(eos_id);
+            ids
+        }
+
+        fn next_tok(&mut self, slot: usize) -> i32 {
+            let eos = self.inner.info().eos_id;
+            let cur = self.cursors[slot];
+            if cur < self.scripts[slot].len() {
+                let t = self.scripts[slot][cur];
+                self.cursors[slot] += 1;
+                t
+            } else {
+                eos
+            }
+        }
+    }
+
+    impl PrefixKvOps for ScriptedJsonBackend {
+        fn pkv_enabled(&self) -> bool {
+            false
+        }
+        fn pkv_lora_keyed(&self) -> bool {
+            false
+        }
+        fn pkv_lookup(&self, _: &[i32], _: usize, _: u64) -> Option<(usize, i32)> {
+            None
+        }
+        fn pkv_restore(&mut self, _: i32, _: usize) -> i32 {
+            0
+        }
+        fn pkv_insert(&mut self, _: usize, _: &[i32], _: usize, _: u64) -> i32 {
+            -1
+        }
+        fn pkv_stats(&self) -> Option<[i64; 16]> {
+            None
+        }
+    }
+
+    impl SpecBackendOps for ScriptedJsonBackend {
+        fn spec_available(&self) -> bool {
+            false
+        }
+        fn df2_ready(&self) -> bool {
+            false
+        }
+        fn sam_available(&self) -> bool {
+            false
+        }
+        fn df2_propose(&mut self, _: usize, _: i32, _: usize, _: usize, _: &mut [i32; 16], _: &mut [f32; 16]) -> i32 {
+            0
+        }
+        fn sam_create(&mut self, _: usize) -> Option<usize> {
+            None
+        }
+        fn sam_free(&mut self, _: usize) {}
+        fn sam_reset(&mut self, _: usize) {}
+        fn sam_append(&mut self, _: usize, _: &[i32]) -> i32 {
+            0
+        }
+        fn sam_propose(&mut self, _: usize, _: usize, _: usize, _: f32, _: &mut [i32; 32], _: &mut [i32; 3]) -> i32 {
+            0
+        }
+    }
+
+    impl InferenceBackend for ScriptedJsonBackend {
+        fn info(&self) -> &EngineInfo {
+            self.inner.info()
+        }
+        fn kv_stats(&self) -> (usize, usize) {
+            self.inner.kv_stats()
+        }
+        fn slot_reset(&mut self, slot: usize) {
+            self.inner.slot_reset(slot);
+            self.scripts[slot].clear();
+            self.cursors[slot] = 0;
+            self.prompt_bufs[slot].clear();
+        }
+        fn prefill_chunk(
+            &mut self,
+            slot: usize,
+            tokens: &[i32],
+            _hist_prefix: &[i32],
+            _start_pos: usize,
+            is_last: bool,
+        ) -> Result<i32, String> {
+            for &t in tokens {
+                self.prompt_bufs[slot].push((t & 0xFF) as u8);
+            }
+            if is_last {
+                let prompt = String::from_utf8_lossy(&self.prompt_bufs[slot]).into_owned();
+                let eos = self.inner.info().eos_id;
+                self.scripts[slot] = Self::build_script(&prompt, eos);
+                self.cursors[slot] = 0;
+                Ok(self.next_tok(slot))
+            } else {
+                Ok(0)
+            }
+        }
+        fn sample_last_gpu(&mut self, _: f32, _: f32, _: u64) -> i32 {
+            b' ' as i32
+        }
+        fn sample_last_host(&mut self, greedy_id: i32, _: &SamplingParams, _: &[i32], _: &[i32], _: u64) -> i32 {
+            greedy_id
+        }
+        fn batch_decode_sampled(
+            &mut self,
+            slots: &[i32],
+            _toks: &[i32],
+            _positions: &[i32],
+            _hists: &[&[i32]],
+            _temps: &[f32],
+            _top_ps: &[f32],
+            _seeds: &[u64],
+            out_ids: &mut [i32],
+        ) -> Result<(), String> {
+            for (bi, &slot_i32) in slots.iter().enumerate() {
+                out_ids[bi] = self.next_tok(slot_i32 as usize);
+            }
+            Ok(())
+        }
+        fn batch_decode_host_sampled(
+            &mut self,
+            slots: &[i32],
+            toks: &[i32],
+            positions: &[i32],
+            hists: &[&[i32]],
+            _params: &[&SamplingParams],
+            _gen_ids: &[&[i32]],
+            seeds: &[u64],
+            out_ids: &mut [i32],
+        ) -> Result<(), String> {
+            let temps = vec![0.0f32; slots.len()];
+            let top_ps = vec![1.0f32; slots.len()];
+            self.batch_decode_sampled(slots, toks, positions, hists, &temps, &top_ps, seeds, out_ids)
+        }
+        fn spec_init(&mut self, _k: usize) -> bool {
+            false
+        }
+        fn spec_step(&mut self, _: usize, _: &[i32], _: &[i32], _: usize, _: f32, _: f32, _: u64, _: &mut [i32; 16]) -> i32 {
+            0
+        }
+    }
+
+    let backend = ScriptedJsonBackend::new(4);
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 256,
+        prefill_chunk_busy: 64,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: false,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+        loop_steer: LoopSteerConfig {
+            default_enabled: true,
+            max_steers: 3,
+            cooldown_tokens: 16,
+            escape_steps: 16,
+            ..LoopSteerConfig::default()
+        },
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // 1. Valid multi-object Kimodo JSON array -> 0 steers and valid JSON
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[KIMODO_JSON] generate 6 choreography clips"}],
+            "max_tokens": 2048
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["awzeal_loop_steer"]["enabled"], true);
+    assert_eq!(
+        resp["awzeal_loop_steer"]["steers"], 0,
+        "valid Kimodo JSON array must have 0 steers, got {resp}"
+    );
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    let kimodo_text = resp["choices"][0]["message"]["content"].as_str().unwrap();
+    let kimodo_parsed: Value = serde_json::from_str(kimodo_text).expect("valid Kimodo JSON");
+    assert_eq!(kimodo_parsed.as_array().unwrap().len(), 6);
+
+    // 2. Valid multi-agent Plutus JSON array -> 0 steers and valid JSON
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[PLUTUS_JSON] return multi-agent votes"}],
+            "max_tokens": 2048
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["awzeal_loop_steer"]["enabled"], true);
+    assert_eq!(
+        resp["awzeal_loop_steer"]["steers"], 0,
+        "valid Plutus JSON array must have 0 steers, got {resp}"
+    );
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    let plutus_text = resp["choices"][0]["message"]["content"].as_str().unwrap();
+    let plutus_parsed: Value = serde_json::from_str(plutus_text).expect("valid Plutus JSON");
+    assert_eq!(plutus_parsed["votes"].as_array().unwrap().len(), 5);
+
+    // 3. Verbatim duplicate JSON object loop -> STILL caught & terminated cleanly on EOS
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[JSON_VERBATIM_LOOP] repeat same object"}],
+            "max_tokens": 1200
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    let ls = &resp["awzeal_loop_steer"];
+    assert_eq!(ls["enabled"], true);
+    assert_eq!(ls["think_pivots"], 0);
+    assert!(
+        ls["steers"].as_u64().unwrap() >= 1,
+        "verbatim JSON object loop must still trigger loop_steer: {resp}"
+    );
+    assert_eq!(ls["forced_eos"], true);
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    assert!(
+        resp["usage"]["completion_tokens"].as_u64().unwrap() < 600,
+        "verbatim JSON object loop must stop well before max_tokens"
+    );
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
