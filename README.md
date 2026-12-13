@@ -37,11 +37,15 @@ Requirements:
 
 ```bash
 make cpu vulkan
-# -> build/libawzeal_bonsai.so  build/libawzeal_vulkan.so  build/bz_cli
+# -> build/libawzeal_bonsai.so  build/libawzeal_vulkan.so  build/libawzeal_qwen4_vulkan.so  build/bz_cli
 
-# Verify all 5 quantization formats (PTQ1_0, PQ2_0, Q2_0, Q1_0, Q8_0):
+# Verify all 5 dense quantization formats (PTQ1_0, PQ2_0, Q2_0, Q1_0, Q8_0):
 gcc -O2 -Isrc tests/test_vulkan_parity.c -Lbuild -lawzeal_vulkan -Wl,-rpath,build -lm -ldl -o build/test_vulkan_parity
 ./build/test_vulkan_parity
+
+# Verify AitherZeal-35B / Qwen4-35B-A3B 256-expert MoE (PTQ1_0, PQ2_0, Q8_0 + EMNLP 2026 Eq. 4 top-k router):
+gcc -O3 -Isrc tests/test_vulkan_moe_parity.c -Lbuild -lawzeal_qwen4_vulkan -Wl,-rpath,build -lm -o build/test_vulkan_moe_parity
+./build/test_vulkan_moe_parity
 
 # Run AitherBits-4B-v2 (or any bonsai.c GGUF) on Vulkan — zero CUDA required:
 ./build/bz_cli ./build/libawzeal_bonsai.so /path/to/AitherBits-4B-v2-Qwen35-PTQ1_0.gguf \
@@ -168,6 +172,7 @@ Every number below links to a raw log under [`docs/benchmarks/raw/`](docs/benchm
 | RTX 5090 (sm_120, 32 GB GDDR7) | `aitherzeal-35b` | **19.79** (min 18.92, max 20.50; 5 isolated trials) | 19.79 | 0.750 s | 99% util, 29.8 GiB used | [rtx5090-aitherzeal35b-b1-20261205T022515Z.json](docs/benchmarks/raw/throughput/rtx5090-aitherzeal35b-b1-20261205T022515Z.json) |
 | DGX Spark GB10 (sm_121, 128 GB unified) | `AitherBits-4B-Qwen35-PTQ1_0` (`bz_cli` + `libawzeal_cuda.so`, FP16 KV) | **24.34** (128-token run; 3 prompts 24.32-25.13) | — | — | 96% util (co-resident server) | [gb10_cuda_bench.log](docs/benchmarks/raw/gb10-aitherbits-4b/gb10_cuda_bench.log) |
 | DGX Spark GB10 (`NVIDIA GB10`, Vulkan 1.4, **zero CUDA**) | [`AitherBits-4B-v2-Qwen35-PTQ1_0`](https://huggingface.co/Aitherium/AitherBits-4B-v2-PTQ1_0) (`2,571,373,856 B`, `bz_cli` + `libawzeal_vulkan.so`) | **1.74** (`batch=1` decode vs `1.21` 12T CPU; prefill **6.0 tok/s** vs `1.3` CPU = **4.6×**) | — | — | 100% exact greedy token parity (`24/24` + `16/16` IDs byte-identical to CPU; all 5 quant formats verified on GB10 + Mesa `llvmpipe`) | [`tests/test_vulkan_parity.c`](tests/test_vulkan_parity.c) |
+| DGX Spark GB10 (`NVIDIA GB10`, Vulkan 1.4, **zero CUDA**) | `AitherZeal-35B` MoE layer (`E=256, H=2048, I=512, k=8/16 + Q8_0 shared`, `libawzeal_qwen4_vulkan.so`) | **1.823 ms/layer** (`PTQ1_0` k=8; **1.547 ms/layer** k=16 Eq. 4; **1.436 ms/layer** `PQ2_0`; **10.6×–24.4×** faster than `llvmpipe`) | — | — | `rel_l2 = 1.05e-07` (`max_abs = 4.58e-05` vs exact CPU ref; identical parity on GB10 + Mesa `llvmpipe`; 654.8 MiB cached) | [`tests/test_vulkan_moe_parity.c`](tests/test_vulkan_moe_parity.c) |
 
 _"Isolated" means no other request was active in the same server before or after the trial. The GPU itself was shared with other co-resident services (see the load column), so these figures are a lower bound for a dedicated GPU. No aggregate multi-slot figure is published in this revision._
 

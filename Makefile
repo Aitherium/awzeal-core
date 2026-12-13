@@ -36,12 +36,14 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu cuda vulkan hip trt install clean check-tree
+.PHONY: all cpu cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
 cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so
 
-vulkan: $(BUILD)/libawzeal_vulkan.so
+vulkan: $(BUILD)/libawzeal_vulkan.so $(BUILD)/libawzeal_qwen4_vulkan.so
+
+vulkan-moe: $(BUILD)/libawzeal_qwen4_vulkan.so
 
 hip: $(BUILD)/libawzeal_hip.so
 
@@ -69,6 +71,10 @@ $(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
 # Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan.so.1 at runtime; AMD/Intel/Apple/NVIDIA)
 $(BUILD)/libawzeal_vulkan.so: src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
 	$(CC) -O3 -fPIC -shared -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_vulkan_hooks.c -ldl -lm
+
+# Zero-SDK Vulkan 1.1+ MoE Compute backend for AitherZeal-35B / Qwen4-35B-A3B (PTQ1_0 / PQ2_0 / Q8_0 + Eq. 4 router)
+$(BUILD)/libawzeal_qwen4_vulkan.so: src/vulkan/awzeal_qwen4_vulkan.c src/vulkan/awzeal_qwen4_vulkan.h src/vulkan/vk_min.h src/vulkan/awzeal_moe_spv.h | $(BUILD)
+	$(CC) -O3 -fPIC -shared -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_qwen4_vulkan.c -ldl -lm
 
 # Thin AMD ROCm HIP build (requires hipcc + hipblas on AMD Linux)
 HIPCC ?= hipcc
