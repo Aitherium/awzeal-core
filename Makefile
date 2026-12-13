@@ -36,10 +36,14 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu cuda trt install clean check-tree
+.PHONY: all cpu cuda vulkan hip trt install clean check-tree
 all: cpu cuda
 
 cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so
+
+vulkan: $(BUILD)/libawzeal_vulkan.so
+
+hip: $(BUILD)/libawzeal_hip.so
 
 cuda: $(foreach l,$(CUDA_LIBS),$(BUILD)/libawzeal_$(l).so)
 
@@ -61,6 +65,15 @@ $(BUILD)/bz_cli: src/cli/bz_cli.c | $(BUILD)
 
 $(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
 	$(CC) -O3 -fPIC -shared -Wall -o $@ $< -lm
+
+# Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan.so.1 at runtime; AMD/Intel/Apple/NVIDIA)
+$(BUILD)/libawzeal_vulkan.so: src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
+	$(CC) -O3 -fPIC -shared -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_vulkan_hooks.c -ldl -lm
+
+# Thin AMD ROCm HIP build (requires hipcc + hipblas on AMD Linux)
+HIPCC ?= hipcc
+$(BUILD)/libawzeal_hip.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_hip_compat.h src/portable/bonsai.h | $(BUILD)
+	$(HIPCC) -O3 -shared -fPIC -D__HIP_PLATFORM_AMD__ -Isrc -Isrc/cuda -include src/cuda/awzeal_hip_compat.h -o $@ src/cuda/awzeal_cuda_hooks.cu -lhipblas
 
 # libawzeal_cuda.so is one translation unit: cuda_hooks.cu #includes gpu_fwd.cu, which
 # #includes batch.cu, mmproj.cu and worldmodel.cu.
