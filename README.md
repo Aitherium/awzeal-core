@@ -110,6 +110,31 @@ curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/
   -d '{"model":"aitherzeal-35b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
+### Native Rust `awzeal-d`: Dynamic EMNLP 2026 Eq. 4 MoE Scaling & `AWZEAL_LOOP_STEER`
+
+`rust/awzeal-d` (`awzeal-core@d8c11aec` + `@40ca3f79`) exposes two zero-CUDA-ABI-break inference controls on `/v1/chat/completions` and `/health`:
+
+1. **Per-Request Dynamic MoE Top-K + EMNLP 2026 Eq. 4 Rescaling (`d8c11aec`):**
+   - Keeps a 4-slot routing-profile CUDA graph cache and routing-isolated Prefix-KV keys so `k=8` fast turns (`138.8–142.7 tok/s`) and `k=16` Eq. 4 high-effort turns (`w_routed = top_k(p) / sum(top_8(p))`, `+4.33 pp` on `v2` / `0.8894` on `v2.1` `AitherBench`) run concurrently on one live server with zero restarts.
+   - Controls: env `AWZEAL_MOE_TOPK=8..16` / `AWZEAL_MOE_EQ4_RESCALE=0|1`, per-request JSON `moe_top_k` / `moe_eq4_rescale`, or HTTP headers `X-Awzeal-MoE-TopK` / `X-Awzeal-MoE-Eq4`.
+
+2. **Controlled Reflection & Loop-Escape Steerer (`AWZEAL_LOOP_STEER`, `40ca3f79`):**
+   - Per-slot `< 1 µs/tok` rolling loop detector catching 4 failure modes: short exact suffix cycles (`period 3..=7` × 3), long exact cycles (`8..=128` × 2), rolling 96-token bigram novelty collapse (`< 0.32`), adjacent 80-token 4-gram overlap (`>= 0.50`), and long-horizon multi-paragraph 5-gram cycles (`129..=1024` tokens).
+   - **Inside `<think>`:** injects a natural reflective pivot ending in `</think>\n` token-by-token through `decode_batch` so the KV cache stays 100% synced, paired with decaying negative logit biases on the looped span tokens.
+   - **Outside `<think>`:** never injects `<think>` prose; activates a decaying 36-step host-sampling escape override (`-8.0` to `-14.0` biases, boosted penalties, `T >= 0.45`, `top_k = 40`), escalating to clean EOS termination only if a slot re-loops `max_steers` (`3`) times.
+   - **Benchmark transparency & harvest:** toggleable per request via JSON `"loop_steer": true|false` or header `X-Awzeal-Loop-Steer: 0|1` (raw-weight benchmarks run cleanly with `loop_steer: false`), reported in `/health` (`loop_steer`), response JSON (`awzeal_loop_steer`), and header `X-Awzeal-Loop-Steers`, with optional JSONL harvesting via `AWZEAL_LOOP_STEER_LOG`.
+   - **Live RTX 5090 receipt (`AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf`, `T=0`, `top_k=1`, `max_tokens=8192`, `batch=1`):** drops the 5-canary greedy loop gate from **`4/5` loops (`80%`)** (`loop_steer=0`) to **`0/5` loops (`0%`, `139.6–141.2 tok/s`)** in locked content mode and **`0/5` loops (`0%`, `138.7–141.1 tok/s`)** in explicit `<think>` mode, while `"loop_steer": false` reproduces the raw `8192`-token baseline identically.
+
+```bash
+AWZEAL_LOOP_STEER=1 AWZEAL_LOOP_STEER_LOG=/var/lib/aither/awzeal-usage/loop_steer_harvest.jsonl \
+  awzeal-d --gguf /models/AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf \
+  --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so --kv-quant tq2 --host 127.0.0.1 --port 8126
+
+curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/json' \
+  -H 'X-Awzeal-MoE-TopK: 16' -H 'X-Awzeal-MoE-Eq4: 1' -H 'X-Awzeal-Loop-Steer: 1' \
+  -d '{"model":"aitherzeal-35b-v2.1","messages":[{"role":"user","content":"Hello"}],"max_tokens":256}'
+```
+
 ## Benchmarks (verified only)
 
 Every number below links to a raw log under [`docs/benchmarks/raw/`](docs/benchmarks/raw/). The method is in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Decode throughput is reported **per box at batch=1**. Aggregate multi-slot throughput appears only next to its batch=1 figure.
