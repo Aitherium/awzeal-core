@@ -91,6 +91,7 @@ typedef void     (*PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline)
 typedef void     (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
 typedef void     (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 typedef void     (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+typedef void     (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
 typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);
 typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
@@ -133,6 +134,7 @@ typedef struct {
     PFN_vkCmdBindDescriptorSets                CmdBindDescriptorSets;
     PFN_vkCmdDispatch                          CmdDispatch;
     PFN_vkCmdCopyBuffer                        CmdCopyBuffer;
+    PFN_vkCmdPipelineBarrier                   CmdPipelineBarrier;
     PFN_vkCreateFence                          CreateFence;
     PFN_vkResetFences                          ResetFences;
     PFN_vkWaitForFences                        WaitForFences;
@@ -289,6 +291,13 @@ static int upload_via_staging(AwzealVkCtx *c, VkBuffer dst, const void *src, siz
 
     VkBufferCopy region = { 0, 0, (VkDeviceSize)bytes };
     c->CmdCopyBuffer(c->cmd, c->b_stage.buf, dst, 1, &region);
+    VkMemoryBarrier mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          0, 1, &mb, 0, NULL, 0, NULL);
     if (c->EndCommandBuffer(c->cmd) != VK_SUCCESS) return -3;
 
     c->ResetFences(c->dev, 1, &c->fence);
@@ -382,9 +391,25 @@ static int dispatch_shader(
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (c->BeginCommandBuffer(c->cmd, &cbi) != VK_SUCCESS) return -1;
 
+    VkMemoryBarrier mb_in;
+    memset(&mb_in, 0, sizeof(mb_in));
+    mb_in.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb_in.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    mb_in.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          0, 1, &mb_in, 0, NULL, 0, NULL);
+
     c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
     c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_layout, 0, 1, &c->ds, 0, NULL);
     c->CmdDispatch(c->cmd, wg_x, wg_y, 1);
+
+    VkMemoryBarrier mb_out;
+    memset(&mb_out, 0, sizeof(mb_out));
+    mb_out.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb_out.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb_out.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                          0, 1, &mb_out, 0, NULL, 0, NULL);
     if (c->EndCommandBuffer(c->cmd) != VK_SUCCESS) return -2;
 
     c->ResetFences(c->dev, 1, &c->fence);
@@ -576,6 +601,7 @@ static int init_vulkan_context(AwzealVkCtx *c) {
     LOAD_VK(c->instance, CmdBindDescriptorSets);
     LOAD_VK(c->instance, CmdDispatch);
     LOAD_VK(c->instance, CmdCopyBuffer);
+    LOAD_VK(c->instance, CmdPipelineBarrier);
     LOAD_VK(c->instance, CreateFence);
     LOAD_VK(c->instance, ResetFences);
     LOAD_VK(c->instance, WaitForFences);

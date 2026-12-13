@@ -56,6 +56,7 @@ typedef uint64_t VkSemaphore;
 #define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO          39
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO      40
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO         42
+#define VK_STRUCTURE_TYPE_MEMORY_BARRIER                    46
 
 #define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU 1
 #define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   2
@@ -83,6 +84,17 @@ typedef uint64_t VkSemaphore;
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x00000002u
 #define VK_COMMAND_BUFFER_LEVEL_PRIMARY 0
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001u
+
+#define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT  0x00000800u
+#define VK_PIPELINE_STAGE_TRANSFER_BIT        0x00001000u
+#define VK_PIPELINE_STAGE_HOST_BIT            0x00004000u
+
+#define VK_ACCESS_UNIFORM_READ_BIT            0x00000008u
+#define VK_ACCESS_SHADER_READ_BIT             0x00000020u
+#define VK_ACCESS_SHADER_WRITE_BIT            0x00000040u
+#define VK_ACCESS_TRANSFER_WRITE_BIT          0x00001000u
+#define VK_ACCESS_HOST_READ_BIT               0x00002000u
+#define VK_ACCESS_HOST_WRITE_BIT              0x00004000u
 
 typedef struct {
     uint32_t sType; const void *pNext;
@@ -245,6 +257,11 @@ typedef struct {
 typedef struct {
     VkDeviceSize srcOffset; VkDeviceSize dstOffset; VkDeviceSize size;
 } VkBufferCopy;
+
+typedef struct {
+    uint32_t sType; const void *pNext;
+    VkFlags srcAccessMask; VkFlags dstAccessMask;
+} VkMemoryBarrier;
 
 typedef struct {
     uint32_t sType; const void *pNext;

@@ -71,11 +71,19 @@ int main(int argc, char **argv) {
     uint8_t *arena = mmap(0, arena_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
     void *ch = 0;
+    fn_cinit p_cinit = 0;
+    fn_cattach p_cattach = 0;
+    fn_cinit p_vinit = 0;
     if (cuda) {
         ch = dlopen(cuda, RTLD_NOW | RTLD_LOCAL);
         if (!ch) { fprintf(stderr, "dlopen %s: %s\n", cuda, dlerror()); return 2; }
-        fn_gpuonly gp = (fn_gpuonly)dlsym(h, "bz_set_gpu_only_kv");
-        if (gp) gp(1);
+        p_cinit = (fn_cinit)dlsym(ch, "awzeal_cuda_init");
+        p_cattach = (fn_cattach)dlsym(ch, "awzeal_cuda_attach_model");
+        p_vinit = (fn_cinit)dlsym(ch, "awzeal_vulkan_init");
+        if (p_cinit && p_cattach) {
+            fn_gpuonly gp = (fn_gpuonly)dlsym(h, "bz_set_gpu_only_kv");
+            if (gp) gp(1);
+        }
     }
     double t0 = now_s();
     int64_t rc = bz_init(model, st.st_size, arena, arena_sz, ctx);
@@ -86,14 +94,23 @@ int main(int argc, char **argv) {
     static uint8_t hooks[256];
     static uint8_t desc[1 << 16];
     if (cuda) {
-        SYM(ch, fn_cinit, awzeal_cuda_init); SYM(ch, fn_cattach, awzeal_cuda_attach_model);
-        if (awzeal_cuda_init(hooks, 1000) != 0) { fprintf(stderr, "awzeal_cuda_init failed\n"); return 4; }
-        if (bz_fill_model_desc(desc) != 0) { fprintf(stderr, "fill desc failed\n"); return 4; }
-        t0 = now_s();
-        int arc = awzeal_cuda_attach_model(desc, hooks);
-        if (arc != 0) { fprintf(stderr, "attach_model rc=%d\n", arc); return 4; }
-        bonsai_set_gpu_hooks(hooks);
-        printf("[cli] CUDA full-GPU forward attached in %.2fs\n", now_s() - t0);
+        if (p_cinit && p_cattach) {
+            if (p_cinit(hooks, 1000) != 0) { fprintf(stderr, "awzeal_cuda_init failed\n"); return 4; }
+            if (bz_fill_model_desc(desc) != 0) { fprintf(stderr, "fill desc failed\n"); return 4; }
+            t0 = now_s();
+            int arc = p_cattach(desc, hooks);
+            if (arc != 0) { fprintf(stderr, "attach_model rc=%d\n", arc); return 4; }
+            bonsai_set_gpu_hooks(hooks);
+            printf("[cli] CUDA full-GPU forward attached in %.2fs\n", now_s() - t0);
+        } else if (p_vinit) {
+            t0 = now_s();
+            if (p_vinit(hooks, 1000) != 0) { fprintf(stderr, "awzeal_vulkan_init failed\n"); return 4; }
+            bonsai_set_gpu_hooks(hooks);
+            printf("[cli] Vulkan GPU matmul hooks attached in %.2fs\n", now_s() - t0);
+        } else {
+            fprintf(stderr, "backend %s missing awzeal_cuda_init / awzeal_vulkan_init\n", cuda);
+            return 4;
+        }
     }
 
     pthread_t th[64];
