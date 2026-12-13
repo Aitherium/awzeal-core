@@ -192,9 +192,15 @@ typedef struct {
 } VkDescriptorSetLayoutCreateInfo;
 
 typedef struct {
+    VkFlags  stageFlags;
+    uint32_t offset;
+    uint32_t size;
+} VkPushConstantRange;
+
+typedef struct {
     uint32_t sType; const void *pNext; VkFlags flags;
     uint32_t setLayoutCount; const VkDescriptorSetLayout *pSetLayouts;
-    uint32_t pushConstantRangeCount; const void *pPushConstantRanges;
+    uint32_t pushConstantRangeCount; const VkPushConstantRange *pPushConstantRanges;
 } VkPipelineLayoutCreateInfo;
 
 typedef struct {

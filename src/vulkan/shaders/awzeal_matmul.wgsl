@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
-// awzeal-core Vulkan Compute matmul kernel for all 5 bonsai.c weight formats:
+// awzeal-core Vulkan 1.1+ Compute matmul kernel (v2) for all 5 bonsai.c weight formats:
 //   TYPE_Q8_0   = 8   (34 B / 32 weights:  f16 d + 32 int8)
 //   TYPE_Q1_0   = 41  (18 B / 128 weights: f16 d + 16 B 1-bit)
 //   TYPE_Q2_0   = 42  (34 B / 128 weights: f16 d + 32 B 2-bit)
 //   TYPE_PQ2_0  = 142 (34 B / 128 weights: f16 d + 32 B 2-bit packed ternary)
 //   TYPE_PTQ1_0 = 143 (28 B / 128 weights: 6*u32 + u16 packed base-3 trits + f16 d)
 //
-// Universal Vulkan 1.1+ compute shader (zero vendor extensions required):
-//   - Workgroup: 64 threads = 2 rows x 32 lanes (shared reduction in workgroup memory)
-//   - Binding 0: weights (array<u32>, byte-addressable via 16-bit/32-bit helpers)
-//   - Binding 1: act_d   (array<u32>, fp16 activation scales per 32-elem sub-block)
-//   - Binding 2: act_qs  (array<u32>, packed int8 activations, 4 per u32)
-//   - Binding 3: out_buf (array<f32>, [T, ostride])
-//   - Binding 4: cand_ids (array<i32>, subset mode row indices; dummy in dense mode)
-//   - Binding 5 (uniform): Params { w_type, T, r0, r1, K, ostride, mode, n_cand }
+// v2 optimizations:
+//   - 32-byte push constants (zero uniform buffer writes)
+//   - 4 rows/workgroup (128 threads = 4 warps) for 2x SM occupancy & L1 activation reuse
+//   - Vectorized dot(unpack4xI8(a), unpack4xI8(b))
+//   - Vulkan 1.1 subgroupAdd fast path (0 reduction barriers on 32-wide GPUs; portable fallback)
 
 struct Params {
     w_type: u32,
@@ -26,14 +23,15 @@ struct Params {
     n_cand: u32,
 };
 
+var<push_constant> p : Params;
+
 @group(0) @binding(0) var<storage, read>       w_buf    : array<u32>;
 @group(0) @binding(1) var<storage, read>       act_d    : array<u32>;
 @group(0) @binding(2) var<storage, read>       act_qs   : array<u32>;
 @group(0) @binding(3) var<storage, read_write> out_buf  : array<f32>;
 @group(0) @binding(4) var<storage, read>       cand_ids : array<i32>;
-@group(0) @binding(5) var<uniform>             p        : Params;
 
-var<workgroup> s_sum : array<f32, 64>;
+var<workgroup> s_sum : array<f32, 128>;
 
 fn d1_f16(bits: u32) -> f32 {
     return unpack2x16float(bits & 0xFFFFu).x;
@@ -48,18 +46,8 @@ fn ld_u32_align2(half_idx: u32) -> u32 {
     return ld_u16(half_idx) | (ld_u16(half_idx + 1u) << 16u);
 }
 
-fn sext8(x: u32) -> i32 {
-    let b = i32(x & 0xFFu);
-    return (b << 24) >> 24;
-}
-
 fn dp4a_s8(a: u32, b: u32, acc: i32) -> i32 {
-    var s: i32 = acc;
-    s += sext8(a) * sext8(b);
-    s += sext8(a >> 8u) * sext8(b >> 8u);
-    s += sext8(a >> 16u) * sext8(b >> 16u);
-    s += sext8(a >> 24u) * sext8(b >> 24u);
-    return s;
+    return acc + dot(unpack4xI8(a), unpack4xI8(b));
 }
 
 fn trits4_dp4a(ev: u32, od: u32, p3: u32) -> u32 {
@@ -176,13 +164,13 @@ fn dot_ptq1_lane(col: u32, n_blk: u32, ad_base: u32, aq_base: u32, lane: u32) ->
         s3 = dp4a_s8(trits4_dp4a(ev4, od4, 81u), act_qs[qa + 28u], s3);
         s3 = dp4a_s8(trits4_dp4a(ev5, od5, 81u), act_qs[qa + 29u], s3);
 
-        let qh01 = ((w6 & 0xFFFFu) << 16u) | (w6 & 0xFFFFu);
-        let qev  = qh01 & 0x00FF00FFu;
-        let qod  = (qh01 >> 8u) & 0x00FF00FFu;
-        let t01  = trits4_dp4a(qev, qod, 1u);
-        let t11  = trits4_dp4a(qev, qod, 3u);
-        let t21  = trits4_dp4a(qev, qod, 9u);
-        let t31  = trits4_dp4a(qev, qod, 27u);
+        let qh01  = ((w6 & 0xFFFFu) << 16u) | (w6 & 0xFFFFu);
+        let qev   = qh01 & 0x00FF00FFu;
+        let qod   = (qh01 >> 8u) & 0x00FF00FFu;
+        let t01   = trits4_dp4a(qev, qod, 1u);
+        let t11   = trits4_dp4a(qev, qod, 3u);
+        let t21   = trits4_dp4a(qev, qod, 9u);
+        let t31   = trits4_dp4a(qev, qod, 27u);
         let qh_lo = (t01 & 0xFFFFu) | ((t11 & 0xFFFFu) << 16u);
         let qh_hi = (t21 & 0xFFFFu) | ((t31 & 0xFFFFu) << 16u);
         s3 = dp4a_s8(qh_lo, act_qs[qa + 30u], s3);
@@ -244,14 +232,15 @@ fn dot_q8_lane(col: u32, n_q8: u32, ad_base: u32, aq_base: u32, lane: u32) -> f3
     return acc_f;
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn main(
-    @builtin(local_invocation_id)  lid : vec3<u32>,
-    @builtin(workgroup_id)         wid : vec3<u32>,
+    @builtin(local_invocation_id)  lid     : vec3<u32>,
+    @builtin(workgroup_id)         wid     : vec3<u32>,
+    @builtin(subgroup_size)        sg_size : u32,
 ) {
     let lane      = lid.x & 31u;
     let row_in_wg = lid.x >> 5u;
-    let local_col = wid.x * 2u + row_in_wg;
+    let local_col = wid.x * 4u + row_in_wg;
     let tok       = wid.y;
 
     let n_cols = select(p.r1 - p.r0, p.n_cand, p.mode != 0u);
@@ -259,39 +248,41 @@ fn main(
 
     var partial: f32 = 0.0;
     if (is_active) {
-        var col: u32 = p.r0 + local_col;
-        if (p.mode != 0u) {
-            col = u32(cand_ids[local_col]);
-        }
-        let n_blk   = p.K >> 7u;
+        let col     = select(p.r0 + local_col, u32(cand_ids[local_col]), p.mode != 0u);
         let n_q8    = p.K >> 5u;
+        let n_blk   = p.K >> 7u;
         let ad_base = tok * n_q8;
-        let aq_base = tok * n_q8 * 8u;
-
-        if (p.w_type == 142u || p.w_type == 42u) {
-            partial = dot_pq2_lane(col, n_blk, ad_base, aq_base, lane);
-        } else if (p.w_type == 143u) {
+        let aq_base = tok * (p.K >> 2u);
+        if (p.w_type == 143u) {
             partial = dot_ptq1_lane(col, n_blk, ad_base, aq_base, lane);
+        } else if (p.w_type == 142u || p.w_type == 42u) {
+            partial = dot_pq2_lane(col, n_blk, ad_base, aq_base, lane);
+        } else if (p.w_type == 41u) {
+            partial = dot_q1_lane(col, n_blk, ad_base, aq_base, lane);
         } else if (p.w_type == 8u) {
             partial = dot_q8_lane(col, n_q8, ad_base, aq_base, lane);
-        } else {
-            partial = dot_q1_lane(col, n_blk, ad_base, aq_base, lane);
         }
     }
 
-    let base = row_in_wg * 32u;
-    s_sum[base + lane] = partial;
-    workgroupBarrier();
+    var total: f32 = 0.0;
+    if (sg_size == 32u) {
+        total = subgroupAdd(partial);
+    } else {
+        s_sum[lid.x] = partial;
+        workgroupBarrier();
+        let base_idx = row_in_wg * 32u;
+        if (lane < 16u) { s_sum[base_idx + lane] += s_sum[base_idx + lane + 16u]; }
+        workgroupBarrier();
+        if (lane < 8u)  { s_sum[base_idx + lane] += s_sum[base_idx + lane + 8u]; }
+        workgroupBarrier();
+        if (lane < 4u)  { s_sum[base_idx + lane] += s_sum[base_idx + lane + 4u]; }
+        workgroupBarrier();
+        if (lane < 2u)  { s_sum[base_idx + lane] += s_sum[base_idx + lane + 2u]; }
+        workgroupBarrier();
+        total = s_sum[base_idx] + s_sum[base_idx + 1u];
+    }
 
-    if (lane < 16u) { s_sum[base + lane] += s_sum[base + lane + 16u]; }
-    workgroupBarrier();
-    if (lane < 8u)  { s_sum[base + lane] += s_sum[base + lane + 8u]; }
-    workgroupBarrier();
-    if (lane < 4u)  { s_sum[base + lane] += s_sum[base + lane + 4u]; }
-    workgroupBarrier();
-    if (lane < 2u)  { s_sum[base + lane] += s_sum[base + lane + 2u]; }
-    workgroupBarrier();
     if (lane == 0u && is_active) {
-        out_buf[tok * p.ostride + local_col] = s_sum[base] + s_sum[base + 1u];
+        out_buf[tok * p.ostride + local_col] = total;
     }
 }

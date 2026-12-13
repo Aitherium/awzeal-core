@@ -48,12 +48,14 @@ typedef struct {
 } VkBuf;
 
 typedef struct {
-    const void *host_ptr;
-    size_t      bytes;
-    uint32_t    w_type;
-    uint64_t    head_sig;
-    uint64_t    tail_sig;
-    VkBuf       gpu;
+    const void     *host_ptr;
+    size_t          bytes;
+    uint32_t        w_type;
+    uint64_t        head_sig;
+    uint64_t        tail_sig;
+    VkBuf           gpu;
+    VkDescriptorSet ds;
+    uint64_t        ds_gen;
 } VkWSlot;
 
 /* Dynamic Vulkan function pointers */
@@ -89,6 +91,7 @@ typedef VkResult (*PFN_vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBuf
 typedef VkResult (*PFN_vkEndCommandBuffer)(VkCommandBuffer);
 typedef void     (*PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
 typedef void     (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+typedef void     (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void     (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 typedef void     (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
 typedef void     (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
@@ -132,6 +135,7 @@ typedef struct {
     PFN_vkEndCommandBuffer                     EndCommandBuffer;
     PFN_vkCmdBindPipeline                      CmdBindPipeline;
     PFN_vkCmdBindDescriptorSets                CmdBindDescriptorSets;
+    PFN_vkCmdPushConstants                     CmdPushConstants;
     PFN_vkCmdDispatch                          CmdDispatch;
     PFN_vkCmdCopyBuffer                        CmdCopyBuffer;
     PFN_vkCmdPipelineBarrier                   CmdPipelineBarrier;
@@ -161,8 +165,8 @@ typedef struct {
     VkBuf b_act_qs;
     VkBuf b_out;
     VkBuf b_cand;
-    VkBuf b_params;
     VkBuf b_stage;
+    uint64_t buf_gen;
 
     VkWSlot  wcache[VK_WCACHE_SLOTS];
     uint32_t wcache_n;
@@ -231,7 +235,9 @@ static int vkbuf_create(AwzealVkCtx *c, VkBuf *b, size_t size, VkFlags usage, in
     int mt = -1;
     if (host_map) {
         VkFlags req_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VkFlags pref_flags = want_device_local ? (req_flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : req_flags;
+        VkFlags pref_flags = (want_device_local == 2)
+            ? (req_flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+            : (want_device_local ? (req_flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : req_flags);
         mt = find_mem_type(c, req.memoryTypeBits, req_flags, pref_flags);
     } else {
         mt = find_mem_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -275,7 +281,9 @@ static int vkbuf_create(AwzealVkCtx *c, VkBuf *b, size_t size, VkFlags usage, in
 static int ensure_host_buf(AwzealVkCtx *c, VkBuf *b, size_t need, VkFlags usage, int want_dl) {
     if (b->buf && b->size >= need) return 0;
     vkbuf_destroy(c, b);
-    return vkbuf_create(c, b, need, usage, 1, want_dl);
+    int rc = vkbuf_create(c, b, need, usage, 1, want_dl);
+    if (rc == 0) c->buf_gen++;
+    return rc;
 }
 
 static int upload_via_staging(AwzealVkCtx *c, VkBuffer dst, const void *src, size_t bytes) {
@@ -351,6 +359,19 @@ static VkWSlot *wcache_lookup_or_upload(AwzealVkCtx *c, const void *w_data, size
     slot->w_type = w_type;
     slot->head_sig = head_sig;
     slot->tail_sig = tail_sig;
+    slot->ds = VK_NULL_HANDLE;
+    slot->ds_gen = 0;
+    {
+        VkDescriptorSetAllocateInfo dsai;
+        memset(&dsai, 0, sizeof(dsai));
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = c->ds_pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &c->ds_layout;
+        if (c->AllocateDescriptorSets(c->dev, &dsai, &slot->ds) != VK_SUCCESS) {
+            slot->ds = c->ds;
+        }
+    }
     c->wcache_n++;
     c->stat_uploads++;
     c->stat_upload_bytes += bytes;
@@ -358,31 +379,31 @@ static VkWSlot *wcache_lookup_or_upload(AwzealVkCtx *c, const void *w_data, size
 }
 
 static int dispatch_shader(
-    AwzealVkCtx *c, VkBuffer w_buf, size_t w_bytes,
-    size_t ad_b, size_t aq_b, size_t out_b, size_t cand_b,
+    AwzealVkCtx *c, VkWSlot *slot,
     const VkMatmulParams *params, uint32_t wg_x, uint32_t wg_y
 ) {
-    memcpy(c->b_params.mapped, params, sizeof(*params));
+    VkDescriptorSet ds = slot->ds ? slot->ds : c->ds;
+    if (slot->ds == c->ds || slot->ds_gen != c->buf_gen) {
+        VkDescriptorBufferInfo bi[5];
+        bi[0].buffer = slot->gpu.buf;  bi[0].offset = 0; bi[0].range = VK_WHOLE_SIZE;
+        bi[1].buffer = c->b_act_d.buf; bi[1].offset = 0; bi[1].range = VK_WHOLE_SIZE;
+        bi[2].buffer = c->b_act_qs.buf;bi[2].offset = 0; bi[2].range = VK_WHOLE_SIZE;
+        bi[3].buffer = c->b_out.buf;   bi[3].offset = 0; bi[3].range = VK_WHOLE_SIZE;
+        bi[4].buffer = c->b_cand.buf;  bi[4].offset = 0; bi[4].range = VK_WHOLE_SIZE;
 
-    VkDescriptorBufferInfo bi[6];
-    bi[0].buffer = w_buf;            bi[0].offset = 0; bi[0].range = (VkDeviceSize)w_bytes;
-    bi[1].buffer = c->b_act_d.buf;   bi[1].offset = 0; bi[1].range = (VkDeviceSize)ad_b;
-    bi[2].buffer = c->b_act_qs.buf;  bi[2].offset = 0; bi[2].range = (VkDeviceSize)aq_b;
-    bi[3].buffer = c->b_out.buf;     bi[3].offset = 0; bi[3].range = (VkDeviceSize)out_b;
-    bi[4].buffer = c->b_cand.buf;    bi[4].offset = 0; bi[4].range = (VkDeviceSize)cand_b;
-    bi[5].buffer = c->b_params.buf;  bi[5].offset = 0; bi[5].range = sizeof(*params);
-
-    VkWriteDescriptorSet writes[6];
-    memset(writes, 0, sizeof(writes));
-    for (uint32_t i = 0; i < 6; i++) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = c->ds;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = (i == 5) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].pBufferInfo = &bi[i];
+        VkWriteDescriptorSet writes[5];
+        memset(writes, 0, sizeof(writes));
+        for (uint32_t i = 0; i < 5; i++) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = ds;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &bi[i];
+        }
+        c->UpdateDescriptorSets(c->dev, 5, writes, 0, NULL);
+        slot->ds_gen = c->buf_gen;
     }
-    c->UpdateDescriptorSets(c->dev, 6, writes, 0, NULL);
 
     c->ResetCommandBuffer(c->cmd, 0);
     VkCommandBufferBeginInfo cbi;
@@ -395,12 +416,13 @@ static int dispatch_shader(
     memset(&mb_in, 0, sizeof(mb_in));
     mb_in.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb_in.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    mb_in.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    mb_in.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           0, 1, &mb_in, 0, NULL, 0, NULL);
 
     c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
-    c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_layout, 0, 1, &c->ds, 0, NULL);
+    c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_layout, 0, 1, &ds, 0, NULL);
+    c->CmdPushConstants(c->cmd, c->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*params), params);
     c->CmdDispatch(c->cmd, wg_x, wg_y, 1);
 
     VkMemoryBarrier mb_out;
@@ -459,16 +481,16 @@ static int vk_matmul_submit(
 
     if (ensure_host_buf(c, &c->b_act_d,  ad_b,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
     if (ensure_host_buf(c, &c->b_act_qs, aq_b,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
-    if (ensure_host_buf(c, &c->b_out,    out_b, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -3;
-    if (ensure_host_buf(c, &c->b_cand,   16u,   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -3;
+    if (ensure_host_buf(c, &c->b_out,    out_b, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2) != 0) return -3;
+    if (ensure_host_buf(c, &c->b_cand,   16u,   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
 
     memcpy(c->b_act_d.mapped, act_d, ad_b);
     memcpy(c->b_act_qs.mapped, act_qs, aq_b);
 
     VkMatmulParams p = { w_type, T, r0, r1, K, (uint32_t)n_cols, 0u, 0u };
-    uint32_t wg_x = (uint32_t)((n_cols + 1u) >> 1);
+    uint32_t wg_x = (uint32_t)((n_cols + 3u) >> 2);
     c->pending_t0_ns = mono_ns();
-    if (dispatch_shader(c, slot->gpu.buf, slot->gpu.size, ad_b, aq_b, out_b, 16u, &p, wg_x, T) != 0) {
+    if (dispatch_shader(c, slot, &p, wg_x, T) != 0) {
         return -4;
     }
 
@@ -522,7 +544,7 @@ static int vk_matmul_subset(
 
     if (ensure_host_buf(c, &c->b_act_d,  ad_b,   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
     if (ensure_host_buf(c, &c->b_act_qs, aq_b,   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
-    if (ensure_host_buf(c, &c->b_out,    out_b,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -3;
+    if (ensure_host_buf(c, &c->b_out,    out_b,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2) != 0) return -3;
     if (ensure_host_buf(c, &c->b_cand,   cand_b, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -3;
 
     memcpy(c->b_act_d.mapped, act_d, ad_b);
@@ -530,8 +552,8 @@ static int vk_matmul_subset(
     memcpy(c->b_cand.mapped, cand_ids, cand_b);
 
     VkMatmulParams p = { w_type, 1u, 0u, M, K, n_cand, 1u, n_cand };
-    uint32_t wg_x = (n_cand + 1u) >> 1;
-    if (dispatch_shader(c, slot->gpu.buf, slot->gpu.size, ad_b, aq_b, out_b, cand_b, &p, wg_x, 1u) != 0) {
+    uint32_t wg_x = (n_cand + 3u) >> 2;
+    if (dispatch_shader(c, slot, &p, wg_x, 1u) != 0) {
         return -4;
     }
     if (c->WaitForFences(c->dev, 1, &c->fence, 1, 60000000000ULL) != VK_SUCCESS) return -5;
@@ -599,6 +621,7 @@ static int init_vulkan_context(AwzealVkCtx *c) {
     LOAD_VK(c->instance, EndCommandBuffer);
     LOAD_VK(c->instance, CmdBindPipeline);
     LOAD_VK(c->instance, CmdBindDescriptorSets);
+    LOAD_VK(c->instance, CmdPushConstants);
     LOAD_VK(c->instance, CmdDispatch);
     LOAD_VK(c->instance, CmdCopyBuffer);
     LOAD_VK(c->instance, CmdPipelineBarrier);
@@ -667,26 +690,29 @@ static int init_vulkan_context(AwzealVkCtx *c) {
     if (c->CreateDevice(c->phys, &dci, NULL, &c->dev) != VK_SUCCESS) return -8;
     c->GetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
 
-    VkDescriptorSetLayoutBinding bindings[6];
+    VkDescriptorSetLayoutBinding bindings[5];
     memset(bindings, 0, sizeof(bindings));
-    for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < 5; i++) {
         bindings[i].binding = i;
-        bindings[i].descriptorType = (i == 5) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dslci;
     memset(&dslci, 0, sizeof(dslci));
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 6;
+    dslci.bindingCount = 5;
     dslci.pBindings = bindings;
     if (c->CreateDescriptorSetLayout(c->dev, &dslci, NULL, &c->ds_layout) != VK_SUCCESS) return -9;
 
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkMatmulParams) };
     VkPipelineLayoutCreateInfo plci;
     memset(&plci, 0, sizeof(plci));
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &c->ds_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
     if (c->CreatePipelineLayout(c->dev, &plci, NULL, &c->pipe_layout) != VK_SUCCESS) return -11;
 
     VkShaderModuleCreateInfo smci;
@@ -709,15 +735,14 @@ static int init_vulkan_context(AwzealVkCtx *c) {
     c->DestroyShaderModule(c->dev, sm, NULL);
     if (pr != VK_SUCCESS) return -13;
 
-    VkDescriptorPoolSize sizes[2] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
+    VkDescriptorPoolSize sizes[1] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (VK_WCACHE_SLOTS + 4u) * 5u },
     };
     VkDescriptorPoolCreateInfo dpci;
     memset(&dpci, 0, sizeof(dpci));
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 2;
-    dpci.poolSizeCount = 2;
+    dpci.maxSets = VK_WCACHE_SLOTS + 4u;
+    dpci.poolSizeCount = 1;
     dpci.pPoolSizes = sizes;
     if (c->CreateDescriptorPool(c->dev, &dpci, NULL, &c->ds_pool) != VK_SUCCESS) return -14;
 
@@ -748,10 +773,7 @@ static int init_vulkan_context(AwzealVkCtx *c) {
     memset(&fci, 0, sizeof(fci));
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (c->CreateFence(c->dev, &fci, NULL, &c->fence) != VK_SUCCESS) return -18;
-
-    if (ensure_host_buf(c, &c->b_params, sizeof(VkMatmulParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1) != 0) {
-        return -19;
-    }
+    c->buf_gen = 1;
 
     fprintf(stderr, "[awzeal-vulkan] initialized device=\"%s\" type=%u qfam=%u\n",
             c->device_name, c->device_type, c->qfam);

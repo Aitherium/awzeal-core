@@ -373,8 +373,27 @@ static int run_format_case(const char *label, uint32_t w_type, int n_exp, int H,
     }
     double ms_per_layer = (now_ms() - t0) / (double)bench_iters;
 
-    printf("[%-14s] E=%3d H=%4d I=%3d k=%2d | max_abs=%.2e rel_l2=%.2e | batch=1 %.3f ms/layer (40L=%.1f ms)\n",
-           label, n_exp, H, inter, top_k, max_abs, rel_l2, ms_per_layer, ms_per_layer * 40.0);
+    /* 40-layer single-submit Vulkan Command-Buffer Graph benchmark (CUDA Graph equivalent!) */
+    const void *wg_arr[1]  = { wg };
+    const void *wu_arr[1]  = { wu };
+    const void *wd_arr[1]  = { wd };
+    const void *wsg_arr[1] = { wsh_g };
+    const void *wsu_arr[1] = { wsh_u };
+    const void *wsd_arr[1] = { wsh_d };
+    double t1 = now_ms();
+    int g_iters = 5;
+    for (int it = 0; it < g_iters; it++) {
+        if (awzeal_vk_moe_forward_graph(x, 1, H, inter, n_exp, top_k, w_type,
+                topk_ids, topk_w, wg_arr, wu_arr, wd_arr,
+                AWZEAL_VK_TYPE_Q8_0, inter, &sh_scale, wsg_arr, wsu_arr, wsd_arr,
+                1, 40, y_vk) != 0) {
+            return -1;
+        }
+    }
+    double graph40_ms = (now_ms() - t1) / (double)g_iters;
+
+    printf("[%-14s] E=%3d H=%4d I=%3d k=%2d | max_abs=%.2e rel_l2=%.2e | 1L=%.3f ms | 40L-Graph=%.2f ms (%.3f ms/L)\n",
+           label, n_exp, H, inter, top_k, max_abs, rel_l2, ms_per_layer, graph40_ms, graph40_ms / 40.0);
 
     free(x); free(wr); free(ws); free(y_vk); free(y_cpu);
     free(wg); free(wu); free(wd); free(wsh_g); free(wsh_u); free(wsh_d);

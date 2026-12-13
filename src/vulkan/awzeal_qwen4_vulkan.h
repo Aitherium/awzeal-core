@@ -86,6 +86,36 @@ int awzeal_vk_moe_forward_with_shared(
     float         *y_out
 );
 
+/* Multi-layer Vulkan Command-Buffer Graph (Vulkan equivalent of CUDA Graphs):
+ * Records `n_layers` full MoE layers (each = routed + shared expert + GPU Q8 quant)
+ * into ONE VkCommandBuffer and submits ONCE with a single fence wait.
+ * `layer_idx % n_weight_sets` selects from the weight set array (pass n_weight_sets=n_layers
+ * for distinct layers, or n_weight_sets=1 to benchmark a 40-layer chained GPU graph).
+ */
+int awzeal_vk_moe_forward_graph(
+    const float   *x,
+    int            B,
+    int            H,
+    int            inter,
+    int            n_exp,
+    int            top_k,
+    uint32_t       exp_w_type,
+    const int32_t *topk_ids,
+    const float   *topk_w,
+    const void *const *w_gate_layers,
+    const void *const *w_up_layers,
+    const void *const *w_down_layers,
+    uint32_t       sh_w_type,
+    int            sh_inter,
+    const float   *sh_gate_scale,
+    const void *const *w_sh_gate_layers,
+    const void *const *w_sh_up_layers,
+    const void *const *w_sh_down_layers,
+    int            n_weight_sets,
+    int            n_layers,
+    float         *y_out
+);
+
 /* Telemetry counters (cache hits/misses, dispatches, uploaded bytes). */
 void awzeal_vk_moe_stats(uint64_t *dispatches, uint64_t *cache_hits, uint64_t *cache_misses, uint64_t *uploaded_bytes);
 

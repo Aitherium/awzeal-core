@@ -1,39 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
-// awzeal-core Vulkan 1.1+ Compute MoE kernel for AitherZeal-35B / Qwen4-35B-A3B:
-//   - op = 0: Fused expert Gate+Up+SwiGLU -> mid_out[(b * top_k + slot) * M + row]
-//             Reads quantized Q8 activation once per row for BOTH gate (w_a) and up (w_b).
-//   - op = 1: Fused weighted Down-Projection + accumulate -> out[b * M + row]
-//             Sums top_k experts in registers (w_a = W_down), scaled by topk_w[b, slot].
-//             When (flags & 1u) != 0u, accumulates (+=) into existing out_buf.
-//   - Weight formats (identical to bonsai.c & awzeal_qwen4_v2.cu):
-//       TYPE_Q8_0   = 8   (34 B / 32 weights:  f16 d + 32 int8)
-//       TYPE_PQ2_0  = 142 (34 B / 128 weights: f16 d + 32 B 2-bit packed ternary)
-//       TYPE_PTQ1_0 = 143 (28 B / 128 weights: 6*u32 + u16 packed base-3 trits + f16 d)
-//
-// Universal Vulkan 1.1+ compute shader (zero vendor extensions required).
+// awzeal-core Vulkan 1.1+ Compute MoE kernel (v2) for AitherZeal-35B / Qwen4-35B-A3B:
+//   - op = 0: Fused expert Gate+Up+SwiGLU -> out_buf[(b * top_k + slot) * M + row]
+//   - op = 1: Fused weighted Down-Projection + accumulate -> out_buf[b * M + row]
+//   - op = 2: GPU Q8_0 activation quantizer: src_f32[M, K] -> act_d[M, K/32] + act_qs[M, K/4]
+//   - Uses 32-byte Vulkan push constants, 4 rows/workgroup (128 threads), vectorized
+//     dot(unpack4xI8(a), unpack4xI8(b)), and Vulkan 1.1 subgroupAdd/subgroupMax fast paths
+//     (zero reduction barriers on 32-wide NVIDIA/AMD/Apple; portable fallback on llvmpipe).
+//   - Supports PTQ1_0 (143), PQ2_0 (142), and Q8_0 (8).
 
 struct MoeParams {
-    op     : u32,   // 0 = fused gate+up+silu, 1 = fused weighted down+accum
+    op     : u32,   // 0 = gate+up+silu, 1 = weighted down+accum, 2 = quant_act_q8
     w_type : u32,   // 8 = Q8_0, 142 = PQ2_0, 143 = PTQ1_0
     B      : u32,   // batch tokens
-    top_k  : u32,   // active experts per token (1..=16)
-    M      : u32,   // output rows (inter for op=0, H for op=1)
-    K      : u32,   // input cols  (H for op=0, inter for op=1)
+    top_k  : u32,   // active experts per token (1..=32)
+    M      : u32,   // rows (inter for op=0, H for op=1, n_rows for op=2)
+    K      : u32,   // cols (H for op=0, inter for op=1, K for op=2)
     flags  : u32,   // bit 0: accumulate (+=) on op=1
     _pad   : u32,
 };
 
+var<push_constant> p : MoeParams;
+
 @group(0) @binding(0) var<storage, read>       w_a      : array<u32>;
 @group(0) @binding(1) var<storage, read>       w_b      : array<u32>;
-@group(0) @binding(2) var<storage, read>       act_d    : array<u32>;
-@group(0) @binding(3) var<storage, read>       act_qs   : array<u32>;
+@group(0) @binding(2) var<storage, read_write> act_d    : array<u32>;
+@group(0) @binding(3) var<storage, read_write> act_qs   : array<u32>;
 @group(0) @binding(4) var<storage, read>       topk_ids : array<i32>;
 @group(0) @binding(5) var<storage, read>       topk_w   : array<f32>;
-@group(0) @binding(6) var<storage, read_write> out_buf  : array<f32>;
-@group(0) @binding(7) var<uniform>             p        : MoeParams;
+@group(0) @binding(6) var<storage, read>       src_f32  : array<f32>;
+@group(0) @binding(7) var<storage, read_write> out_buf  : array<f32>;
 
-var<workgroup> s_a : array<f32, 64>;
-var<workgroup> s_b : array<f32, 64>;
+var<workgroup> s_a : array<f32, 128>;
+var<workgroup> s_b : array<f32, 128>;
+var<workgroup> s_q : array<u32, 128>;
 
 fn d1_f16(bits: u32) -> f32 {
     return unpack2x16float(bits & 0xFFFFu).x;
@@ -57,18 +56,8 @@ fn ld_u32_b(half_idx: u32) -> u32 {
     return ld_u16_b(half_idx) | (ld_u16_b(half_idx + 1u) << 16u);
 }
 
-fn sext8(x: u32) -> i32 {
-    let b = i32(x & 0xFFu);
-    return (b << 24) >> 24;
-}
-
 fn dp4a_s8(a: u32, b: u32, acc: i32) -> i32 {
-    var s: i32 = acc;
-    s += sext8(a) * sext8(b);
-    s += sext8(a >> 8u) * sext8(b >> 8u);
-    s += sext8(a >> 16u) * sext8(b >> 16u);
-    s += sext8(a >> 24u) * sext8(b >> 24u);
-    return s;
+    return acc + dot(unpack4xI8(a), unpack4xI8(b));
 }
 
 fn trits4_dp4a(ev: u32, od: u32, p3: u32) -> u32 {
@@ -283,17 +272,69 @@ fn dot_q8_b(row_global: u32, n_q8: u32, ad_base: u32, aq_base: u32, lane: u32) -
     return acc_f;
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn main(
-    @builtin(local_invocation_id)  lid : vec3<u32>,
-    @builtin(workgroup_id)         wid : vec3<u32>,
+    @builtin(local_invocation_id)  lid     : vec3<u32>,
+    @builtin(workgroup_id)         wid     : vec3<u32>,
+    @builtin(subgroup_size)        sg_size : u32,
 ) {
     let lane      = lid.x & 31u;
     let row_in_wg = lid.x >> 5u;
-    let row       = wid.x * 2u + row_in_wg;
-    let slot      = wid.y;
-    let b         = wid.z;
+    let base_idx  = row_in_wg * 32u;
 
+    // ── op = 2: GPU Q8_0 activation quantization (4 blocks of 32 per workgroup) ──
+    if (p.op == 2u) {
+        let blk   = wid.x * 4u + row_in_wg;
+        let row   = wid.y;
+        let n_blk = p.K >> 5u;
+        let live  = (blk < n_blk) && (row < p.M);
+        let v     = select(0.0, src_f32[row * p.K + blk * 32u + lane], live);
+
+        var amax: f32 = abs(v);
+        if (sg_size == 32u) {
+            amax = subgroupMax(amax);
+        } else {
+            s_a[lid.x] = amax;
+            workgroupBarrier();
+            if (lane < 16u) { s_a[base_idx + lane] = max(s_a[base_idx + lane], s_a[base_idx + lane + 16u]); }
+            workgroupBarrier();
+            if (lane < 8u)  { s_a[base_idx + lane] = max(s_a[base_idx + lane], s_a[base_idx + lane + 8u]); }
+            workgroupBarrier();
+            if (lane < 4u)  { s_a[base_idx + lane] = max(s_a[base_idx + lane], s_a[base_idx + lane + 4u]); }
+            workgroupBarrier();
+            if (lane < 2u)  { s_a[base_idx + lane] = max(s_a[base_idx + lane], s_a[base_idx + lane + 2u]); }
+            workgroupBarrier();
+            if (lane == 0u) { s_a[base_idx] = max(s_a[base_idx], s_a[base_idx + 1u]); }
+            workgroupBarrier();
+            amax = s_a[base_idx];
+        }
+
+        let d   = amax / 127.0;
+        let inv = select(0.0, 127.0 / amax, amax > 0.0);
+        let q   = i32(clamp(round(v * inv), -127.0, 127.0));
+        s_q[lid.x] = u32(q) & 0xFFu;
+        workgroupBarrier();
+
+        if (live) {
+            if (lane == 0u) {
+                act_d[row * n_blk + blk] = pack2x16float(vec2<f32>(d, 0.0)) & 0xFFFFu;
+            }
+            if (lane < 8u) {
+                let b0 = s_q[base_idx + lane * 4u + 0u];
+                let b1 = s_q[base_idx + lane * 4u + 1u];
+                let b2 = s_q[base_idx + lane * 4u + 2u];
+                let b3 = s_q[base_idx + lane * 4u + 3u];
+                act_qs[row * (p.K >> 2u) + blk * 8u + lane] =
+                    b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+        }
+        return;
+    }
+
+    // ── op = 0 (Gate+Up+SwiGLU) & op = 1 (Weighted Down+Accum): 4 rows/workgroup ──
+    let row   = wid.x * 4u + row_in_wg;
+    let slot  = wid.y;
+    let b     = wid.z;
     let n_q8  = p.K >> 5u;
     let n_blk = p.K >> 7u;
 
@@ -301,7 +342,6 @@ fn main(
     var val_b: f32 = 0.0;
 
     if (p.op == 0u) {
-        // Fused Gate + Up + SwiGLU for (b, slot, row)
         if ((row < p.M) && (slot < p.top_k) && (b < p.B)) {
             let eid        = u32(topk_ids[b * p.top_k + slot]);
             let row_global = eid * p.M + row;
@@ -319,7 +359,6 @@ fn main(
             }
         }
     } else {
-        // Fused Weighted Down-Projection + Accumulate across all top_k slots for (b, row)
         if ((row < p.M) && (b < p.B)) {
             for (var k: u32 = 0u; k < p.top_k; k += 1u) {
                 let idx        = b * p.top_k + k;
@@ -341,38 +380,45 @@ fn main(
         }
     }
 
-    s_a[lid.x] = val_a;
-    s_b[lid.x] = val_b;
-    workgroupBarrier();
-
-    let base_idx = row_in_wg * 32u;
-    if (lane < 16u) {
-        s_a[base_idx + lane] += s_a[base_idx + lane + 16u];
-        s_b[base_idx + lane] += s_b[base_idx + lane + 16u];
+    var sum_a: f32 = 0.0;
+    var sum_b: f32 = 0.0;
+    if (sg_size == 32u) {
+        sum_a = subgroupAdd(val_a);
+        if (p.op == 0u) {
+            sum_b = subgroupAdd(val_b);
+        }
+    } else {
+        s_a[lid.x] = val_a;
+        s_b[lid.x] = val_b;
+        workgroupBarrier();
+        if (lane < 16u) {
+            s_a[base_idx + lane] += s_a[base_idx + lane + 16u];
+            s_b[base_idx + lane] += s_b[base_idx + lane + 16u];
+        }
+        workgroupBarrier();
+        if (lane < 8u) {
+            s_a[base_idx + lane] += s_a[base_idx + lane + 8u];
+            s_b[base_idx + lane] += s_b[base_idx + lane + 8u];
+        }
+        workgroupBarrier();
+        if (lane < 4u) {
+            s_a[base_idx + lane] += s_a[base_idx + lane + 4u];
+            s_b[base_idx + lane] += s_b[base_idx + lane + 4u];
+        }
+        workgroupBarrier();
+        if (lane < 2u) {
+            s_a[base_idx + lane] += s_a[base_idx + lane + 2u];
+            s_b[base_idx + lane] += s_b[base_idx + lane + 2u];
+        }
+        workgroupBarrier();
+        sum_a = s_a[base_idx] + s_a[base_idx + 1u];
+        sum_b = s_b[base_idx] + s_b[base_idx + 1u];
     }
-    workgroupBarrier();
-    if (lane < 8u) {
-        s_a[base_idx + lane] += s_a[base_idx + lane + 8u];
-        s_b[base_idx + lane] += s_b[base_idx + lane + 8u];
-    }
-    workgroupBarrier();
-    if (lane < 4u) {
-        s_a[base_idx + lane] += s_a[base_idx + lane + 4u];
-        s_b[base_idx + lane] += s_b[base_idx + lane + 4u];
-    }
-    workgroupBarrier();
-    if (lane < 2u) {
-        s_a[base_idx + lane] += s_a[base_idx + lane + 2u];
-        s_b[base_idx + lane] += s_b[base_idx + lane + 2u];
-    }
-    workgroupBarrier();
 
     if (lane == 0u) {
-        let sum_a = s_a[base_idx] + s_a[base_idx + 1u];
         if (p.op == 0u) {
             if ((row < p.M) && (slot < p.top_k) && (b < p.B)) {
-                let sum_b = s_b[base_idx] + s_b[base_idx + 1u];
-                let silu  = sum_a / (1.0 + exp(-sum_a));
+                let silu = sum_a / (1.0 + exp(-sum_a));
                 out_buf[(b * p.top_k + slot) * p.M + row] = silu * sum_b;
             }
         } else {

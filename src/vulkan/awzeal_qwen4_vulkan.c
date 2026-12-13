@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial
- * awzeal_qwen4_vulkan.c -- Zero-SDK pure-C Vulkan 1.1+ MoE Compute backend for AitherZeal-35B.
+ * awzeal_qwen4_vulkan.c -- Zero-SDK pure-C Vulkan 1.1+ MoE Compute backend (v2) for AitherZeal-35B.
  *
- * - Dynamically loads libvulkan.so.1 via dlopen(); compiles with plain gcc and zero Vulkan SDK.
- * - Executes fused Gate+Up+SwiGLU (op=0) and fused Weighted Down-Projection (op=1) across
- *   PTQ1_0 (143), PQ2_0 (142), and Q8_0 (8) expert tensors with persistent GPU caching.
- * - Includes exact EMNLP 2026 Eq. 4 top-k softmax router (supports k=4, k=8, k=16 rescaling).
- * - Explicit Vulkan pipeline memory barriers ensure strict L2 coherency on ARM64 unified memory
- *   (NVIDIA GB10 / Apple Silicon) as well as discrete AMD RDNA, Intel Arc, and Mesa Lavapipe.
+ * v2 architecture (closes the Vulkan vs CUDA launch/sync gap):
+ * - GPU-side Q8_0 activation quantization (op=2): zero CPU quantize, zero host bounce for h_mid.
+ * - Single-submit command buffer per MoE layer (1 vkQueueSubmit + 1 fence for all 7 stages:
+ *   quant(x) -> routed gate+up+SwiGLU -> quant(mid_r) -> routed down -> shared gate+up+SwiGLU
+ *   -> quant(mid_s) -> shared down+accum).
+ * - Multi-layer Vulkan Command-Buffer Graph (`awzeal_vk_moe_forward_graph`): chains N (e.g. 40)
+ *   full MoE layers into ONE VkCommandBuffer + ONE vkQueueSubmit (Vulkan's CUDA Graph equivalent).
+ * - 32-byte push constants (zero uniform buffer writes), 4 rows/workgroup (128 threads),
+ *   vectorized dot(unpack4xI8), Vulkan 1.1 subgroupAdd/subgroupMax, and HOST_CACHED readback.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -29,6 +32,7 @@
 
 #define VK_MOE_CACHE_SLOTS 512
 #define VK_MOE_TOPK_MAX    32
+#define VK_MOE_MAX_DSETS   256
 
 typedef struct {
     uint32_t op;
@@ -91,6 +95,7 @@ typedef VkResult (*PFN_vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBuf
 typedef VkResult (*PFN_vkEndCommandBuffer)(VkCommandBuffer);
 typedef void     (*PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
 typedef void     (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+typedef void     (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void     (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 typedef void     (*PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
 typedef void     (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
@@ -134,6 +139,7 @@ typedef struct {
     PFN_vkEndCommandBuffer                       EndCommandBuffer;
     PFN_vkCmdBindPipeline                        CmdBindPipeline;
     PFN_vkCmdBindDescriptorSets                  CmdBindDescriptorSets;
+    PFN_vkCmdPushConstants                       CmdPushConstants;
     PFN_vkCmdDispatch                            CmdDispatch;
     PFN_vkCmdCopyBuffer                          CmdCopyBuffer;
     PFN_vkCmdPipelineBarrier                     CmdPipelineBarrier;
@@ -157,19 +163,28 @@ typedef struct {
     VkPipelineLayout                 pipe_layout;
     VkPipeline                       pipeline;
     VkDescriptorPool                 ds_pool;
-    VkDescriptorSet                  dset;
+    VkDescriptorSet                  dsets[VK_MOE_MAX_DSETS];
 
-    VkBuf b_act_d;
-    VkBuf b_act_qs;
+    /* Host-visible I/O buffers (small: 8 KiB each for batch=1) */
+    VkBuf b_x_in;
+    VkBuf b_y_out;
     VkBuf b_ids;
     VkBuf b_wts;
-    VkBuf b_out;
-    VkBuf b_params;
+    VkBuf b_sh_ids;
+    VkBuf b_sh_wts;
+
+    /* Pure DEVICE_LOCAL VRAM intermediates (zero host round-trips!) */
+    VkBuf b_act_d;
+    VkBuf b_act_qs;
+    VkBuf b_mid_r;
+    VkBuf b_mid_d;
+    VkBuf b_mid_qs;
+    VkBuf b_mid_s;
+    VkBuf b_sh_d;
+    VkBuf b_sh_qs;
+
     VkBuf b_stage;
     VkBuf b_dummy;
-
-    float   *h_mid;
-    size_t   h_mid_cap;
 
     VkWSlot  wcache[VK_MOE_CACHE_SLOTS];
     uint32_t wcache_n;
@@ -181,55 +196,6 @@ typedef struct {
 } VkMoeCtx;
 
 static VkMoeCtx g_vk;
-
-/* ── IEEE-754 float32 <-> float16 helpers (exact round-to-nearest-even) ── */
-
-static inline uint16_t f32_to_f16_bits(float f) {
-    uint32_t x;
-    memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;
-        mant = (mant | 0x00800000u) >> (1 - exp);
-        return (uint16_t)(sign | ((mant + 0x00001000u) >> 13));
-    }
-    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x00001000u) >> 13));
-}
-
-/* Quantize [rows, K] f32 activations into per-32 fp16 scales (u32 array) + packed int8 (u32 array). */
-static void quantize_act_q8_vk(
-    const float *x, int rows, int K, uint32_t *out_d, uint32_t *out_qs
-) {
-    int n_q8 = K >> 5;
-    int q_u32_stride = K >> 2;
-    for (int r = 0; r < rows; r++) {
-        const float *xr = x + (size_t)r * (size_t)K;
-        uint32_t    *dr = out_d  + (size_t)r * (size_t)n_q8;
-        uint32_t    *qr = out_qs + (size_t)r * (size_t)q_u32_stride;
-        for (int b = 0; b < n_q8; b++) {
-            const float *xb = xr + (size_t)b * 32u;
-            float amax = 0.0f;
-            for (int i = 0; i < 32; i++) {
-                float a = fabsf(xb[i]);
-                if (a > amax) amax = a;
-            }
-            float d = amax / 127.0f;
-            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            dr[b] = (uint32_t)f32_to_f16_bits(d);
-            uint8_t qbytes[32];
-            for (int i = 0; i < 32; i++) {
-                int q = (int)lrintf(xb[i] * inv);
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                qbytes[i] = (uint8_t)(int8_t)q;
-            }
-            memcpy(qr + (size_t)b * 8u, qbytes, 32);
-        }
-    }
-}
 
 /* ── Vulkan memory & buffer helpers ── */
 
@@ -251,7 +217,8 @@ static void vk_buf_free(VkBuf *b) {
     memset(b, 0, sizeof(*b));
 }
 
-static int vk_buf_alloc(VkBuf *b, size_t size, VkFlags usage, int host_visible, int prefer_device_local) {
+/* host_mode: 0 = DEVICE_LOCAL only, 1 = HOST_VISIBLE|COHERENT (prefer DEVICE_LOCAL), 2 = HOST_VISIBLE|COHERENT|CACHED (readback) */
+static int vk_buf_alloc(VkBuf *b, size_t size, VkFlags usage, int host_mode) {
     if (size < 64) size = 64;
     size = (size + 255u) & ~(size_t)255u;
 
@@ -269,12 +236,17 @@ static int vk_buf_alloc(VkBuf *b, size_t size, VkFlags usage, int host_visible, 
 
     int mt = -1;
     int is_dev = 0;
-    if (host_visible) {
-        if (prefer_device_local) {
+    if (host_mode == 2) {
+        mt = find_mem_type(req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt < 0) {
             mt = find_mem_type(req.memoryTypeBits,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (mt >= 0) is_dev = 1;
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         }
+    } else if (host_mode == 1) {
+        mt = find_mem_type(req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mt >= 0) is_dev = 1;
         if (mt < 0) {
             mt = find_mem_type(req.memoryTypeBits,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -308,7 +280,7 @@ static int vk_buf_alloc(VkBuf *b, size_t size, VkFlags usage, int host_visible, 
         vk_buf_free(b);
         return -1;
     }
-    if (host_visible) {
+    if (host_mode != 0) {
         if (g_vk.MapMemory(g_vk.device, b->mem, 0, (VkDeviceSize)size, 0, &b->mapped) != VK_SUCCESS) {
             vk_buf_free(b);
             return -1;
@@ -319,10 +291,10 @@ static int vk_buf_alloc(VkBuf *b, size_t size, VkFlags usage, int host_visible, 
     return 0;
 }
 
-static int vk_ensure_buf(VkBuf *b, size_t need, VkFlags usage, int host_visible, int prefer_dev) {
+static int vk_ensure_buf(VkBuf *b, size_t need, VkFlags usage, int host_mode) {
     if (b->buf && b->size >= need) return 0;
     vk_buf_free(b);
-    return vk_buf_alloc(b, need, usage, host_visible, prefer_dev);
+    return vk_buf_alloc(b, need, usage, host_mode);
 }
 
 static int vk_submit_and_wait(void) {
@@ -340,9 +312,8 @@ static int vk_submit_and_wait(void) {
 static int vk_upload_weight_buf(VkBuf *dst, const void *src, size_t bytes) {
     if (vk_buf_alloc(dst, bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            1, 1) == 0 && dst->device_local && dst->mapped) {
+            1) == 0 && dst->device_local && dst->mapped) {
         memcpy(dst->mapped, src, bytes);
-        /* Flush host write visibility to compute shaders on ARM64 unified memory */
         g_vk.ResetCommandBuffer(g_vk.cmd_buf, 0);
         VkCommandBufferBeginInfo bi;
         memset(&bi, 0, sizeof(bi));
@@ -365,8 +336,8 @@ static int vk_upload_weight_buf(VkBuf *dst, const void *src, size_t bytes) {
     vk_buf_free(dst);
     if (vk_buf_alloc(dst, bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            0, 1) != 0) return -1;
-    if (vk_ensure_buf(&g_vk.b_stage, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1, 0) != 0) {
+            0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_stage, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1) != 0) {
         vk_buf_free(dst);
         return -1;
     }
@@ -379,10 +350,7 @@ static int vk_upload_weight_buf(VkBuf *dst, const void *src, size_t bytes) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (g_vk.BeginCommandBuffer(g_vk.cmd_buf, &bi) != VK_SUCCESS) return -1;
 
-    VkBufferCopy reg;
-    reg.srcOffset = 0;
-    reg.dstOffset = 0;
-    reg.size      = (VkDeviceSize)bytes;
+    VkBufferCopy reg = { 0, 0, (VkDeviceSize)bytes };
     g_vk.CmdCopyBuffer(g_vk.cmd_buf, g_vk.b_stage.buf, dst->buf, 1, &reg);
 
     VkMemoryBarrier mb;
@@ -447,9 +415,7 @@ static VkBuf *vk_get_cached_weight(const void *host_ptr, size_t bytes, uint32_t 
 } while (0)
 
 static int score_device(const VkPhysicalDevicePropertiesMin *p, const char *prefer) {
-    if (prefer && prefer[0]) {
-        if (strcasestr(p->deviceName, prefer)) return 10000;
-    }
+    if (prefer && prefer[0] && strcasestr(p->deviceName, prefer)) return 10000;
     switch (p->deviceType) {
         case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return 1000;
         case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 500;
@@ -481,9 +447,9 @@ int awzeal_vk_moe_init(void) {
     memset(&ai, 0, sizeof(ai));
     ai.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     ai.pApplicationName   = "awzeal-qwen4-vulkan";
-    ai.applicationVersion = 1;
+    ai.applicationVersion = 2;
     ai.pEngineName        = "awzeal";
-    ai.engineVersion      = 1;
+    ai.engineVersion      = 2;
     ai.apiVersion         = VK_MAKE_VERSION(1, 1, 0);
 
     VkInstanceCreateInfo ici;
@@ -523,6 +489,7 @@ int awzeal_vk_moe_init(void) {
     LOAD_VK(EndCommandBuffer);
     LOAD_VK(CmdBindPipeline);
     LOAD_VK(CmdBindDescriptorSets);
+    LOAD_VK(CmdPushConstants);
     LOAD_VK(CmdDispatch);
     LOAD_VK(CmdCopyBuffer);
     LOAD_VK(CmdPipelineBarrier);
@@ -532,9 +499,7 @@ int awzeal_vk_moe_init(void) {
     LOAD_VK(QueueSubmit);
 
     uint32_t dev_count = 0;
-    if (g_vk.EnumeratePhysicalDevices(g_vk.instance, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) {
-        return -1;
-    }
+    if (g_vk.EnumeratePhysicalDevices(g_vk.instance, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) return -1;
     if (dev_count > 16) dev_count = 16;
     VkPhysicalDevice devs[16];
     g_vk.EnumeratePhysicalDevices(g_vk.instance, &dev_count, devs);
@@ -588,12 +553,12 @@ int awzeal_vk_moe_init(void) {
     smci.pCode    = awzeal_moe_spv;
     if (g_vk.CreateShaderModule(g_vk.device, &smci, NULL, &g_vk.shader) != VK_SUCCESS) return -1;
 
-    /* 8 descriptor bindings: 0..6 storage buffers, 7 uniform MoeParams */
+    /* 8 storage bindings (0..7) + 32-byte push constants */
     VkDescriptorSetLayoutBinding bindings[8];
     memset(bindings, 0, sizeof(bindings));
     for (uint32_t i = 0; i < 8; i++) {
         bindings[i].binding         = i;
-        bindings[i].descriptorType  = (i == 7) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
     }
@@ -604,11 +569,14 @@ int awzeal_vk_moe_init(void) {
     dslci.pBindings    = bindings;
     if (g_vk.CreateDescriptorSetLayout(g_vk.device, &dslci, NULL, &g_vk.ds_layout) != VK_SUCCESS) return -1;
 
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkMoeParams) };
     VkPipelineLayoutCreateInfo plci;
     memset(&plci, 0, sizeof(plci));
-    plci.sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts    = &g_vk.ds_layout;
+    plci.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount         = 1;
+    plci.pSetLayouts            = &g_vk.ds_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges    = &pcr;
     if (g_vk.CreatePipelineLayout(g_vk.device, &plci, NULL, &g_vk.pipe_layout) != VK_SUCCESS) return -1;
 
     VkComputePipelineCreateInfo cpci;
@@ -621,25 +589,24 @@ int awzeal_vk_moe_init(void) {
     cpci.layout       = g_vk.pipe_layout;
     if (g_vk.CreateComputePipelines(g_vk.device, VK_NULL_HANDLE, 1, &cpci, NULL, &g_vk.pipeline) != VK_SUCCESS) return -1;
 
-    VkDescriptorPoolSize pool_sizes[2] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 }
-    };
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_MOE_MAX_DSETS * 8u };
     VkDescriptorPoolCreateInfo dpci;
     memset(&dpci, 0, sizeof(dpci));
     dpci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets       = 1;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes    = pool_sizes;
+    dpci.maxSets       = VK_MOE_MAX_DSETS;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes    = &pool_size;
     if (g_vk.CreateDescriptorPool(g_vk.device, &dpci, NULL, &g_vk.ds_pool) != VK_SUCCESS) return -1;
 
+    VkDescriptorSetLayout layouts[VK_MOE_MAX_DSETS];
+    for (uint32_t i = 0; i < VK_MOE_MAX_DSETS; i++) layouts[i] = g_vk.ds_layout;
     VkDescriptorSetAllocateInfo dsai;
     memset(&dsai, 0, sizeof(dsai));
     dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool     = g_vk.ds_pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts        = &g_vk.ds_layout;
-    if (g_vk.AllocateDescriptorSets(g_vk.device, &dsai, &g_vk.dset) != VK_SUCCESS) return -1;
+    dsai.descriptorSetCount = VK_MOE_MAX_DSETS;
+    dsai.pSetLayouts        = layouts;
+    if (g_vk.AllocateDescriptorSets(g_vk.device, &dsai, g_vk.dsets) != VK_SUCCESS) return -1;
 
     VkCommandPoolCreateInfo cmdpci;
     memset(&cmdpci, 0, sizeof(cmdpci));
@@ -661,8 +628,7 @@ int awzeal_vk_moe_init(void) {
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (g_vk.CreateFence(g_vk.device, &fci, NULL, &g_vk.fence) != VK_SUCCESS) return -1;
 
-    if (vk_buf_alloc(&g_vk.b_params, sizeof(VkMoeParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1, 1) != 0) return -1;
-    if (vk_buf_alloc(&g_vk.b_dummy, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
+    if (vk_buf_alloc(&g_vk.b_dummy, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
     memset(g_vk.b_dummy.mapped, 0, 256);
 
     g_vk.ready = 1;
@@ -672,15 +638,22 @@ int awzeal_vk_moe_init(void) {
 void awzeal_vk_moe_shutdown(void) {
     if (!g_vk.ready) return;
     for (uint32_t i = 0; i < g_vk.wcache_n; i++) vk_buf_free(&g_vk.wcache[i].gpu);
-    vk_buf_free(&g_vk.b_act_d);
-    vk_buf_free(&g_vk.b_act_qs);
+    vk_buf_free(&g_vk.b_x_in);
+    vk_buf_free(&g_vk.b_y_out);
     vk_buf_free(&g_vk.b_ids);
     vk_buf_free(&g_vk.b_wts);
-    vk_buf_free(&g_vk.b_out);
-    vk_buf_free(&g_vk.b_params);
+    vk_buf_free(&g_vk.b_sh_ids);
+    vk_buf_free(&g_vk.b_sh_wts);
+    vk_buf_free(&g_vk.b_act_d);
+    vk_buf_free(&g_vk.b_act_qs);
+    vk_buf_free(&g_vk.b_mid_r);
+    vk_buf_free(&g_vk.b_mid_d);
+    vk_buf_free(&g_vk.b_mid_qs);
+    vk_buf_free(&g_vk.b_mid_s);
+    vk_buf_free(&g_vk.b_sh_d);
+    vk_buf_free(&g_vk.b_sh_qs);
     vk_buf_free(&g_vk.b_stage);
     vk_buf_free(&g_vk.b_dummy);
-    free(g_vk.h_mid);
     if (g_vk.device) g_vk.DestroyDevice(g_vk.device, NULL);
     if (g_vk.instance) g_vk.DestroyInstance(g_vk.instance, NULL);
     if (g_vk.so) dlclose(g_vk.so);
@@ -761,9 +734,6 @@ int awzeal_vk_moe_route_f32(
             probs[bi] = -4.0f;
         }
 
-        /* EMNLP 2026 "Watch Your Norms" Eq. 4:
-         *   denom_k = base_k (=8) when eq4_rescale != 0 and top_k != base_k
-         *   w[k] = top_r(p)[k] / sum(top_{denom_k}(p)) */
         int denom_k = (eq4_rescale && top_k != base_k) ? (base_k < sel_k ? base_k : sel_k) : top_k;
         if (denom_k > sel_k) denom_k = sel_k;
         float wsum = 0.0f;
@@ -774,7 +744,6 @@ int awzeal_vk_moe_route_f32(
             topk_ids[(size_t)b * (size_t)top_k + (size_t)k] = s_topi[k];
             topk_w[(size_t)b * (size_t)top_k + (size_t)k]   = s_topw[k] * inv;
         }
-
         if (w_sh_gate && sh_gate_out) {
             float acc = 0.0f;
             for (int i = 0; i < H; i++) acc += xb[i] * w_sh_gate[i];
@@ -785,82 +754,94 @@ int awzeal_vk_moe_route_f32(
     return 0;
 }
 
-/* ── Single-stage Vulkan MoE kernel dispatch helper ── */
+/* ── Command-buffer recording helpers (zero host stalls between stages!) ── */
 
-static int vk_dispatch_moe_stage(
-    VkBuf *wa, VkBuf *wb,
-    const VkMoeParams *params,
-    uint32_t gx, uint32_t gy, uint32_t gz,
-    size_t out_bytes
+static void vk_write_dset(
+    VkDescriptorSet ds,
+    VkBuffer wa, VkBuffer wb,
+    VkBuffer act_d, VkBuffer act_qs,
+    VkBuffer ids, VkBuffer wts,
+    VkBuffer src_f32, VkBuffer out_buf
 ) {
-    memcpy(g_vk.b_params.mapped, params, sizeof(*params));
-
-    VkDescriptorBufferInfo dbis[8];
-    VkBuf *bufs[8] = {
-        wa,
-        wb ? wb : &g_vk.b_dummy,
-        &g_vk.b_act_d,
-        &g_vk.b_act_qs,
-        &g_vk.b_ids,
-        &g_vk.b_wts,
-        &g_vk.b_out,
-        &g_vk.b_params
+    VkBuffer bufs[8] = {
+        wa      ? wa      : g_vk.b_dummy.buf,
+        wb      ? wb      : g_vk.b_dummy.buf,
+        act_d   ? act_d   : g_vk.b_dummy.buf,
+        act_qs  ? act_qs  : g_vk.b_dummy.buf,
+        ids     ? ids     : g_vk.b_dummy.buf,
+        wts     ? wts     : g_vk.b_dummy.buf,
+        src_f32 ? src_f32 : g_vk.b_dummy.buf,
+        out_buf ? out_buf : g_vk.b_dummy.buf
     };
+    VkDescriptorBufferInfo dbis[8];
     VkWriteDescriptorSet writes[8];
     memset(writes, 0, sizeof(writes));
     for (uint32_t i = 0; i < 8; i++) {
-        dbis[i].buffer = bufs[i]->buf;
+        dbis[i].buffer = bufs[i];
         dbis[i].offset = 0;
         dbis[i].range  = VK_WHOLE_SIZE;
         writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet          = g_vk.dset;
+        writes[i].dstSet          = ds;
         writes[i].dstBinding      = i;
         writes[i].descriptorCount = 1;
-        writes[i].descriptorType  = (i == 7) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo     = &dbis[i];
     }
     g_vk.UpdateDescriptorSets(g_vk.device, 8, writes, 0, NULL);
+}
 
-    g_vk.ResetCommandBuffer(g_vk.cmd_buf, 0);
-    VkCommandBufferBeginInfo bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (g_vk.BeginCommandBuffer(g_vk.cmd_buf, &bi) != VK_SUCCESS) return -1;
-
-    /* Explicit HOST_WRITE -> SHADER_READ + UNIFORM_READ barrier (ARM64 GB10 coherency) */
-    VkMemoryBarrier pre;
-    memset(&pre, 0, sizeof(pre));
-    pre.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    pre.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+static void vk_cmd_compute_barrier(void) {
+    VkMemoryBarrier mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
-        VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 1, &pre, 0, NULL, 0, NULL);
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 1, &mb, 0, NULL, 0, NULL);
+}
 
-    g_vk.CmdBindPipeline(g_vk.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pipeline);
+static void vk_cmd_stage(VkDescriptorSet ds, const VkMoeParams *p, uint32_t gx, uint32_t gy, uint32_t gz) {
     g_vk.CmdBindDescriptorSets(g_vk.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
-        g_vk.pipe_layout, 0, 1, &g_vk.dset, 0, NULL);
+        g_vk.pipe_layout, 0, 1, &ds, 0, NULL);
+    g_vk.CmdPushConstants(g_vk.cmd_buf, g_vk.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*p), p);
     g_vk.CmdDispatch(g_vk.cmd_buf, gx, gy, gz);
-
-    /* Explicit SHADER_WRITE -> HOST_READ barrier */
-    VkMemoryBarrier post;
-    memset(&post, 0, sizeof(post));
-    post.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    post.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-        0, 1, &post, 0, NULL, 0, NULL);
-
-    if (g_vk.EndCommandBuffer(g_vk.cmd_buf) != VK_SUCCESS) return -1;
-    if (vk_submit_and_wait() != 0) return -1;
-    (void)out_bytes;
     g_vk.n_dispatches++;
+}
+
+static int ensure_moe_scratch(int B, int H, int inter, int top_k, int sh_inter) {
+    size_t n_slots   = (size_t)B * (size_t)top_k;
+    size_t x_bytes   = (size_t)B * (size_t)H * sizeof(float);
+    size_t ad_bytes  = (size_t)B * (size_t)(H >> 5) * sizeof(uint32_t);
+    size_t aq_bytes  = (size_t)B * (size_t)H;
+    size_t mr_bytes  = n_slots * (size_t)inter * sizeof(float);
+    size_t md_bytes  = n_slots * (size_t)(inter >> 5) * sizeof(uint32_t);
+    size_t mq_bytes  = n_slots * (size_t)inter;
+    int    si        = sh_inter > 0 ? sh_inter : inter;
+    size_t ms_bytes  = (size_t)B * (size_t)si * sizeof(float);
+    size_t sd_bytes  = (size_t)B * (size_t)(si >> 5) * sizeof(uint32_t);
+    size_t sq_bytes  = (size_t)B * (size_t)si;
+
+    if (vk_ensure_buf(&g_vk.b_x_in,   x_bytes,                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_y_out,  x_bytes,                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 2) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_ids,    n_slots * sizeof(int32_t),   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_wts,    n_slots * sizeof(float),     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_sh_ids, (size_t)B * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_sh_wts, (size_t)B * sizeof(float),   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1) != 0) return -1;
+
+    /* Pure DEVICE_LOCAL VRAM intermediates */
+    if (vk_ensure_buf(&g_vk.b_act_d,  ad_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_act_qs, aq_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_mid_r,  mr_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_mid_d,  md_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_mid_qs, mq_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_mid_s,  ms_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_sh_d,   sd_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
+    if (vk_ensure_buf(&g_vk.b_sh_qs,  sq_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0) != 0) return -1;
     return 0;
 }
 
-/* ── Fused Vulkan MoE forward ── */
+/* ── Single-submit MoE forward (routed only) ── */
 
 int awzeal_vk_moe_forward(
     const float   *x,
@@ -886,84 +867,69 @@ int awzeal_vk_moe_forward(
     size_t dn_row_b = weight_row_bytes(w_type, inter);
     if (gu_row_b == 0 || dn_row_b == 0) return -1;
 
-    size_t gu_bytes = (size_t)n_exp * (size_t)inter * gu_row_b;
-    size_t dn_bytes = (size_t)n_exp * (size_t)H     * dn_row_b;
-
-    VkBuf *bg = vk_get_cached_weight(w_gate_exps, gu_bytes, w_type);
-    VkBuf *bu = vk_get_cached_weight(w_up_exps,   gu_bytes, w_type);
-    VkBuf *bd = vk_get_cached_weight(w_down_exps, dn_bytes, w_type);
+    VkBuf *bg = vk_get_cached_weight(w_gate_exps, (size_t)n_exp * (size_t)inter * gu_row_b, w_type);
+    VkBuf *bu = vk_get_cached_weight(w_up_exps,   (size_t)n_exp * (size_t)inter * gu_row_b, w_type);
+    VkBuf *bd = vk_get_cached_weight(w_down_exps, (size_t)n_exp * (size_t)H     * dn_row_b, w_type);
     if (!bg || !bu || !bd) return -1;
 
-    size_t n_slots   = (size_t)B * (size_t)top_k;
-    size_t mid_elems = n_slots * (size_t)inter;
-    size_t out_elems = (size_t)B * (size_t)H;
-    size_t max_out_b = (mid_elems > out_elems ? mid_elems : out_elems) * sizeof(float);
+    if (ensure_moe_scratch(B, H, inter, top_k, 0) != 0) return -1;
 
-    size_t d1_bytes  = (size_t)B * (size_t)(H >> 5) * sizeof(uint32_t);
-    size_t q1_bytes  = (size_t)B * (size_t)H;
-    size_t d2_bytes  = n_slots * (size_t)(inter >> 5) * sizeof(uint32_t);
-    size_t q2_bytes  = n_slots * (size_t)inter;
-    size_t need_d    = d1_bytes > d2_bytes ? d1_bytes : d2_bytes;
-    size_t need_q    = q1_bytes > q2_bytes ? q1_bytes : q2_bytes;
-
-    if (vk_ensure_buf(&g_vk.b_act_d,  need_d,                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
-    if (vk_ensure_buf(&g_vk.b_act_qs, need_q,                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
-    if (vk_ensure_buf(&g_vk.b_ids,    n_slots * sizeof(int32_t),   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
-    if (vk_ensure_buf(&g_vk.b_wts,    n_slots * sizeof(float),     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
-    if (vk_ensure_buf(&g_vk.b_out,    max_out_b,                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1) != 0) return -1;
-
-    if (mid_elems > g_vk.h_mid_cap) {
-        float *nb = (float *)realloc(g_vk.h_mid, mid_elems * sizeof(float));
-        if (!nb) return -1;
-        g_vk.h_mid = nb;
-        g_vk.h_mid_cap = mid_elems;
-    }
-
-    /* Stage 1: Quantize input x[B, H] -> Q8_0 and dispatch Fused Gate+Up+SwiGLU */
-    quantize_act_q8_vk(x, B, H, (uint32_t *)g_vk.b_act_d.mapped, (uint32_t *)g_vk.b_act_qs.mapped);
+    size_t x_bytes = (size_t)B * (size_t)H * sizeof(float);
+    size_t n_slots = (size_t)B * (size_t)top_k;
+    memcpy(g_vk.b_x_in.mapped, x, x_bytes);
     memcpy(g_vk.b_ids.mapped, topk_ids, n_slots * sizeof(int32_t));
     memcpy(g_vk.b_wts.mapped, topk_w,   n_slots * sizeof(float));
+    if (accumulate) memcpy(g_vk.b_y_out.mapped, y_out, x_bytes);
 
-    VkMoeParams p0;
-    memset(&p0, 0, sizeof(p0));
-    p0.op     = 0u;
-    p0.w_type = w_type;
-    p0.B      = (uint32_t)B;
-    p0.top_k  = (uint32_t)top_k;
-    p0.M      = (uint32_t)inter;
-    p0.K      = (uint32_t)H;
-    p0.flags  = 0u;
+    vk_write_dset(g_vk.dsets[0], 0,       0,       g_vk.b_act_d.buf, g_vk.b_act_qs.buf, 0,              0,              g_vk.b_x_in.buf,  0);
+    vk_write_dset(g_vk.dsets[1], bg->buf, bu->buf, g_vk.b_act_d.buf, g_vk.b_act_qs.buf, g_vk.b_ids.buf, g_vk.b_wts.buf, 0,                g_vk.b_mid_r.buf);
+    vk_write_dset(g_vk.dsets[2], 0,       0,       g_vk.b_mid_d.buf, g_vk.b_mid_qs.buf, 0,              0,              g_vk.b_mid_r.buf, 0);
+    vk_write_dset(g_vk.dsets[3], bd->buf, 0,       g_vk.b_mid_d.buf, g_vk.b_mid_qs.buf, g_vk.b_ids.buf, g_vk.b_wts.buf, 0,                g_vk.b_y_out.buf);
 
-    uint32_t gx0 = ((uint32_t)inter + 1u) >> 1u;
-    if (vk_dispatch_moe_stage(bg, bu, &p0, gx0, (uint32_t)top_k, (uint32_t)B, mid_elems * sizeof(float)) != 0) {
-        return -1;
-    }
-    memcpy(g_vk.h_mid, g_vk.b_out.mapped, mid_elems * sizeof(float));
+    g_vk.ResetCommandBuffer(g_vk.cmd_buf, 0);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (g_vk.BeginCommandBuffer(g_vk.cmd_buf, &bi) != VK_SUCCESS) return -1;
 
-    /* Stage 2: Quantize h_mid[B*top_k, inter] -> Q8_0 and dispatch Fused Weighted Down+Accum */
-    quantize_act_q8_vk(g_vk.h_mid, (int)n_slots, inter,
-                       (uint32_t *)g_vk.b_act_d.mapped, (uint32_t *)g_vk.b_act_qs.mapped);
-    if (accumulate) {
-        memcpy(g_vk.b_out.mapped, y_out, out_elems * sizeof(float));
-    }
+    VkMemoryBarrier pre = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
+        VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 1, &pre, 0, NULL, 0, NULL);
 
-    VkMoeParams p1;
-    memset(&p1, 0, sizeof(p1));
-    p1.op     = 1u;
-    p1.w_type = w_type;
-    p1.B      = (uint32_t)B;
-    p1.top_k  = (uint32_t)top_k;
-    p1.M      = (uint32_t)H;
-    p1.K      = (uint32_t)inter;
-    p1.flags  = accumulate ? 1u : 0u;
+    g_vk.CmdBindPipeline(g_vk.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pipeline);
 
-    uint32_t gx1 = ((uint32_t)H + 1u) >> 1u;
-    if (vk_dispatch_moe_stage(bd, NULL, &p1, gx1, 1u, (uint32_t)B, out_elems * sizeof(float)) != 0) {
-        return -1;
-    }
-    memcpy(y_out, g_vk.b_out.mapped, out_elems * sizeof(float));
+    VkMoeParams pqx = { 2u, 0u, 0u, 0u, (uint32_t)B, (uint32_t)H, 0u, 0u };
+    vk_cmd_stage(g_vk.dsets[0], &pqx, ((uint32_t)(H >> 5) + 3u) >> 2u, (uint32_t)B, 1u);
+    vk_cmd_compute_barrier();
+
+    VkMoeParams pgu = { 0u, w_type, (uint32_t)B, (uint32_t)top_k, (uint32_t)inter, (uint32_t)H, 0u, 0u };
+    vk_cmd_stage(g_vk.dsets[1], &pgu, ((uint32_t)inter + 3u) >> 2u, (uint32_t)top_k, (uint32_t)B);
+    vk_cmd_compute_barrier();
+
+    VkMoeParams pqm = { 2u, 0u, 0u, 0u, (uint32_t)n_slots, (uint32_t)inter, 0u, 0u };
+    vk_cmd_stage(g_vk.dsets[2], &pqm, ((uint32_t)(inter >> 5) + 3u) >> 2u, (uint32_t)n_slots, 1u);
+    vk_cmd_compute_barrier();
+
+    VkMoeParams pdn = { 1u, w_type, (uint32_t)B, (uint32_t)top_k, (uint32_t)H, (uint32_t)inter, accumulate ? 1u : 0u, 0u };
+    vk_cmd_stage(g_vk.dsets[3], &pdn, ((uint32_t)H + 3u) >> 2u, 1u, (uint32_t)B);
+
+    VkMemoryBarrier post = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+    g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &post, 0, NULL, 0, NULL);
+
+    if (g_vk.EndCommandBuffer(g_vk.cmd_buf) != VK_SUCCESS) return -1;
+    if (vk_submit_and_wait() != 0) return -1;
+
+    memcpy(y_out, g_vk.b_y_out.mapped, x_bytes);
     return 0;
 }
+
+/* ── Single-submit full MoE layer (routed + shared in ONE vkQueueSubmit!) ── */
 
 int awzeal_vk_moe_forward_with_shared(
     const float   *x,
@@ -986,25 +952,170 @@ int awzeal_vk_moe_forward_with_shared(
     const void    *w_sh_down,
     float         *y_out
 ) {
-    if (awzeal_vk_moe_forward(x, B, H, inter, n_exp, top_k, exp_w_type,
-                              topk_ids, topk_w, w_gate_exps, w_up_exps, w_down_exps,
-                              y_out, 0) != 0) {
-        return -1;
+    if (!w_sh_gate || !w_sh_up || !w_sh_down || sh_inter <= 0) {
+        return awzeal_vk_moe_forward(x, B, H, inter, n_exp, top_k, exp_w_type,
+            topk_ids, topk_w, w_gate_exps, w_up_exps, w_down_exps, y_out, 0);
     }
-    if (w_sh_gate && w_sh_up && w_sh_down && sh_inter > 0) {
-        int32_t *sh_ids = (int32_t *)calloc((size_t)B, sizeof(int32_t));
-        float   *sh_w   = (float   *)malloc((size_t)B * sizeof(float));
-        if (!sh_ids || !sh_w) { free(sh_ids); free(sh_w); return -1; }
+    return awzeal_vk_moe_forward_graph(
+        x, B, H, inter, n_exp, top_k, exp_w_type, topk_ids, topk_w,
+        &w_gate_exps, &w_up_exps, &w_down_exps,
+        sh_w_type, sh_inter, sh_gate_scale,
+        &w_sh_gate, &w_sh_up, &w_sh_down,
+        1, 1, y_out
+    );
+}
+
+/* ── Multi-layer Vulkan Command-Buffer Graph (1 submit for N full MoE layers!) ── */
+
+int awzeal_vk_moe_forward_graph(
+    const float   *x,
+    int            B,
+    int            H,
+    int            inter,
+    int            n_exp,
+    int            top_k,
+    uint32_t       exp_w_type,
+    const int32_t *topk_ids,
+    const float   *topk_w,
+    const void *const *w_gate_layers,
+    const void *const *w_up_layers,
+    const void *const *w_down_layers,
+    uint32_t       sh_w_type,
+    int            sh_inter,
+    const float   *sh_gate_scale,
+    const void *const *w_sh_gate_layers,
+    const void *const *w_sh_up_layers,
+    const void *const *w_sh_down_layers,
+    int            n_weight_sets,
+    int            n_layers,
+    float         *y_out
+) {
+    if (!g_vk.ready && awzeal_vk_moe_init() != 0) return -1;
+    if (!x || !topk_ids || !topk_w || !w_gate_layers || !w_up_layers || !w_down_layers || !y_out) return -1;
+    if (B <= 0 || H <= 0 || inter <= 0 || n_exp <= 0 || top_k <= 0 || top_k > VK_MOE_TOPK_MAX ||
+        n_weight_sets <= 0 || n_layers <= 0) return -1;
+
+    int has_sh = (w_sh_gate_layers && w_sh_up_layers && w_sh_down_layers && sh_inter > 0);
+    int sets_per_ws = has_sh ? 7 : 4;
+    if (n_weight_sets * sets_per_ws > VK_MOE_MAX_DSETS) return -1;
+
+    size_t gu_row_b  = weight_row_bytes(exp_w_type, H);
+    size_t dn_row_b  = weight_row_bytes(exp_w_type, inter);
+    size_t sgu_row_b = has_sh ? weight_row_bytes(sh_w_type, H) : 0;
+    size_t sdn_row_b = has_sh ? weight_row_bytes(sh_w_type, sh_inter) : 0;
+    if (gu_row_b == 0 || dn_row_b == 0 || (has_sh && (sgu_row_b == 0 || sdn_row_b == 0))) return -1;
+
+    if (ensure_moe_scratch(B, H, inter, top_k, sh_inter) != 0) return -1;
+
+    /* Ensure all weight sets are resident in GPU cache & prepare descriptor sets */
+    for (int ws = 0; ws < n_weight_sets; ws++) {
+        VkBuf *bg = vk_get_cached_weight(w_gate_layers[ws], (size_t)n_exp * (size_t)inter * gu_row_b, exp_w_type);
+        VkBuf *bu = vk_get_cached_weight(w_up_layers[ws],   (size_t)n_exp * (size_t)inter * gu_row_b, exp_w_type);
+        VkBuf *bd = vk_get_cached_weight(w_down_layers[ws], (size_t)n_exp * (size_t)H     * dn_row_b, exp_w_type);
+        if (!bg || !bu || !bd) return -1;
+
+        int base = ws * sets_per_ws;
+        vk_write_dset(g_vk.dsets[base + 0], 0,       0,       g_vk.b_act_d.buf, g_vk.b_act_qs.buf, 0,              0,              g_vk.b_x_in.buf,  0);
+        vk_write_dset(g_vk.dsets[base + 1], bg->buf, bu->buf, g_vk.b_act_d.buf, g_vk.b_act_qs.buf, g_vk.b_ids.buf, g_vk.b_wts.buf, 0,                g_vk.b_mid_r.buf);
+        vk_write_dset(g_vk.dsets[base + 2], 0,       0,       g_vk.b_mid_d.buf, g_vk.b_mid_qs.buf, 0,              0,              g_vk.b_mid_r.buf, 0);
+        vk_write_dset(g_vk.dsets[base + 3], bd->buf, 0,       g_vk.b_mid_d.buf, g_vk.b_mid_qs.buf, g_vk.b_ids.buf, g_vk.b_wts.buf, 0,                g_vk.b_y_out.buf);
+
+        if (has_sh) {
+            VkBuf *bsg = vk_get_cached_weight(w_sh_gate_layers[ws], (size_t)sh_inter * sgu_row_b, sh_w_type);
+            VkBuf *bsu = vk_get_cached_weight(w_sh_up_layers[ws],   (size_t)sh_inter * sgu_row_b, sh_w_type);
+            VkBuf *bsd = vk_get_cached_weight(w_sh_down_layers[ws], (size_t)H        * sdn_row_b, sh_w_type);
+            if (!bsg || !bsu || !bsd) return -1;
+
+            vk_write_dset(g_vk.dsets[base + 4], bsg->buf, bsu->buf, g_vk.b_act_d.buf, g_vk.b_act_qs.buf, g_vk.b_sh_ids.buf, g_vk.b_sh_wts.buf, 0,                g_vk.b_mid_s.buf);
+            vk_write_dset(g_vk.dsets[base + 5], 0,        0,        g_vk.b_sh_d.buf,  g_vk.b_sh_qs.buf,  0,                 0,                 g_vk.b_mid_s.buf, 0);
+            vk_write_dset(g_vk.dsets[base + 6], bsd->buf, 0,        g_vk.b_sh_d.buf,  g_vk.b_sh_qs.buf,  g_vk.b_sh_ids.buf, g_vk.b_sh_wts.buf, 0,                g_vk.b_y_out.buf);
+        }
+    }
+
+    size_t x_bytes = (size_t)B * (size_t)H * sizeof(float);
+    size_t n_slots = (size_t)B * (size_t)top_k;
+    memcpy(g_vk.b_x_in.mapped, x, x_bytes);
+    memcpy(g_vk.b_ids.mapped, topk_ids, n_slots * sizeof(int32_t));
+    memcpy(g_vk.b_wts.mapped, topk_w,   n_slots * sizeof(float));
+    if (has_sh) {
+        int32_t *sh_ids = (int32_t *)g_vk.b_sh_ids.mapped;
+        float   *sh_wts = (float   *)g_vk.b_sh_wts.mapped;
         for (int b = 0; b < B; b++) {
             sh_ids[b] = 0;
-            sh_w[b]   = sh_gate_scale ? sh_gate_scale[b] : 1.0f;
+            sh_wts[b] = sh_gate_scale ? sh_gate_scale[b] : 1.0f;
         }
-        int rc = awzeal_vk_moe_forward(x, B, H, sh_inter, 1, 1, sh_w_type,
-                                       sh_ids, sh_w, w_sh_gate, w_sh_up, w_sh_down,
-                                       y_out, 1);
-        free(sh_ids);
-        free(sh_w);
-        return rc;
     }
+
+    /* Record ALL layers into ONE VkCommandBuffer -> ONE vkQueueSubmit -> ONE fence wait! */
+    g_vk.ResetCommandBuffer(g_vk.cmd_buf, 0);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (g_vk.BeginCommandBuffer(g_vk.cmd_buf, &bi) != VK_SUCCESS) return -1;
+
+    VkMemoryBarrier pre = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
+        VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 1, &pre, 0, NULL, 0, NULL);
+
+    g_vk.CmdBindPipeline(g_vk.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pipeline);
+
+    VkMoeParams pqx  = { 2u, 0u,         0u,          0u,              (uint32_t)B,       (uint32_t)H,        0u, 0u };
+    VkMoeParams pgu  = { 0u, exp_w_type, (uint32_t)B, (uint32_t)top_k, (uint32_t)inter,   (uint32_t)H,        0u, 0u };
+    VkMoeParams pqmr = { 2u, 0u,         0u,          0u,              (uint32_t)n_slots, (uint32_t)inter,    0u, 0u };
+    VkMoeParams pdn  = { 1u, exp_w_type, (uint32_t)B, (uint32_t)top_k, (uint32_t)H,       (uint32_t)inter,    0u, 0u };
+    VkMoeParams psgu = { 0u, sh_w_type,  (uint32_t)B, 1u,              (uint32_t)sh_inter,(uint32_t)H,        0u, 0u };
+    VkMoeParams pqms = { 2u, 0u,         0u,          0u,              (uint32_t)B,       (uint32_t)sh_inter, 0u, 0u };
+    VkMoeParams psdn = { 1u, sh_w_type,  (uint32_t)B, 1u,              (uint32_t)H,       (uint32_t)sh_inter, 1u, 0u };
+
+    uint32_t gx_qx  = ((uint32_t)(H >> 5) + 3u) >> 2u;
+    uint32_t gx_gu  = ((uint32_t)inter + 3u) >> 2u;
+    uint32_t gx_qmr = ((uint32_t)(inter >> 5) + 3u) >> 2u;
+    uint32_t gx_dn  = ((uint32_t)H + 3u) >> 2u;
+    uint32_t gx_sgu = has_sh ? (((uint32_t)sh_inter + 3u) >> 2u) : 0u;
+    uint32_t gx_qms = has_sh ? (((uint32_t)(sh_inter >> 5) + 3u) >> 2u) : 0u;
+
+    for (int l = 0; l < n_layers; l++) {
+        int base = (l % n_weight_sets) * sets_per_ws;
+
+        /* 1. GPU Q8_0 quantize input x (reused by BOTH routed + shared!) */
+        vk_cmd_stage(g_vk.dsets[base + 0], &pqx, gx_qx, (uint32_t)B, 1u);
+        vk_cmd_compute_barrier();
+
+        /* 2. Routed + Shared Gate+Up+SwiGLU run concurrently off the same quantized x! */
+        vk_cmd_stage(g_vk.dsets[base + 1], &pgu, gx_gu, (uint32_t)top_k, (uint32_t)B);
+        if (has_sh) {
+            vk_cmd_stage(g_vk.dsets[base + 4], &psgu, gx_sgu, 1u, (uint32_t)B);
+        }
+        vk_cmd_compute_barrier();
+
+        /* 3. GPU Q8_0 quantize routed & shared SwiGLU intermediates concurrently! */
+        vk_cmd_stage(g_vk.dsets[base + 2], &pqmr, gx_qmr, (uint32_t)n_slots, 1u);
+        if (has_sh) {
+            vk_cmd_stage(g_vk.dsets[base + 5], &pqms, gx_qms, (uint32_t)B, 1u);
+        }
+        vk_cmd_compute_barrier();
+
+        /* 4. Routed weighted down -> b_y_out, then shared down += b_y_out */
+        vk_cmd_stage(g_vk.dsets[base + 3], &pdn, gx_dn, 1u, (uint32_t)B);
+        if (has_sh) {
+            vk_cmd_compute_barrier();
+            vk_cmd_stage(g_vk.dsets[base + 6], &psdn, gx_dn, 1u, (uint32_t)B);
+        }
+        if (l + 1 < n_layers) vk_cmd_compute_barrier();
+    }
+
+    VkMemoryBarrier post = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+    g_vk.CmdPipelineBarrier(g_vk.cmd_buf,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &post, 0, NULL, 0, NULL);
+
+    if (g_vk.EndCommandBuffer(g_vk.cmd_buf) != VK_SUCCESS) return -1;
+    if (vk_submit_and_wait() != 0) return -1;
+
+    memcpy(y_out, g_vk.b_y_out.mapped, x_bytes);
     return 0;
 }
