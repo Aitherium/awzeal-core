@@ -215,6 +215,7 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             },
             "hadamard_block": info.hadamard_block,
             "quant_policy": info.quant_policy,
+            "loop_steer": snap.loop_steer,
             "last_single_tps": snap.last_single_tps,
             "last_batch_tps": snap.last_batch_tps,
             "last_batch_size": snap.last_batch_size,
@@ -702,6 +703,53 @@ pub fn parse_request_moe_routing(
     Ok(MoeRoutingConfig { top_k, eq4_rescale })
 }
 
+/// Resolve per-request `loop_steer` toggle from JSON body `"loop_steer"` and HTTP header
+/// `X-Awzeal-Loop-Steer`. Explicit JSON body takes precedence over header; omitted falls back
+/// to server default (`AWZEAL_LOOP_STEER`).
+pub fn parse_request_loop_steer(
+    headers: &HeaderMap,
+    body: &Map<String, Value>,
+    default_enabled: bool,
+) -> Result<bool, String> {
+    let mut enabled = default_enabled;
+    if let Some(hv) = headers.get("x-awzeal-loop-steer") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-Loop-Steer header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            enabled = parse_bool_str(s).ok_or_else(|| {
+                format!("Invalid X-Awzeal-Loop-Steer={s:?}; expected 0|1|false|true")
+            })?;
+        }
+    }
+    if let Some(val) = body.get("loop_steer") {
+        if !val.is_null() {
+            enabled = match val {
+                Value::Bool(b) => *b,
+                Value::Number(n) => match n.as_i64() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => {
+                        return Err(format!(
+                            "Invalid loop_steer={val}; expected boolean (true|false)"
+                        ));
+                    }
+                },
+                Value::String(s) => parse_bool_str(s).ok_or_else(|| {
+                    format!("Invalid loop_steer={val}; expected boolean (true|false)")
+                })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid loop_steer={val}; expected boolean (true|false)"
+                    ));
+                }
+            };
+        }
+    }
+    Ok(enabled)
+}
+
 async fn handle_chat_completions(
     req: Request<Incoming>,
     headers: HeaderMap,
@@ -818,6 +866,19 @@ async fn handle_chat_completions(
             );
         }
     };
+    let loop_steer_enabled = match parse_request_loop_steer(
+        &headers,
+        body,
+        state.scheduler.loop_steer_cfg.default_enabled,
+    ) {
+        Ok(flag) => flag,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
     let lora_scales = match state.scheduler.resolve_request_lora(body.get("lora")) {
         Ok(s) => s,
         Err(msg) => {
@@ -901,12 +962,15 @@ async fn handle_chat_completions(
             presence_penalty,
             frequency_penalty,
             seed,
+            logit_biases: Vec::new(),
         },
         stop_strs,
         priority,
         vision: vision_data,
         lora_scales,
         moe_routing,
+        enable_thinking,
+        loop_steer_enabled,
     });
 
     if !stream_flag {
@@ -941,6 +1005,10 @@ async fn handle_chat_completions(
             ttft_ms: 0.0,
             finish_reason: "stop".to_string(),
             text: String::new(),
+            loop_steer: crate::loop_steer::LoopSteerSummary {
+                enabled: loop_steer_enabled,
+                ..Default::default()
+            },
         });
 
         let (cleaned, reasoning, parsed_calls) =
@@ -957,7 +1025,7 @@ async fn handle_chat_completions(
             finish_reason = "tool_calls".to_string();
         }
 
-        return json_response(
+        let mut resp = json_response(
             StatusCode::OK,
             &json!({
                 "id": cid,
@@ -983,8 +1051,13 @@ async fn handle_chat_completions(
                     "predicted_ms": stats.decode_ms,
                     "predicted_per_second": stats.decode_tps,
                 },
+                "awzeal_loop_steer": stats.loop_steer,
             }),
         );
+        if let Ok(hv) = http::HeaderValue::from_str(&stats.loop_steer.steers.to_string()) {
+            resp.headers_mut().insert("x-awzeal-loop-steers", hv);
+        }
+        return resp;
     }
 
     // Streaming SSE response: `CancelOnDrop` lives inside the response body stream so Hyper
@@ -1072,6 +1145,7 @@ async fn handle_chat_completions(
                             "predicted_ms": stats.decode_ms,
                             "predicted_per_second": stats.decode_tps,
                         },
+                        "awzeal_loop_steer": stats.loop_steer,
                     });
                     st.queued_frames.push_back(sse_data_frame(&final_chunk));
                     st.queued_frames

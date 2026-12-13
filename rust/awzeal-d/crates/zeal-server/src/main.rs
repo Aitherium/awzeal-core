@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 use zeal_server::backend::{MockBackend, MockTokenizer};
 use zeal_server::config::{Cli, PkvConfig, SpecConfig};
 use zeal_server::http::{AppState, spawn_http_server};
+use zeal_server::loop_steer::LoopSteerConfig;
 use zeal_server::nvml::{NvmlReader, run_nvml_helper_main};
 use zeal_server::real_engine::RealQwen4Backend;
 use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
@@ -43,6 +44,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let kv_quant = cli.resolved_kv_quant();
     let spec_cfg = SpecConfig::from_env();
     let pkv_cfg = PkvConfig::from_env();
+    let loop_steer_cfg = LoopSteerConfig::from_env();
     let sched_cfg = SchedulerConfig {
         model_id: cli.model_id.clone(),
         extra_aliases: cli.parsed_extra_aliases(),
@@ -54,6 +56,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         prefill_aging_tps: cli.prefill_aging_tps,
         spec: spec_cfg,
         pkv: pkv_cfg.clone(),
+        loop_steer: loop_steer_cfg,
     };
 
     let nvml = Arc::new(NvmlReader::start(

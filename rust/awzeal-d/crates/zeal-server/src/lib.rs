@@ -5,6 +5,7 @@ pub mod backend;
 pub mod config;
 pub mod flux;
 pub mod http;
+pub mod loop_steer;
 pub mod nvml;
 pub mod prefix_kv;
 pub mod priority;

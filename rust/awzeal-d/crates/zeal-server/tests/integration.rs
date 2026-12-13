@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use zeal_server::backend::{MockBackend, MockTokenizer};
 use zeal_server::config::{KvQuant, PkvConfig, SpecConfig};
 use zeal_server::http::{AppState, ServerHandle, spawn_http_server};
+use zeal_server::loop_steer::LoopSteerConfig;
 use zeal_server::nvml::NvmlReader;
 use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
 
@@ -61,6 +62,7 @@ async fn start_mock_server(
             max_entries: 4,
             min_tokens: 128,
         },
+        loop_steer: LoopSteerConfig::default(),
     };
     let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
     let state = Arc::new(AppState {
@@ -527,6 +529,7 @@ async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
             max_entries: 4,
             min_tokens: 128,
         },
+        loop_steer: LoopSteerConfig::default(),
     };
     let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
     let state = Arc::new(AppState {
@@ -597,6 +600,7 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
         prefill_aging_tps: 64.0,
         spec: SpecConfig::from_env(),
         pkv: PkvConfig::from_env(),
+        loop_steer: LoopSteerConfig::default(),
     };
     let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
     let nvml = Arc::new(NvmlReader::start(0, 1.0, false, false));
@@ -715,6 +719,7 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
         prefill_aging_tps: 64.0,
         spec: SpecConfig::from_env(),
         pkv,
+        loop_steer: LoopSteerConfig::default(),
     };
     let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
     let nvml = Arc::new(NvmlReader::start(0, 1.0, false, false));
@@ -799,6 +804,7 @@ async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolat
             max_entries: 8,
             min_tokens: 128,
         },
+        loop_steer: LoopSteerConfig::default(),
     };
     let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
     let state = Arc::new(AppState {
@@ -993,6 +999,168 @@ async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolat
     assert_eq!(send_pkv(H_EQ4, "t3").await, 0);
     // Second k=16+Eq.4 request with same prefix HITS its own isolated entry!
     assert!(send_pkv(H_EQ4, "t4").await >= 128);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn loop_steer_controlled_reflection_content_escape_and_toggle() {
+    let backend = MockBackend::new(4, 16384, 512, KvQuant::Tq2, 1, 1, true);
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 256,
+        prefill_chunk_busy: 64,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: false,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+        loop_steer: LoopSteerConfig {
+            default_enabled: true,
+            max_steers: 3,
+            cooldown_tokens: 12,
+            escape_steps: 12,
+            ..LoopSteerConfig::default()
+        },
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // 1. /health reports loop_steer configuration and telemetry
+    let (st, health) = http_get_json(addr, "/health").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["loop_steer"]["default_enabled"], true);
+    assert_eq!(health["loop_steer"]["request_field"], "loop_steer");
+    assert_eq!(health["loop_steer"]["request_header"], "X-Awzeal-Loop-Steer");
+
+    // 2. Thinking-mode loop injects controlled reflection pivot + </think>\n
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[LOOP_THINK] solve this"}],
+            "chat_template_kwargs": {"enable_thinking": true},
+            "max_tokens": 400
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    let ls = &resp["awzeal_loop_steer"];
+    assert_eq!(ls["enabled"], true);
+    assert!(ls["think_pivots"].as_u64().unwrap() >= 1, "expected think pivot in {resp}");
+    let reasoning = resp["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reasoning.contains("circling on that phrasing"),
+        "expected reflective pivot in reasoning_content={reasoning:?}"
+    );
+
+    // 3. Content-mode loop NEVER injects fake <think> prose and cleanly terminates on EOS
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[LOOP_CONTENT] write song"}],
+            "max_tokens": 500
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    let ls = &resp["awzeal_loop_steer"];
+    assert_eq!(ls["enabled"], true);
+    assert_eq!(ls["think_pivots"], 0, "content mode must never inject think pivot");
+    assert!(ls["content_escapes"].as_u64().unwrap() >= 1);
+    assert_eq!(ls["forced_eos"], true);
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    let content = resp["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    assert!(!content.contains("</think>"));
+    assert!(
+        resp["usage"]["completion_tokens"].as_u64().unwrap() < 450,
+        "loop steerer must stop runaway content loop well before max_tokens"
+    );
+
+    // 4. Per-request loop_steer: false disables steering cleanly for raw-weight benchmarks
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[LOOP_CONTENT] raw benchmark"}],
+            "loop_steer": false,
+            "max_tokens": 200
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["awzeal_loop_steer"]["enabled"], false);
+    assert_eq!(resp["awzeal_loop_steer"]["steers"], 0);
+
+    // 5. Header X-Awzeal-Loop-Steer: 0 disables steering; malformed value returns 400
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Awzeal-Loop-Steer", "0")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "[LOOP_CONTENT] header off"}],
+            "max_tokens": 120
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["awzeal_loop_steer"]["enabled"], false);
+    assert_eq!(resp["awzeal_loop_steer"]["steers"], 0);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[("X-Awzeal-Loop-Steer", "bogus")],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "bad header"}],
+            "max_tokens": 16
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. /health reflects accumulated steer counters
+    let (st, health2) = http_get_json(addr, "/health").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(health2["loop_steer"]["steers_total"].as_u64().unwrap() >= 4);
+    assert!(health2["loop_steer"]["think_pivots_total"].as_u64().unwrap() >= 1);
+    assert!(health2["loop_steer"]["forced_eos_total"].as_u64().unwrap() >= 1);
 
     srv.shutdown().await;
     sched.shutdown();

@@ -67,6 +67,8 @@ pub struct SamplingParams {
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub logit_biases: Vec<(i32, f32)>,
 }
 
 impl Default for SamplingParams {
@@ -80,6 +82,7 @@ impl Default for SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             seed: None,
+            logit_biases: Vec::new(),
         }
     }
 }
@@ -89,6 +92,7 @@ impl SamplingParams {
         self.presence_penalty.abs() > 1e-6
             || self.frequency_penalty.abs() > 1e-6
             || (self.repetition_penalty - 1.0).abs() > 1e-6
+            || !self.logit_biases.is_empty()
     }
 
     pub fn needs_host_sampling(&self) -> bool {
@@ -404,6 +408,9 @@ pub fn sample_logits_host(
                     params.presence_penalty + params.frequency_penalty * (cnt as f32);
             }
         }
+        if !params.logit_biases.is_empty() {
+            crate::loop_steer::apply_logit_biases(&mut buf, &params.logit_biases);
+        }
         buf
     } else {
         Vec::new()
@@ -690,7 +697,11 @@ impl MockBackend {
 
     fn build_script_for_prompt(prompt_bytes: &[u8]) -> Vec<i32> {
         let prompt = String::from_utf8_lossy(prompt_bytes);
-        let reply = if prompt.contains("[TOOL]") || prompt.contains("You have access to tools:") {
+        let reply = if prompt.contains("[LOOP_THINK]") {
+            "Wait let me check again. ".repeat(24)
+        } else if prompt.contains("[LOOP_CONTENT]") {
+            "Make a sandwich\n".repeat(36)
+        } else if prompt.contains("[TOOL]") || prompt.contains("You have access to tools:") {
             if prompt.ends_with("<think>\n") || prompt.contains("[THINK]") {
                 "Inspecting requested tool.</think>\n<tool_call>{\"name\":\"get_status\",\"arguments\":{\"target\":\"gpu0\"}}</tool_call>".to_string()
             } else {

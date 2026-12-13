@@ -659,6 +659,12 @@ impl InferenceBackend for RealQwen4Backend {
         if self.engine.get_logits(&mut self.host_logits_1[..vsz]).is_err() {
             return greedy_id;
         }
+        if !params.logit_biases.is_empty() {
+            crate::loop_steer::apply_logit_biases(
+                &mut self.host_logits_1[..vsz],
+                &params.logit_biases,
+            );
+        }
         let ffi_p = to_ffi_sampling(params);
         sample_logits_f32_with_scratch(
             &mut self.sampler_scratch,
@@ -748,7 +754,10 @@ impl InferenceBackend for RealQwen4Backend {
         for bi in 0..b {
             let p = params[bi];
             if p.needs_host_sampling() || p.effective_gpu_temperature() > 1e-5 {
-                let row = &self.host_logits_b[bi * vsz..(bi + 1) * vsz];
+                let row = &mut self.host_logits_b[bi * vsz..(bi + 1) * vsz];
+                if !p.logit_biases.is_empty() {
+                    crate::loop_steer::apply_logit_biases(row, &p.logit_biases);
+                }
                 let ffi_p = to_ffi_sampling(p);
                 out_ids[bi] = sample_logits_f32_with_scratch(
                     &mut self.sampler_scratch,

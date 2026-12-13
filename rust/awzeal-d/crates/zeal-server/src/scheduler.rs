@@ -19,6 +19,10 @@ use crate::backend::{
 };
 use crate::config::{PkvConfig, SpecConfig};
 use crate::flux::{FluxEventBus, RollingPerfTracker, UsageLedger};
+use crate::loop_steer::{
+    LoopSteerConfig, LoopSteerGlobalStats, LoopSteerState, LoopSteerSummary, LoopSteerTokens,
+    append_harvest_record,
+};
 use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key};
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
@@ -51,6 +55,7 @@ pub struct SchedulerConfig {
     pub prefill_aging_tps: f64,
     pub spec: SpecConfig,
     pub pkv: PkvConfig,
+    pub loop_steer: LoopSteerConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,7 @@ pub struct DoneStats {
     pub ttft_ms: f64,
     pub finish_reason: String,
     pub text: String,
+    pub loop_steer: LoopSteerSummary,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +88,8 @@ pub struct SubmitParams {
     pub vision: Option<VisionPrefillData>,
     pub lora_scales: Vec<(usize, f32)>,
     pub moe_routing: MoeRoutingConfig,
+    pub enable_thinking: bool,
+    pub loop_steer_enabled: bool,
 }
 
 pub struct RequestHandle {
@@ -160,6 +168,7 @@ pub struct SchedulerSnapshot {
     pub prefix_kv: Value,
     pub speculative: Value,
     pub active_moe_routing: MoeRoutingConfig,
+    pub loop_steer: Value,
 }
 
 struct GenRequest {
@@ -197,6 +206,7 @@ struct GenRequest {
     lora_scales: Vec<(usize, f32)>,
     lora_key: u64,
     moe_routing: MoeRoutingConfig,
+    loop_steer: LoopSteerState,
 }
 
 impl GenRequest {
@@ -257,6 +267,7 @@ pub struct ContinuousBatchScheduler {
     pub flux: Arc<FluxEventBus>,
     pub perf: Arc<RollingPerfTracker>,
     pub usage: Arc<UsageLedger>,
+    pub loop_steer_cfg: LoopSteerConfig,
 
     prefill_chunk: usize,
     prefill_chunk_busy: usize,
@@ -344,6 +355,7 @@ impl ContinuousBatchScheduler {
             prefix_kv: json!({ "enabled": cfg.pkv.enabled && backend.pkv_enabled() }),
             speculative: json!({ "enabled": false }),
             active_moe_routing: info.default_moe_routing,
+            loop_steer: LoopSteerGlobalStats::default().to_health_json(&cfg.loop_steer),
         };
 
         let inbox = Arc::new((
@@ -366,11 +378,36 @@ impl ContinuousBatchScheduler {
         let model_id_t = cfg.model_id.clone();
         let spec_cfg = cfg.spec.clone();
         let pkv_cfg = cfg.pkv.clone();
+        let loop_steer_cfg_t = cfg.loop_steer.clone();
 
         let default_moe_routing = info.default_moe_routing;
         let handle = thread::Builder::new()
             .name("awzeal-gpu-sched".into())
             .spawn(move || {
+                // Pre-resolve tokenizer IDs for AWZEAL_LOOP_STEER once on GPU thread startup.
+                let pivot_ids = tok_t.encode(&loop_steer_cfg_t.think_pivot_text);
+                let think_open_ids = tok_t.encode("<think>");
+                let think_close_ids = tok_t.encode("</think>");
+                let mut protected_ids: std::collections::HashSet<i32> =
+                    tok_t.stop_ids().iter().copied().collect();
+                protected_ids.insert(tok_t.eos_id());
+                if think_close_ids.len() == 1 {
+                    protected_ids.insert(think_close_ids[0]);
+                }
+                for ws in &["\n", "\n\n", " ", ".", ",", ":", ";"] {
+                    let enc = tok_t.encode(ws);
+                    if enc.len() == 1 {
+                        protected_ids.insert(enc[0]);
+                    }
+                }
+                let loop_steer_tokens = LoopSteerTokens {
+                    pivot_ids,
+                    eos_id: tok_t.eos_id(),
+                    protected_ids,
+                    think_open_id: (think_open_ids.len() == 1).then(|| think_open_ids[0]),
+                    think_close_id: (think_close_ids.len() == 1).then(|| think_close_ids[0]),
+                };
+
                 // Initialize speculative engine state on the GPU thread
                 let mut spec_enabled = spec_cfg.enabled && backend.spec_available();
                 let mut spec_drafter = spec_cfg.drafter.clone();
@@ -428,6 +465,9 @@ impl ContinuousBatchScheduler {
                     spec_stats: SpecStats::default(),
                     dcut: DCutController::new(2),
                     active_moe_routing: default_moe_routing,
+                    loop_steer_cfg: loop_steer_cfg_t,
+                    loop_steer_tokens,
+                    loop_steer_stats: LoopSteerGlobalStats::default(),
                     rng_counter: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
@@ -451,6 +491,7 @@ impl ContinuousBatchScheduler {
             flux,
             perf,
             usage,
+            loop_steer_cfg: cfg.loop_steer,
             prefill_chunk,
             prefill_chunk_busy,
             interactive_slots,
@@ -619,6 +660,7 @@ impl ContinuousBatchScheduler {
                 lora_key: pkv_key,
                 lora_scales: params.lora_scales,
                 moe_routing: params.moe_routing,
+                loop_steer: LoopSteerState::new(params.loop_steer_enabled, params.enable_thinking),
             });
             inbox.pending.push(PendingItem(req));
             cv.notify_one();
@@ -745,6 +787,9 @@ struct SchedRunner<B: InferenceBackend> {
     spec_stats: SpecStats,
     dcut: DCutController,
     active_moe_routing: MoeRoutingConfig,
+    loop_steer_cfg: LoopSteerConfig,
+    loop_steer_tokens: LoopSteerTokens,
+    loop_steer_stats: LoopSteerGlobalStats,
 
     rng_counter: u64,
 }
@@ -894,6 +939,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             ],
         );
 
+        let loop_steer_summary = req.loop_steer.summary();
         let done = DoneStats {
             prompt_tokens: req.prompt_ids.len(),
             cached_tokens: cached_tok,
@@ -904,6 +950,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             ttft_ms,
             finish_reason: req.finish_reason.clone(),
             text: std::mem::take(&mut req.emitted),
+            loop_steer: loop_steer_summary,
         };
         req.send_event(StreamEvent::Done(done));
     }
@@ -985,6 +1032,56 @@ impl<B: InferenceBackend> SchedRunner<B> {
             }
         }
 
+        if !finished && n_kept > 0 {
+            let new_slice = &req.gen_ids[req.gen_ids.len() - n_kept..];
+            if let Some(ev) = req.loop_steer.observe_after_emit(
+                &req.gen_ids,
+                new_slice,
+                &req.emitted,
+                &self.loop_steer_cfg,
+                &self.loop_steer_tokens,
+            ) {
+                self.loop_steer_stats.steers_total += 1;
+                if ev.injected_think_pivot {
+                    self.loop_steer_stats.think_pivots_total += 1;
+                } else {
+                    self.loop_steer_stats.content_escapes_total += 1;
+                }
+                if ev.forced_eos {
+                    self.loop_steer_stats.forced_eos_total += 1;
+                }
+                self.flux.emit(
+                    "loop_steer",
+                    &[
+                        ("req_id", json!(req.req_id)),
+                        ("model", json!(self.model_id)),
+                        ("steer_num", json!(ev.steer_num)),
+                        ("in_think", json!(ev.in_think)),
+                        ("injected_think_pivot", json!(ev.injected_think_pivot)),
+                        ("forced_eos", json!(ev.forced_eos)),
+                        ("reason", json!(ev.detection.reason)),
+                        ("period", json!(ev.detection.period)),
+                        ("trigger_pos", json!(ev.trigger_pos)),
+                    ],
+                );
+                if let Some(ref log_path) = self.loop_steer_cfg.harvest_log_path {
+                    let preview_start = req.emitted.len().saturating_sub(240);
+                    let mut boundary = preview_start;
+                    while boundary < req.emitted.len() && !req.emitted.is_char_boundary(boundary) {
+                        boundary += 1;
+                    }
+                    append_harvest_record(
+                        log_path,
+                        &self.model_id,
+                        &req.req_id,
+                        req.prompt_ids.len(),
+                        &ev,
+                        &req.emitted[boundary..],
+                    );
+                }
+            }
+        }
+
         (finished, n_kept)
     }
 
@@ -1044,6 +1141,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     ttft_ms: 0.0,
                     finish_reason: "cancelled".to_string(),
                     text: String::new(),
+                    loop_steer: req.loop_steer.summary(),
                 };
                 req.send_event(StreamEvent::Done(done));
                 continue;
@@ -1098,6 +1196,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
             self.slot_is_interactive[slot] = interactive;
             self.slot_acquired_at[slot] = Some(Instant::now());
             self.stats.requests_admitted += 1;
+            if req.loop_steer.enabled {
+                self.loop_steer_stats.requests_enabled += 1;
+            }
 
             let info = &mut self.slot_info[slot];
             info.is_processing = true;
@@ -1620,6 +1721,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 .spec_stats
                 .to_json(self.spec_enabled, self.spec_k, &self.spec_drafter),
             active_moe_routing: self.active_moe_routing,
+            loop_steer: self.loop_steer_stats.to_health_json(&self.loop_steer_cfg),
         };
         *self.snapshot.write() = snap;
     }
@@ -1699,6 +1801,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     && batch_len <= self.spec_max_batch
                     && batch_len == 1
                     && !self.decoding[0].sampling.needs_host_sampling()
+                    && !self.decoding[0].loop_steer.needs_non_spec_step()
                 {
                     let mut req = self.decoding.remove(0);
                     let req_interactive = req.is_interactive();
@@ -1750,14 +1853,25 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     let mut still_alive = Vec::with_capacity(batch_len);
                     for (group_routing, mut batch) in routing_groups {
                         let g_len = batch.len();
-                        let use_host_sample = batch.iter().any(|r| r.sampling.needs_host_sampling());
+                        let mut eff_sampling: Vec<Option<SamplingParams>> =
+                            Vec::with_capacity(g_len);
+                        for r in batch.iter_mut() {
+                            eff_sampling.push(r.loop_steer.next_escape_sampling(&r.sampling));
+                        }
+                        let use_host_sample = batch.iter().enumerate().any(|(bi, r)| {
+                            eff_sampling[bi]
+                                .as_ref()
+                                .unwrap_or(&r.sampling)
+                                .needs_host_sampling()
+                        });
 
                         for (bi, r) in batch.iter_mut().enumerate() {
+                            let sp = eff_sampling[bi].as_ref().unwrap_or(&r.sampling);
                             c_slots[bi] = r.slot.unwrap_or(0) as i32;
                             c_toks[bi] = r.next_tok;
                             c_pos[bi] = r.hist.len().saturating_sub(1) as i32;
-                            c_temps[bi] = r.sampling.effective_gpu_temperature();
-                            c_top_ps[bi] = r.sampling.top_p;
+                            c_temps[bi] = sp.effective_gpu_temperature();
+                            c_top_ps[bi] = sp.top_p;
                             c_seeds[bi] = if let Some(st) = r.seed_state.as_mut() {
                                 *st = st.wrapping_add(0x9E3779B97F4A7C15);
                                 *st
@@ -1772,8 +1886,11 @@ impl<B: InferenceBackend> SchedRunner<B> {
                         } else if use_host_sample {
                             let hists: Vec<&[i32]> =
                                 batch.iter().map(|r| r.hist.as_slice()).collect();
-                            let params: Vec<&SamplingParams> =
-                                batch.iter().map(|r| &r.sampling).collect();
+                            let params: Vec<&SamplingParams> = batch
+                                .iter()
+                                .enumerate()
+                                .map(|(bi, r)| eff_sampling[bi].as_ref().unwrap_or(&r.sampling))
+                                .collect();
                             let gen_ids: Vec<&[i32]> =
                                 batch.iter().map(|r| r.gen_ids.as_slice()).collect();
                             self.backend.batch_decode_host_sampled(
@@ -1834,7 +1951,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
                                 if let Some(slot) = r.slot {
                                     self.slot_info[slot].pos = r.hist.len();
                                 }
-                                let tok_id = c_out[bi];
+                                // Substitute queued reflection-pivot or clean-EOS token AFTER
+                                // decode_batch has updated the KV cache for the previous r.next_tok.
+                                let tok_id = r.loop_steer.pop_forced().unwrap_or(c_out[bi]);
                                 let (finished, _) = self.emit_tokens_batch(&mut r, &[tok_id]);
                                 if finished {
                                     self.finish_req(r, None);
