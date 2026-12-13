@@ -1131,6 +1131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeal-quant-stream"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "zeal-server"
 version = "0.1.0"
 dependencies = [
