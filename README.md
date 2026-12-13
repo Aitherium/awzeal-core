@@ -1,6 +1,6 @@
 # awzeal
 
-**A zero-PyTorch, zero-llama.cpp-runtime C/CUDA inference engine for ternary and hybrid (Gated DeltaNet + attention) language models, with co-resident vision, embeddings, speech and other modality kernels in one CUDA context.**
+**A zero-PyTorch, zero-llama.cpp-runtime C/CUDA/Vulkan/HIP inference engine for ternary and hybrid (Gated DeltaNet + attention) language models, with co-resident vision, embeddings, speech and other modality kernels in one context.**
 
 From `v1.1` onward, `main` is dual-licensed under **`AGPL-3.0-or-later`** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)) **or** a **commercial license from Aitherium** (see [`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)). The tag **`v1.0.0`** stays available under **Apache-2.0** for good, as the permanent defensive-publication baseline. Every technique in the engine is also written up in [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md), so it stays free for everyone to use and nobody can patent it.
 
@@ -11,8 +11,9 @@ From `v1.1` onward, `main` is dual-licensed under **`AGPL-3.0-or-later`** (see [
 | Path | Contents |
 |---|---|
 | `src/portable/` | `bonsai.c` is the freestanding C core (no libc, caller-supplied arena). It loads GGUF Qwen3 / Qwen3.5 / Ternary-Bonsai models with PTQ1_0, PQ2_0, Q2_0, Q1_0 and Q8_0 weights, and does BPE tokenization, AVX2 (x86-64) and portable scalar (aarch64) matmuls and Gated DeltaNet. |
-| `src/cuda/` | CUDA backends. `awzeal_cuda_hooks.cu` is the single translation unit for `libawzeal_cuda.so` and pulls in `awzeal_gpu_fwd.cu`, `awzeal_batch.cu`, `awzeal_mmproj.cu` and `awzeal_worldmodel.cu`. The rest: `awzeal_qwen4_*.cu` (Qwen4-35B-A3B MoE, paged ternary KV, sparse attention), `awzeal_embed.cu`, `awzeal_whisper.cu`, `awzeal_phoneme.cu`, `awzeal_chatterbox_t3.cu`, and TensorRT-runtime modality engines (`awzeal_{kokoro,sana,acestep,...}.cu`). |
-| `src/cli/` | `awzeal-bench`, a standalone C benchmark and parity CLI. |
+| `src/cuda/` | CUDA + AMD ROCm HIP backends. `awzeal_cuda_hooks.cu` is the single translation unit for `libawzeal_cuda.so` and pulls in `awzeal_gpu_fwd.cu`, `awzeal_batch.cu`, `awzeal_mmproj.cu` and `awzeal_worldmodel.cu`. `awzeal_hip_compat.h` provides the thin ROCm HIP compatibility shim (`make hip`). The rest: `awzeal_qwen4_*.cu` (Qwen4-35B-A3B MoE, paged ternary KV, sparse attention), `awzeal_embed.cu`, `awzeal_whisper.cu`, `awzeal_phoneme.cu`, `awzeal_chatterbox_t3.cu`, and TensorRT-runtime modality engines (`awzeal_{kokoro,sana,acestep,...}.cu`). |
+| `src/vulkan/` | **Zero-SDK pure-C Vulkan 1.1+ compute backend (`libawzeal_vulkan.so`, `make vulkan`)** — dynamically loads `libvulkan.so.1` via `dlopen` (zero Vulkan SDK required to compile), embeds a validated SPIR-V 1.3 compute shader (`shaders/awzeal_matmul.wgsl` → `awzeal_matmul_spv.h`) covering all 5 `bonsai.c` quantization formats (`PTQ1_0`, `PQ2_0`, `Q2_0`, `Q1_0`, `Q8_0`) across AMD, Intel, Apple MoltenVK, NVIDIA, and Mesa `llvmpipe`, with ReBAR/staging weight caching and explicit Vulkan memory barriers for ARM64 unified-memory coherency. |
+| `src/cli/` | `awzeal-bench` and `bz_cli` (standalone C CLI auto-detecting both `libawzeal_cuda.so` and `libawzeal_vulkan.so`). |
 | `src/nitrous/` | A small C helper library for the duplex voice path. |
 | `rust/awzeal-d/` | **Native Rust Plane 1 inference daemon (`awzeal-d` + `zeal-ffi`, `GPL-3.0-only`, 3.45 MiB binary)** — evicts Python from the inference hot path via direct `dlopen` FFI to `libawzeal_qwen4_v2.so` + dedicated OS-thread GPU scheduler (`174.37 tok/s` median / `179.08 tok/s` peak `batch=1` live on RTX 5090, `100%` byte-identical greedy parity across 6/6 trials, `20.5%` faster cold load, `-1.12 GiB` live RSS). Includes drop-in systemd unit (`systemd/awzeal-d.service`) and bare-metal `awnix` Quadlet (`quadlets/aither-awzeal-35b.container`). Live RTX 5090 & 3-Plane receipts: https://awzeal.a30.run/ · Awnixmas Day 3: https://www.openaw.org/nixmas/day/3 |
 | `python/` | OpenAI-compatible servers: `awzeal_serve.py` (Bonsai/Qwen3.5) and `awzeal_qwen4_v2_serve.py` (Qwen4 MoE). Also the control plane (`awzeal_plane.py`: priority lanes, preemption, NVML telemetry, SSE) and the ctypes engine wrappers. |
@@ -27,8 +28,31 @@ No model weights, TensorRT engine plans or NVIDIA SDK files are included. Downlo
 Requirements:
 
 - Linux x86-64 or aarch64, `gcc` and `make`.
-- For GPU builds, the CUDA Toolkit ≥ 12.9 (`nvcc`, cuBLAS).
+- For Vulkan GPU builds (`make vulkan`): **zero SDK required** — builds with plain `gcc`, dynamically loads `libvulkan.so.1` at runtime.
+- For NVIDIA CUDA builds (`make cuda`): CUDA Toolkit ≥ 12.9 (`nvcc`, cuBLAS).
+- For AMD ROCm HIP builds (`make hip`): ROCm `hipcc`.
 - TensorRT 10.x only for the `trt` targets.
+
+### Zero-SDK Vulkan 1.1+ GPU (AMD / Intel / Apple MoltenVK / NVIDIA / Lavapipe)
+
+```bash
+make cpu vulkan
+# -> build/libawzeal_bonsai.so  build/libawzeal_vulkan.so  build/bz_cli
+
+# Verify all 5 quantization formats (PTQ1_0, PQ2_0, Q2_0, Q1_0, Q8_0):
+gcc -O2 -Isrc tests/test_vulkan_parity.c -Lbuild -lawzeal_vulkan -Wl,-rpath,build -lm -ldl -o build/test_vulkan_parity
+./build/test_vulkan_parity
+
+# Run AitherBits-4B-v2 (or any bonsai.c GGUF) on Vulkan — zero CUDA required:
+./build/bz_cli ./build/libawzeal_bonsai.so /path/to/AitherBits-4B-v2-Qwen35-PTQ1_0.gguf \
+  "In one sentence, what is a GPU?" 24 12 ./build/libawzeal_vulkan.so 2048 0
+```
+
+### AMD ROCm HIP (optional)
+
+```bash
+make cpu hip HIP_ARCH=gfx1100   # or gfx1201 / gfx942
+```
 
 ### CPU only (no CUDA)
 
@@ -143,6 +167,7 @@ Every number below links to a raw log under [`docs/benchmarks/raw/`](docs/benchm
 |---|---|---|---|---|---|---|
 | RTX 5090 (sm_120, 32 GB GDDR7) | `aitherzeal-35b` | **19.79** (min 18.92, max 20.50; 5 isolated trials) | 19.79 | 0.750 s | 99% util, 29.8 GiB used | [rtx5090-aitherzeal35b-b1-20261205T022515Z.json](docs/benchmarks/raw/throughput/rtx5090-aitherzeal35b-b1-20261205T022515Z.json) |
 | DGX Spark GB10 (sm_121, 128 GB unified) | `AitherBits-4B-Qwen35-PTQ1_0` (`bz_cli` + `libawzeal_cuda.so`, FP16 KV) | **24.34** (128-token run; 3 prompts 24.32-25.13) | — | — | 96% util (co-resident server) | [gb10_cuda_bench.log](docs/benchmarks/raw/gb10-aitherbits-4b/gb10_cuda_bench.log) |
+| DGX Spark GB10 (`NVIDIA GB10`, Vulkan 1.4, **zero CUDA**) | [`AitherBits-4B-v2-Qwen35-PTQ1_0`](https://huggingface.co/Aitherium/AitherBits-4B-v2-PTQ1_0) (`2,571,373,856 B`, `bz_cli` + `libawzeal_vulkan.so`) | **1.74** (`batch=1` decode vs `1.21` 12T CPU; prefill **6.0 tok/s** vs `1.3` CPU = **4.6×**) | — | — | 100% exact greedy token parity (`24/24` + `16/16` IDs byte-identical to CPU; all 5 quant formats verified on GB10 + Mesa `llvmpipe`) | [`tests/test_vulkan_parity.c`](tests/test_vulkan_parity.c) |
 
 _"Isolated" means no other request was active in the same server before or after the trial. The GPU itself was shared with other co-resident services (see the load column), so these figures are a lower bound for a dedicated GPU. No aggregate multi-slot figure is published in this revision._
 
