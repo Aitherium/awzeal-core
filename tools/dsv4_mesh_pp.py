@@ -188,6 +188,7 @@ def load_pp_stage(
     n_slots: int = 1,
     capture: bool = False,
     engram_gguf: str = "",
+    no_engram: bool = False,
 ):
     kvs, tensors, data_start = parse_gguf(gguf_path)
     arch = kvs.get("general.architecture", "deepseek41")
@@ -249,34 +250,44 @@ def load_pp_stage(
     fd = -1 if is_http else os.open(gguf_path, os.O_RDONLY)
     engram_fd = -1
     if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
-        if engram_gguf:
-            _, e_tensors, e_data_start = parse_gguf(engram_gguf)
-            engram_fd = os.open(engram_gguf, os.O_RDONLY)
-            e_offs = [e_data_start + e_tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
-            e_wt = [e_tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+        has_inline_engram = (not is_http) and all(f"blk.{lid}.engram_embd.weight" in tensors for lid in e_lids)
+        if no_engram:
+            print(f"[pp-stage] Engram disabled via --no-engram (layers={e_lids})", flush=True)
+        elif not engram_gguf and not has_inline_engram:
+            print(
+                f"[pp-stage] Engram tables absent from {gguf_path} and --engram-gguf not set; "
+                f"running in no-Engram mode (layers={e_lids})",
+                flush=True,
+            )
         else:
-            engram_fd = os.dup(fd)
-            e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
-            e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
-        mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
-        primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
-        offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
-        tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
-        lib.dsv4_configure_engram(
-            h, engram_fd, len(e_lids),
-            (ctypes.c_int32 * len(e_lids))(*e_lids),
-            (ctypes.c_uint64 * len(e_offs))(*e_offs),
-            (ctypes.c_int32 * len(e_wt))(*e_wt),
-            int(kvs[f"{arch}.engram.max_ngram_size"]),
-            int(kvs[f"{arch}.engram.n_heads"]),
-            int(kvs[f"{arch}.engram.head_dim"]),
-            int(kvs[f"{arch}.engram.pad_id"]),
-            (ctypes.c_uint64 * len(mults))(*mults), len(mults),
-            (ctypes.c_uint32 * len(primes))(*primes),
-            (ctypes.c_uint32 * len(offs))(*offs), len(primes),
-            (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
-        )
-        print(f"[pp-stage] Engram configured from {engram_gguf or gguf_path} (fd={engram_fd}, layers={e_lids})", flush=True)
+            if engram_gguf:
+                _, e_tensors, e_data_start = parse_gguf(engram_gguf)
+                engram_fd = os.open(engram_gguf, os.O_RDONLY)
+                e_offs = [e_data_start + e_tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+                e_wt = [e_tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+            else:
+                engram_fd = os.dup(fd)
+                e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+                e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+            mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
+            primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
+            offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
+            tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
+            lib.dsv4_configure_engram(
+                h, engram_fd, len(e_lids),
+                (ctypes.c_int32 * len(e_lids))(*e_lids),
+                (ctypes.c_uint64 * len(e_offs))(*e_offs),
+                (ctypes.c_int32 * len(e_wt))(*e_wt),
+                int(kvs[f"{arch}.engram.max_ngram_size"]),
+                int(kvs[f"{arch}.engram.n_heads"]),
+                int(kvs[f"{arch}.engram.head_dim"]),
+                int(kvs[f"{arch}.engram.pad_id"]),
+                (ctypes.c_uint64 * len(mults))(*mults), len(mults),
+                (ctypes.c_uint32 * len(primes))(*primes),
+                (ctypes.c_uint32 * len(offs))(*offs), len(primes),
+                (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
+            )
+            print(f"[pp-stage] Engram configured from {engram_gguf or gguf_path} (fd={engram_fd}, layers={e_lids})", flush=True)
 
     def _pread(nb: int, off: int) -> bytes:
         return http_rdr.pread(nb, off) if http_rdr is not None else os.pread(fd, nb, off)
@@ -334,6 +345,7 @@ def run_worker(args) -> None:
         lib, args.gguf, args.layer_start, args.layer_end,
         has_embed=0, has_head=args.has_head, max_ctx=args.max_ctx, capture=args.capture,
         engram_gguf=args.engram_gguf,
+        no_engram=getattr(args, "no_engram", False),
     )
     hc_dim = hc * n_embd
     in_h_f32 = np.empty(hc_dim, dtype=np.float32)
@@ -407,8 +419,12 @@ def run_worker(args) -> None:
             os.close(engram_fd)
 
 
-def load_gguf_tokenizer(path: str) -> tuple[list[str], list[str]]:
+def load_gguf_tokenizer_meta(path: str) -> tuple[list[str], list[str], str, int | None, int | None, str]:
     tokens, merges = [], []
+    chat_template = ""
+    bos_id: int | None = None
+    eos_id: int | None = None
+    general_name = ""
     with _open_gguf_src(path) as f:
         magic, ver, _, n_kv = struct.unpack("<4sIQQ", f.read(24))
         assert magic == b"GGUF" and ver == 3
@@ -443,14 +459,29 @@ def load_gguf_tokenizer(path: str) -> tuple[list[str], list[str]]:
                 et, cnt = struct.unpack("<IQ", f.read(12))
                 assert et == 8
                 merges = [read_str() for _ in range(cnt)]
+            elif k == "tokenizer.chat_template" and vt == 8:
+                chat_template = read_str()
+            elif k == "tokenizer.ggml.bos_token_id" and vt in (4, 5):
+                bos_id = struct.unpack("<I" if vt == 4 else "<i", f.read(4))[0]
+            elif k == "tokenizer.ggml.eos_token_id" and vt in (4, 5):
+                eos_id = struct.unpack("<I" if vt == 4 else "<i", f.read(4))[0]
+            elif k == "general.name" and vt == 8:
+                general_name = read_str()
             else:
                 skip_val(vt)
+    return tokens, merges, chat_template, bos_id, eos_id, general_name
+
+
+def load_gguf_tokenizer(path: str) -> tuple[list[str], list[str]]:
+    tokens, merges, _, _, _, _ = load_gguf_tokenizer_meta(path)
     return tokens, merges
 
 
 class GgufBpeTokenizer:
     def __init__(self, path: str):
-        self.vocab, merges = load_gguf_tokenizer(path)
+        import json
+        import re
+        self.vocab, merges, self.chat_template, bos_meta, eos_meta, self.general_name = load_gguf_tokenizer_meta(path)
         self.tok2id = {s: i for i, s in enumerate(self.vocab)}
         self.ranks = {tuple(m.split(" ", 1)): i for i, m in enumerate(merges) if " " in m}
         bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
@@ -463,10 +494,50 @@ class GgufBpeTokenizer:
                 n += 1
         self.b2u = {b: chr(c) for b, c in zip(bs, cs)}
         self.u2b = {chr(c): b for b, c in zip(bs, cs)}
-        self.bos_id = self.tok2id.get("<｜begin▁of▁sentence｜>", 0)
-        self.eos_id = self.tok2id.get("<｜end▁of▁sentence｜>", 1)
+        self.bos_id = bos_meta if bos_meta is not None else self.tok2id.get("<｜begin▁of▁sentence｜>", 0)
+        self.eos_id = eos_meta if eos_meta is not None else self.tok2id.get("<｜end▁of▁sentence｜>", 1)
+        self._bpe_cache: dict[str, list[str]] = {}
+        self._pre_re = re.compile(r"\r\n|\n+|\s+(?!\S)| ?(?:[^\W\d_]+(?:'[^\W\d_]+)?|\d{1,3}|[^\s\w]+|_)|\s+")
+
+        # Collect active special/control tokens (excluding placeholder slots) for atomic tokenization
+        special_strs = []
+        for idx, s in enumerate(self.vocab):
+            if not s or "place▁holder" in s or "place_holder" in s:
+                continue
+            if idx in (0, 1, 2) or (128799 <= idx <= 128846) or (s.startswith("<｜") and s.endswith("｜>")):
+                special_strs.append(s)
+        for extra in ("<think>", "</think>", "｜DSML｜"):
+            if extra in self.tok2id and extra not in special_strs:
+                special_strs.append(extra)
+        special_strs.sort(key=len, reverse=True)
+        self._special_set = set(special_strs)
+        self._special_ids = {self.tok2id[s] for s in special_strs}
+        self._special_re = re.compile("(" + "|".join(re.escape(s) for s in special_strs) + ")") if special_strs else None
+
+        self._jinja_tmpl = None
+        self.chat_template_source = "1214-fallback"
+        if self.chat_template:
+            try:
+                import jinja2
+                env = jinja2.Environment(
+                    autoescape=False,
+                    trim_blocks=False,
+                    lstrip_blocks=False,
+                    extensions=["jinja2.ext.loopcontrols"],
+                )
+                def _raise_exc(msg):
+                    raise ValueError(str(msg))
+                env.globals["raise_exception"] = _raise_exc
+                env.filters["tojson"] = lambda v: json.dumps(v, ensure_ascii=False)
+                self._jinja_tmpl = env.from_string(self.chat_template)
+                self.chat_template_source = "gguf-jinja2"
+            except Exception as exc:
+                print(f"[tok] jinja2 chat_template compile fallback ({exc}); using built-in 1214 formatter", flush=True)
 
     def _bpe(self, word: str) -> list[str]:
+        cached = self._bpe_cache.get(word)
+        if cached is not None:
+            return cached
         syms = list(word)
         while len(syms) > 1:
             best_i, best_r = -1, 10**9
@@ -477,12 +548,13 @@ class GgufBpeTokenizer:
             if best_i < 0:
                 break
             syms = syms[:best_i] + [syms[best_i] + syms[best_i + 1]] + syms[best_i + 2 :]
+        if len(self._bpe_cache) < 65536:
+            self._bpe_cache[word] = syms
         return syms
 
     def encode_text(self, text: str) -> list[int]:
-        import re
         ids = []
-        for chunk in re.findall(r"\s+|[^\s]+", text):
+        for chunk in self._pre_re.findall(text):
             u = "".join(self.b2u[b] for b in chunk.encode("utf-8"))
             for p in self._bpe(u):
                 tid = self.tok2id.get(p)
@@ -490,45 +562,101 @@ class GgufBpeTokenizer:
                     ids.append(tid)
         return ids
 
-    def encode_chat(self, messages: list[dict], enable_thinking: bool = False) -> list[int]:
-        ids = [self.bos_id]
-        sys_parts = [m.get("content", "") for m in messages if m.get("role") == "system" and m.get("content")]
-        if sys_parts:
-            ids.extend(self.encode_text("\n\n".join(sys_parts) + "\n\n"))
-        for m in messages:
+    def encode_with_special(self, text: str) -> list[int]:
+        if not self._special_re:
+            return self.encode_text(text)
+        ids = []
+        for part in self._special_re.split(text):
+            if not part:
+                continue
+            if part in self._special_set:
+                ids.append(self.tok2id[part])
+            else:
+                ids.extend(self.encode_text(part))
+        return ids
+
+    def render_chat_prompt(
+        self,
+        messages: list[dict],
+        enable_thinking: bool = False,
+        reasoning_effort: str | int | None = None,
+        tools: list[dict] | None = None,
+        drop_thinking: bool = True,
+    ) -> str:
+        if self._jinja_tmpl is not None:
+            effort = reasoning_effort if reasoning_effort is not None else ("high" if enable_thinking else "none")
+            return self._jinja_tmpl.render(
+                messages=messages,
+                add_generation_prompt=True,
+                thinking_mode="thinking" if enable_thinking else "chat",
+                enable_thinking=enable_thinking,
+                drop_thinking=drop_thinking,
+                reasoning_effort=effort,
+                tools=tools,
+            )
+        parts = ["<｜begin▁of▁sentence｜>"]
+        has_leading_sys = bool(messages) and messages[0].get("role") == "system"
+        if enable_thinking or has_leading_sys:
+            parts.append("<｜System｜>")
+        if enable_thinking:
+            effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
+            budget = reasoning_effort if isinstance(reasoning_effort, int) else effort_map.get(str(reasoning_effort or "high"), 75)
+            parts.append(f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+        for idx, m in enumerate(messages):
             role = m.get("role", "user")
             content = m.get("content") or ""
+            if isinstance(content, list):
+                content = "\n\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             if role == "system":
-                continue
+                if idx > 0:
+                    parts.append("<｜System｜>")
+                parts.append(content)
             elif role == "user":
-                u_tok = self.tok2id.get("<｜User｜>")
-                if u_tok is not None:
-                    ids.append(u_tok)
-                ids.extend(self.encode_text(content))
+                parts.append("<｜User｜>" + content)
             elif role == "assistant":
-                a_tok = self.tok2id.get("<｜Assistant｜>")
-                if a_tok is not None:
-                    ids.append(a_tok)
-                ids.extend(self.encode_text(content))
-                ids.append(self.eos_id)
-        a_tok = self.tok2id.get("<｜Assistant｜>")
-        if a_tok is not None:
-            ids.append(a_tok)
-        if not enable_thinking:
-            for t in ("<think>", "Ċ", "</think>", "Ċ"):
-                tid = self.tok2id.get(t)
-                if tid is not None:
-                    ids.append(tid)
-        return ids
+                parts.append(content + "<｜end▁of▁sentence｜>")
+            if idx == len(messages) - 1 or messages[idx + 1].get("role") == "assistant":
+                if role == "user" or (role == "system" and idx > 0):
+                    is_last = (idx == len(messages) - 1)
+                    parts.append("<｜Assistant｜>" + ("<think>" if (enable_thinking and is_last) else "</think>"))
+        return "".join(parts)
+
+    def encode_chat(
+        self,
+        messages: list[dict],
+        enable_thinking: bool = False,
+        reasoning_effort: str | int | None = None,
+        tools: list[dict] | None = None,
+        drop_thinking: bool = True,
+    ) -> list[int]:
+        prompt = self.render_chat_prompt(
+            messages,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            drop_thinking=drop_thinking,
+        )
+        return self.encode_with_special(prompt)
+
+    def decode_token_bytes(self, tid: int) -> bytes:
+        if not (0 <= tid < len(self.vocab)):
+            return b""
+        if tid in (self.bos_id, self.eos_id, 0, 1, 2):
+            return b""
+        tok = self.vocab[tid]
+        if tid in self._special_ids:
+            return tok.encode("utf-8")
+        raw = bytearray()
+        for ch in tok:
+            b = self.u2b.get(ch)
+            if b is not None:
+                raw.append(b)
+        return bytes(raw)
 
     def decode(self, ids: list[int]) -> str:
         raw = bytearray()
         for tid in ids:
-            if 0 <= tid < len(self.vocab):
-                for ch in self.vocab[tid]:
-                    b = self.u2b.get(ch)
-                    if b is not None:
-                        raw.append(b)
+            raw.extend(self.decode_token_bytes(tid))
         return raw.decode("utf-8", "replace")
 
 
@@ -543,6 +671,7 @@ def run_coordinator(args) -> None:
         lib, args.gguf, args.layer_start, args.layer_end,
         has_embed=1, has_head=0, max_ctx=args.max_ctx, capture=args.capture,
         engram_gguf=args.engram_gguf,
+        no_engram=getattr(args, "no_engram", False),
     )
     hc_dim = hc * n_embd
     out_h_f32 = np.empty(hc_dim, dtype=np.float32)
@@ -674,6 +803,7 @@ def run_single(args) -> None:
         lib, args.gguf, 0, 40,
         has_embed=1, has_head=1, max_ctx=args.max_ctx, capture=args.capture,
         engram_gguf=args.engram_gguf,
+        no_engram=getattr(args, "no_engram", False),
     )
     out_tok = ctypes.c_int32(0)
     prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
@@ -747,9 +877,10 @@ def run_serve_gguf(args) -> None:
 
 
 def run_openai_coordinator(args) -> None:
+    import codecs
     import json
     import threading
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
     lib = bind_dsv4_lib(args.lib)
     tok = GgufBpeTokenizer(args.gguf)
@@ -757,14 +888,27 @@ def run_openai_coordinator(args) -> None:
         lib, args.gguf, args.layer_start, args.layer_end,
         has_embed=1, has_head=0, max_ctx=args.max_ctx, capture=args.capture,
         engram_gguf=args.engram_gguf,
+        no_engram=getattr(args, "no_engram", False),
     )
     hc_dim = hc * n_embd
     out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
     out_pre = np.empty(hc, dtype=np.float32)
-    sock = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    default_model_id = getattr(args, "model_id", "") or (
+        "aitherapex-552b-1214-full384"
+        if ("1214" in (tok.general_name or "") or "1214" in args.gguf)
+        else "aitherapex-552b-full384"
+    )
+    started_ts = int(time.time())
+
+    def _connect_peer() -> socket.socket:
+        s = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return s
+
+    sock_box = [_connect_peer()]
     lock = threading.Lock()
-    stats = {"requests": 0, "last_tps": 0.0, "last_ttft_ms": 0.0}
+    stats = {"requests": 0, "last_tps": 0.0, "last_prefill_tps": 0.0, "last_ttft_ms": 0.0}
 
     def step_remote(tid: int, pos: int, comp_log: int) -> int:
         rc = lib.dsv4_pp_step_fp16(
@@ -773,13 +917,37 @@ def run_openai_coordinator(args) -> None:
         )
         assert rc == 0
         flags = (1 if comp_log else 0) | 2
-        sock.sendall(struct.pack("<4i", 0, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes())
-        return struct.unpack("<i", recv_exact(sock, 4))[0]
+        pkt = struct.pack("<4i", 0, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes()
+        for attempt in range(2):
+            try:
+                sock_box[0].sendall(pkt)
+                return struct.unpack("<i", recv_exact(sock_box[0], 4))[0]
+            except (ConnectionError, OSError):
+                if attempt == 1:
+                    raise
+                try:
+                    sock_box[0].close()
+                except OSError:
+                    pass
+                sock_box[0] = _connect_peer()
+        raise RuntimeError("unreachable")
+
+    def _resolve_thinking(body: dict) -> bool:
+        if "enable_thinking" in body and body["enable_thinking"] is not None:
+            return bool(body["enable_thinking"])
+        if "thinking" in body and body["thinking"] is not None:
+            return bool(body["thinking"])
+        if body.get("thinking_mode") in ("thinking", "chat"):
+            return body["thinking_mode"] == "thinking"
+        ctk = body.get("chat_template_kwargs") or {}
+        if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+            return bool(ctk["enable_thinking"])
+        return False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def _send(self, code: int, obj: dict):
-            raw = json.dumps(obj).encode("utf-8")
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -787,68 +955,246 @@ def run_openai_coordinator(args) -> None:
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path.rstrip("/") in ("/health", "/v1/models"):
-                self._send(200, {"status": "ok", "model": "aitherapex-552b-full384", "mode": "2node-pp-fp16", **stats})
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/health":
+                self._send(200, {
+                    "status": "ok",
+                    "model": default_model_id,
+                    "gguf_name": tok.general_name or os.path.basename(args.gguf),
+                    "gguf_path": args.gguf,
+                    "mode": "2node-pp-fp16",
+                    "peer": f"{args.peer_host}:{args.peer_port}",
+                    "max_ctx": args.max_ctx,
+                    "engram_enabled": engram_fd >= 0,
+                    "chat_template": tok.chat_template_source,
+                    **stats,
+                })
+            elif path == "/v1/models":
+                self._send(200, {
+                    "object": "list",
+                    "status": "ok",
+                    "model": default_model_id,
+                    "engram_enabled": engram_fd >= 0,
+                    "chat_template": tok.chat_template_source,
+                    "data": [{
+                        "id": default_model_id,
+                        "object": "model",
+                        "created": started_ts,
+                        "owned_by": "aitherium",
+                        "max_model_len": args.max_ctx,
+                        "gguf_name": tok.general_name or os.path.basename(args.gguf),
+                    }],
+                })
             else:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path.rstrip("/") != "/v1/chat/completions":
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path != "/v1/chat/completions":
                 self._send(404, {"error": "not found"}); return
             n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n))
+            try:
+                body = json.loads(self.rfile.read(n))
+            except Exception as exc:
+                self._send(400, {"error": f"invalid json: {exc}"}); return
             msgs = body.get("messages") or []
-            max_toks = min(int(body.get("max_tokens") or 512), args.max_ctx - 64)
-            enable_think = bool(body.get("enable_thinking", False))
-            prompt_ids = tok.encode_chat(msgs, enable_thinking=enable_think)
+            req_max = body.get("max_tokens") or body.get("max_completion_tokens") or 512
+            enable_think = _resolve_thinking(body)
+            reasoning_effort = body.get("reasoning_effort")
+            tools = body.get("tools")
+            stream = bool(body.get("stream", False))
+            stop_raw = body.get("stop")
+            stop_seqs = [stop_raw] if isinstance(stop_raw, str) else ([s for s in stop_raw if isinstance(s, str) and s] if isinstance(stop_raw, list) else [])
+            resp_model = body.get("model") or default_model_id
+
+            prompt_ids = tok.encode_chat(
+                msgs,
+                enable_thinking=enable_think,
+                reasoning_effort=reasoning_effort,
+                tools=tools,
+            )
             if len(prompt_ids) >= args.max_ctx - 8:
                 prompt_ids = prompt_ids[-(args.max_ctx - 64):]
+            max_toks = min(int(req_max), max(1, args.max_ctx - len(prompt_ids) - 1))
+            created = int(time.time())
+
             with lock:
+                req_num = stats["requests"] + 1
+                req_id = f"chatcmpl-pp-{req_num}"
                 t0 = time.perf_counter()
                 pos = 0
                 next_tok = 0
                 for i, tid in enumerate(prompt_ids):
                     next_tok = step_remote(tid, pos, 1 if (i + 1 == len(prompt_ids)) else 0)
                     pos += 1
-                ttft_ms = (time.perf_counter() - t0) * 1000.0
-                gen_ids = []
+                ttft_s = time.perf_counter() - t0
+                ttft_ms = ttft_s * 1000.0
+                prefill_tps = len(prompt_ids) / ttft_s if ttft_s > 0 else 0.0
+
+                eos_ids = {tok.eos_id, 1, 2}
+                inc_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                gen_ids: list[int] = []
+                full_text = ""
                 finish = "length"
+
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    def _emit_chunk(delta: dict, finish_reason=None, usage=None):
+                        payload = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": resp_model,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                        }
+                        if usage is not None:
+                            payload["usage"] = usage
+                        self.wfile.write(("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+
+                    t_dec = time.perf_counter()
+                    sent_role = False
+                    try:
+                        if next_tok in eos_ids:
+                            finish = "stop"
+                        else:
+                            gen_ids.append(next_tok)
+                            piece = inc_dec.decode(tok.decode_token_bytes(next_tok), final=False)
+                            full_text += piece
+                            _emit_chunk({"role": "assistant", "content": piece}, None)
+                            sent_role = True
+                            if stop_seqs and any(s in full_text for s in stop_seqs):
+                                finish = "stop"
+                            else:
+                                for _ in range(max_toks - 1):
+                                    if pos >= args.max_ctx - 1:
+                                        break
+                                    next_tok = step_remote(next_tok, pos, 1)
+                                    pos += 1
+                                    if next_tok in eos_ids:
+                                        finish = "stop"
+                                        break
+                                    gen_ids.append(next_tok)
+                                    piece = inc_dec.decode(tok.decode_token_bytes(next_tok), final=False)
+                                    full_text += piece
+                                    if piece:
+                                        _emit_chunk({"content": piece}, None)
+                                    if stop_seqs and any(s in full_text for s in stop_seqs):
+                                        finish = "stop"
+                                        break
+                        tail = inc_dec.decode(b"", final=True)
+                        if tail:
+                            _emit_chunk({"role": "assistant", "content": tail} if not sent_role else {"content": tail}, None)
+                            sent_role = True
+                        if not sent_role:
+                            _emit_chunk({"role": "assistant", "content": ""}, None)
+                        dec_s = time.perf_counter() - t_dec
+                        decode_toks = max(0, len(gen_ids) - 1)
+                        tps = (decode_toks / dec_s) if (dec_s > 0 and decode_toks > 0) else (len(gen_ids) / dec_s if dec_s > 0 and gen_ids else 0.0)
+                        stats["requests"] = req_num
+                        stats["last_tps"] = round(tps, 2)
+                        stats["last_prefill_tps"] = round(prefill_tps, 2)
+                        stats["last_ttft_ms"] = round(ttft_ms, 1)
+                        usage = {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(gen_ids),
+                            "total_tokens": len(prompt_ids) + len(gen_ids),
+                        }
+                        _emit_chunk({}, finish, usage=usage)
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        dec_s = time.perf_counter() - t_dec
+                        tps = len(gen_ids) / dec_s if dec_s > 0 and gen_ids else 0.0
+                    print(
+                        f"[openai-pp] req#{req_num} stream=1 prompt={len(prompt_ids)} gen={len(gen_ids)} "
+                        f"finish={finish} ttft={ttft_ms:.0f}ms prefill={prefill_tps:.1f}t/s dec={tps:.2f}t/s",
+                        flush=True,
+                    )
+                    return
+
                 t_dec = time.perf_counter()
-                if next_tok in (tok.eos_id, 1, 2):
+                if next_tok in eos_ids:
                     finish = "stop"
                 else:
                     gen_ids.append(next_tok)
-                    for _ in range(max_toks - 1):
-                        if pos >= args.max_ctx - 1:
-                            break
-                        next_tok = step_remote(next_tok, pos, 1)
-                        pos += 1
-                        if next_tok in (tok.eos_id, 1, 2):
-                            finish = "stop"
-                            break
-                        gen_ids.append(next_tok)
+                    full_text += inc_dec.decode(tok.decode_token_bytes(next_tok), final=False)
+                    if stop_seqs and any(s in full_text for s in stop_seqs):
+                        finish = "stop"
+                    else:
+                        for _ in range(max_toks - 1):
+                            if pos >= args.max_ctx - 1:
+                                break
+                            next_tok = step_remote(next_tok, pos, 1)
+                            pos += 1
+                            if next_tok in eos_ids:
+                                finish = "stop"
+                                break
+                            gen_ids.append(next_tok)
+                            full_text += inc_dec.decode(tok.decode_token_bytes(next_tok), final=False)
+                            if stop_seqs and any(s in full_text for s in stop_seqs):
+                                finish = "stop"
+                                break
+                full_text += inc_dec.decode(b"", final=True)
+                for s in stop_seqs:
+                    idx = full_text.find(s)
+                    if idx >= 0:
+                        full_text = full_text[:idx]
                 dec_s = time.perf_counter() - t_dec
-                tps = len(gen_ids) / dec_s if dec_s > 0 and gen_ids else 0.0
-                stats["requests"] += 1
+                decode_toks = max(0, len(gen_ids) - 1)
+                tps = (decode_toks / dec_s) if (dec_s > 0 and decode_toks > 0) else (len(gen_ids) / dec_s if dec_s > 0 and gen_ids else 0.0)
+                stats["requests"] = req_num
                 stats["last_tps"] = round(tps, 2)
+                stats["last_prefill_tps"] = round(prefill_tps, 2)
                 stats["last_ttft_ms"] = round(ttft_ms, 1)
-            text = tok.decode(gen_ids)
-            print(f"[openai-pp] req#{stats['requests']} prompt={len(prompt_ids)} gen={len(gen_ids)} finish={finish} ttft={ttft_ms:.0f}ms tps={tps:.2f}", flush=True)
+
+            print(
+                f"[openai-pp] req#{req_num} stream=0 prompt={len(prompt_ids)} gen={len(gen_ids)} "
+                f"finish={finish} ttft={ttft_ms:.0f}ms prefill={prefill_tps:.1f}t/s dec={tps:.2f}t/s",
+                flush=True,
+            )
             self._send(200, {
-                "id": f"chatcmpl-pp-{stats['requests']}",
+                "id": req_id,
                 "object": "chat.completion",
-                "model": body.get("model", "aitherapex-552b-full384"),
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": len(gen_ids), "total_tokens": len(prompt_ids) + len(gen_ids)},
+                "created": created,
+                "model": resp_model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": full_text}, "finish_reason": finish}],
+                "usage": {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": len(gen_ids),
+                    "total_tokens": len(prompt_ids) + len(gen_ids),
+                },
+                "timings": {
+                    "ttft_ms": round(ttft_ms, 1),
+                    "prefill_tok_per_sec": round(prefill_tps, 2),
+                    "decode_tok_per_sec": round(tps, 2),
+                },
             })
 
-    srv = HTTPServer((args.host, args.port), Handler)
-    print(f"[openai-pp] READY on http://{args.host}:{args.port}/v1/chat/completions -> peer {args.peer_host}:{args.peer_port}", flush=True)
+    class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = _ReuseThreadingHTTPServer((args.host, args.port), Handler)
+    print(
+        f"[openai-pp] READY on http://{args.host}:{args.port}/v1/chat/completions "
+        f"model={default_model_id} gguf={args.gguf} template={tok.chat_template_source} "
+        f"engram={engram_fd >= 0} max_ctx={args.max_ctx} -> peer {args.peer_host}:{args.peer_port}",
+        flush=True,
+    )
     try:
         srv.serve_forever()
     finally:
         srv.server_close()
-        sock.close()
+        try:
+            sock_box[0].close()
+        except OSError:
+            pass
         lib.q4_destroy_v2(h)
         if engram_fd >= 0:
             os.close(engram_fd)
@@ -867,6 +1213,8 @@ def main() -> int:
     ap.add_argument("--lib", default="")
     ap.add_argument("--gguf", default="")
     ap.add_argument("--engram-gguf", default="")
+    ap.add_argument("--no-engram", action="store_true", help="Disable Engram table loading (clean no-Engram mode)")
+    ap.add_argument("--model-id", default="", help="Served OpenAI model ID (auto-detected from GGUF if omitted)")
     ap.add_argument("--layer-start", type=int, default=30)
     ap.add_argument("--layer-end", type=int, default=40)
     ap.add_argument("--has-head", type=int, default=1)
