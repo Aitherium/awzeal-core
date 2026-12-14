@@ -35,7 +35,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from awzeal_qwen4_engine import Qwen4Tokenizer, format_qwen4_messages, parse_gguf
+from awzeal_qwen4_engine import (
+    PLE_TYPE_NAMES,
+    Qwen4Tokenizer,
+    bind_ple_type,
+    format_qwen4_messages,
+    parse_gguf,
+    resolve_ple_source,
+)
+try:
+    from awzeal_ple_cache import AwzealMmapPle, AwzealSsdPleCache, resolve_ple_profile
+except ImportError:  # pragma: no cover
+    AwzealMmapPle = None  # type: ignore[misc,assignment]
+    AwzealSsdPleCache = None  # type: ignore[misc,assignment]
+    resolve_ple_profile = None  # type: ignore[assignment]
 try:
     from awzeal_qwen4_engine import (
         Qwen4MultimodalPrefill,
@@ -227,6 +240,9 @@ class AwzealQwen4V2Engine:
         kv_quant: str = "tq2",
         vram_headroom_gib: float = 0.45,
         ple_in_ram: bool = True,
+        ple_file: str = "",
+        ple_mode: str = "",
+        ple_cache_mb: int = 384,
         mtp_gguf: str = "",
         mmproj_path: str = "",
         dflash2_path: str = "",
@@ -247,6 +263,16 @@ class AwzealQwen4V2Engine:
         self._mmproj_lock = threading.Lock()
         self.meta, self.tensors, self.data_off = parse_gguf(gguf_path)
         assert self.meta.get("general.architecture") == "qwen4exp"
+
+        (
+            self.ple_path,
+            self.ple_type,
+            self.ple_row_bytes,
+            self.ple_file_off,
+            self.ple_nbytes,
+            self.ple_dims,
+            self.ple_is_sidecar,
+        ) = resolve_ple_source(gguf_path, self.meta, self.tensors, self.data_off, ple_file=ple_file)
 
         self.tok = Qwen4Tokenizer(
             self.meta["tokenizer.ggml.tokens"],
@@ -481,26 +507,90 @@ class AwzealQwen4V2Engine:
         if self.n_experts != 256:
             print(f"[awzeal-qwen4-v2] dynexp: {self.n_experts} routed experts/layer", flush=True)
 
-        # Preload PLE into DDR5 RAM (0 B VRAM!)
-        _, _, ple_off, ple_nbytes = self.tensors["per_layer_token_embd.weight"]
+        # Bind PLE table dtype BEFORE any forward pass (fail-fast if non-Q5_0 and backend lacks q4_set_ple_type)
+        bind_ple_type(self.lib, self.handle, self.ple_type, os.path.basename(lib_path))
+
+        # Resolve PLE residency mode (ram / ssd-lru / mmap) and open sidecar fd if needed
+        self._ple_fd = os.open(self.ple_path, os.O_RDONLY) if self.ple_is_sidecar else self._fd
         self._ple_buf = None
-        if ple_in_ram:
+        self._ple_cache = None
+        self._ple_mmap_obj = None
+        self._ple_mm = None
+        ple_nbytes = self.ple_nbytes
+        req_ple_mode = (ple_mode or "").strip().lower()
+        eff_cache_mb = int(ple_cache_mb)
+        if req_ple_mode:
+            if resolve_ple_profile is not None:
+                prof = resolve_ple_profile(req_ple_mode, ple_cache_mb=eff_cache_mb, ple_nbytes=ple_nbytes)
+                self.ple_mode = prof.ple_mode
+                eff_cache_mb = prof.ple_cache_mb
+            else:
+                self.ple_mode = "ram" if req_ple_mode == "auto" else req_ple_mode
+        else:
+            self.ple_mode = "ram" if ple_in_ram else "mmap"
+
+        ple_dtype_name = PLE_TYPE_NAMES.get(self.ple_type, str(self.ple_type))
+        src_tag = f"sidecar {os.path.basename(self.ple_path)}" if self.ple_is_sidecar else "embedded"
+        if self.ple_mode == "ssd-lru":
+            if AwzealSsdPleCache is None:
+                raise RuntimeError("ple_mode=ssd-lru requires awzeal_ple_cache.py")
+            self._ple_cache = AwzealSsdPleCache(
+                self._ple_fd,
+                self.ple_file_off,
+                ple_nbytes,
+                row_bytes=self.ple_row_bytes,
+                cache_mb=eff_cache_mb,
+            )
+            self.ple_ptr = self._ple_cache.ple_ptr
+            print(
+                f"[awzeal-qwen4-v2] PLE SSD-LRU cache ({eff_cache_mb} MiB, {ple_dtype_name} "
+                f"{self.ple_row_bytes} B/row, {self._ple_cache.total_slots:,} slots, {src_tag}, 0 B VRAM)",
+                flush=True,
+            )
+        elif self.ple_mode == "ram":
             t_ple0 = time.perf_counter()
             buf = bytearray(ple_nbytes)
             mv = memoryview(buf)
             done = 0
             chunk = 64 * 1024 * 1024
             while done < ple_nbytes:
-                blk = os.pread(self._fd, min(chunk, ple_nbytes - done), self.data_off + ple_off + done)
+                blk = os.pread(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
                 if not blk:
                     break
                 mv[done:done + len(blk)] = blk
                 done += len(blk)
             self._ple_buf = buf
             self.ple_ptr = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self._ple_buf)))
-            print(f"[awzeal-qwen4-v2] PLE preloaded into DDR5 RAM ({ple_nbytes/1024**3:.2f} GiB, 0 B VRAM) in {time.perf_counter()-t_ple0:.1f}s", flush=True)
+            print(
+                f"[awzeal-qwen4-v2] PLE preloaded into DDR5 RAM ({ple_nbytes/1024**3:.2f} GiB, "
+                f"{ple_dtype_name} {self.ple_row_bytes} B/row, {src_tag}, 0 B VRAM) in {time.perf_counter()-t_ple0:.1f}s",
+                flush=True,
+            )
         else:
-            self.ple_ptr = ctypes.c_void_p(self._base_addr + self.data_off + ple_off)
+            self.ple_mode = "mmap"
+            if AwzealMmapPle is not None:
+                try:
+                    self._ple_mmap_obj = AwzealMmapPle(
+                        self._ple_fd,
+                        self.ple_file_off,
+                        ple_nbytes,
+                        row_bytes=self.ple_row_bytes,
+                    )
+                    self.ple_ptr = self._ple_mmap_obj.ple_ptr
+                    print(
+                        f"[awzeal-qwen4-v2] PLE mapped MADV_RANDOM ({ple_nbytes/1024**3:.2f} GiB, "
+                        f"{ple_dtype_name} {self.ple_row_bytes} B/row, {src_tag}, prefetch={self._ple_mmap_obj._has_prefetch})",
+                        flush=True,
+                    )
+                except Exception:
+                    self._ple_mmap_obj = None
+            if self._ple_mmap_obj is None:
+                if self.ple_is_sidecar:
+                    self._ple_mm = mmap.mmap(self._ple_fd, 0, access=mmap.ACCESS_COPY)
+                    ple_base = ctypes.addressof(ctypes.c_char.from_buffer(self._ple_mm))
+                    self.ple_ptr = ctypes.c_void_p(ple_base + self.ple_file_off)
+                else:
+                    self.ple_ptr = ctypes.c_void_p(self._base_addr + self.ple_file_off)
 
         gpu_bytes = 0
         loaded_layers = set()
@@ -638,6 +728,15 @@ class AwzealQwen4V2Engine:
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
+
+    def prepare_ple_carray(self, c_arr: Any, n: int) -> None:
+        """Remap raw PLE row IDs (ssd-lru) or issue MADV_WILLNEED prefetch (mmap) before GPU launch."""
+        if n <= 0:
+            return
+        if self._ple_cache is not None:
+            self._ple_cache.remap_carray_in_place(c_arr, n)
+        elif self._ple_mmap_obj is not None:
+            self._ple_mmap_obj.prefetch(c_arr, n, self.ple_row_bytes)
 
     def ple_rows_for_step(self, hist: List[int]) -> List[int]:
         eos = self.ple_eos
@@ -1228,6 +1327,7 @@ class _ContinuousBatchScheduler:
         is_last = 1 if (req.prefill_pos + take == len(req.prompt_ids)) else 0
         tok_arr = (ctypes.c_int32 * take)(*sub_ids)
         ple_arr = (ctypes.c_int32 * len(ple_flat))(*ple_flat)
+        eng.prepare_ple_carray(ple_arr, len(ple_flat))
         t0 = time.perf_counter()
         if req.has_vision and req.ext_row_ids is not None and req.pos_thw_flat is not None:
             p0 = req.prefill_pos
@@ -1362,6 +1462,7 @@ class _ContinuousBatchScheduler:
                     for j, rv in enumerate(prows):
                         c_ple_b[base_p + j] = rv
 
+                eng.prepare_ple_carray(c_ple_b, B * eng.ple_n_heads)
                 t_step0 = time.perf_counter()
                 rc = lib.q4_batch_decode_sampled(
                     eng.handle, B, c_slots, c_toks, c_pos,
@@ -1476,6 +1577,11 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "dflash2_quant_mode": getattr(eng, "dflash2_info", {}).get("quant_mode", 0) if getattr(eng, "dflash2_info", None) else None,
                         "ple_ram_gib": round(len(eng._ple_buf or b"") / 1024**3, 3),
                         "ple_vram_bytes": 0,
+                        "ple_mode": getattr(eng, "ple_mode", "ram"),
+                        "ple_type": getattr(eng, "ple_type", 6),
+                        "ple_dtype": PLE_TYPE_NAMES.get(getattr(eng, "ple_type", 6), "UNKNOWN"),
+                        "ple_row_bytes": getattr(eng, "ple_row_bytes", 88),
+                        "ple_file": os.path.basename(eng.ple_path) if getattr(eng, "ple_is_sidecar", False) else None,
                         "cuda_graph": eng.graph_captured,
                         "max_ctx": eng.max_ctx,
                         "n_slots": eng.n_slots,
@@ -1889,6 +1995,13 @@ def main() -> int:
                          "k16v3 = exact FP16 K + 3-bit V (recovers fp16 look-alike-distractor recall; 820 KiB/page = 12.81 GiB @ 1M)")
     ap.add_argument("--vram-headroom-gib", type=float, default=0.45)
     ap.add_argument("--no-ple-ram", action="store_true")
+    ap.add_argument("--ple-file", "--ple", dest="ple_file", default=os.environ.get("AWZEAL_PLE_FILE", ""),
+                    help="Optional external PLE sidecar GGUF (env AWZEAL_PLE_FILE; required for body-only GGUFs)")
+    ap.add_argument("--ple-mode", default=os.environ.get("AWZEAL_PLE_MODE", ""),
+                    choices=["", "auto", "ram", "ssd-lru", "mmap"],
+                    help="PLE residency mode: ram, ssd-lru, mmap, or auto (env AWZEAL_PLE_MODE)")
+    ap.add_argument("--ple-cache-mb", type=int, default=int(os.environ.get("AWZEAL_PLE_CACHE_MB", "384")),
+                    help="SSD-LRU PLE cache budget in MiB when --ple-mode=ssd-lru (env AWZEAL_PLE_CACHE_MB)")
     ap.add_argument("--mtp-gguf", default=os.environ.get("AWZEAL_MTP_GGUF", ""),
                     help="Optional .mtp.gguf 1-layer PTQ1_0 Eagle/MTP draft head (~0.25 GiB) for drafter=mtp")
     ap.add_argument("--dflash2-path", default=os.environ.get("AWZEAL_DFLASH2_PATH", ""),
@@ -1923,6 +2036,9 @@ def main() -> int:
         kv_quant=args.kv_quant,
         vram_headroom_gib=args.vram_headroom_gib,
         ple_in_ram=(not args.no_ple_ram),
+        ple_file=args.ple_file,
+        ple_mode=args.ple_mode,
+        ple_cache_mb=args.ple_cache_mb,
         mtp_gguf=args.mtp_gguf,
         mmproj_path=args.mmproj,
         dflash2_path=args.dflash2_path,

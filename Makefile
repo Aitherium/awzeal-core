@@ -39,7 +39,7 @@ TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimod
 .PHONY: all cpu cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so
+cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so $(BUILD)/libawzeal_ple_cache.so
 
 vulkan: $(BUILD)/libawzeal_vulkan.so $(BUILD)/libawzeal_qwen4_vulkan.so
 
@@ -67,6 +67,9 @@ $(BUILD)/bz_cli: src/cli/bz_cli.c | $(BUILD)
 
 $(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
 	$(CC) -O3 -fPIC -shared -Wall -o $@ $< -lm
+
+$(BUILD)/libawzeal_ple_cache.so: src/ple/awzeal_ple_cache.c | $(BUILD)
+	$(CC) -O3 -pthread -shared -fPIC -Wall -Wextra -o $@ src/ple/awzeal_ple_cache.c -lm
 
 # Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan.so.1 at runtime; AMD/Intel/Apple/NVIDIA)
 $(BUILD)/libawzeal_vulkan.so: src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)

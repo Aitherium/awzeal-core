@@ -1119,3 +1119,256 @@ int awzeal_vk_moe_forward_graph(
     memcpy(y_out, g_vk.b_y_out.mapped, x_bytes);
     return 0;
 }
+
+/* ============================================================================
+ * Multi-dtype PLE / Engram table gather & dequantization (bit-exact CUDA parity)
+ * Supports Q5_0 (6), Q5_1 (7), Q8_0 (8), IQ4_NL (20), BF16 (30), F16 (1), F32 (0).
+ * ============================================================================ */
+
+#pragma pack(push, 1)
+typedef struct {
+    uint16_t d;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+} vk_block_q5_0;
+
+typedef struct {
+    uint16_t d;
+    uint16_t m;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+} vk_block_q5_1;
+
+typedef struct {
+    uint16_t d;
+    int8_t   qs[32];
+} vk_block_q8_0;
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[16];
+} vk_block_iq4_nl;
+#pragma pack(pop)
+
+_Static_assert(sizeof(vk_block_q5_0)   == 22, "vk_block_q5_0 must be 22 B");
+_Static_assert(sizeof(vk_block_q5_1)   == 24, "vk_block_q5_1 must be 24 B");
+_Static_assert(sizeof(vk_block_q8_0)   == 34, "vk_block_q8_0 must be 34 B");
+_Static_assert(sizeof(vk_block_iq4_nl) == 18, "vk_block_iq4_nl must be 18 B");
+
+static const int8_t vk_kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+static int g_vk_ple_type = (int)AWZEAL_VK_TYPE_Q5_0;
+
+static inline float vk_fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t f;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3FFu;
+            f = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+static inline size_t vk_ple_row_bytes_impl(int ple_type) {
+    switch (ple_type) {
+        case (int)AWZEAL_VK_TYPE_Q5_0:   return 4u * sizeof(vk_block_q5_0);    /* 88 B  */
+        case (int)AWZEAL_VK_TYPE_Q5_1:   return 4u * sizeof(vk_block_q5_1);    /* 96 B  */
+        case (int)AWZEAL_VK_TYPE_Q8_0:   return 4u * sizeof(vk_block_q8_0);    /* 136 B */
+        case (int)AWZEAL_VK_TYPE_IQ4_NL: return 4u * sizeof(vk_block_iq4_nl);  /* 72 B  */
+        case (int)AWZEAL_VK_TYPE_BF16:   return (size_t)AWZEAL_VK_PLE_HDIM * sizeof(uint16_t); /* 256 B */
+        case (int)AWZEAL_VK_TYPE_F16:    return (size_t)AWZEAL_VK_PLE_HDIM * sizeof(uint16_t); /* 256 B */
+        case (int)AWZEAL_VK_TYPE_F32:    return (size_t)AWZEAL_VK_PLE_HDIM * sizeof(float);    /* 512 B */
+        default:                         return 0u;
+    }
+}
+
+static void vk_gather_ple_batch(
+    const void    *ple_mmap,
+    int            ple_type,
+    const int32_t *row_ids_flat,
+    int            B,
+    float         *out_flat
+) {
+    const uint8_t *base = (const uint8_t *)ple_mmap;
+    if (ple_type == (int)AWZEAL_VK_TYPE_BF16) {
+        const size_t row_bytes = (size_t)AWZEAL_VK_PLE_HDIM * sizeof(uint16_t);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                const uint8_t *src_bytes = base + (size_t)(uint32_t)rids[h] * row_bytes;
+                float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+                for (int i = 0; i < AWZEAL_VK_PLE_HDIM; i++) {
+                    uint16_t bf;
+                    memcpy(&bf, src_bytes + (size_t)i * 2u, 2u);
+                    uint32_t u = ((uint32_t)bf) << 16;
+                    memcpy(&dst[i], &u, 4u);
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == (int)AWZEAL_VK_TYPE_Q8_0) {
+        const size_t row_bytes = 4u * sizeof(vk_block_q8_0);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                const vk_block_q8_0 *blks = (const vk_block_q8_0 *)(base + (size_t)(uint32_t)rids[h] * row_bytes);
+                float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = vk_fp16_to_f32(blks[bi].d);
+                    for (int j = 0; j < 32; j++) {
+                        dst[bi * 32 + j] = (float)blks[bi].qs[j] * d;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == (int)AWZEAL_VK_TYPE_Q5_1) {
+        const size_t row_bytes = 4u * sizeof(vk_block_q5_1);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                const vk_block_q5_1 *blks = (const vk_block_q5_1 *)(base + (size_t)(uint32_t)rids[h] * row_bytes);
+                float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = vk_fp16_to_f32(blks[bi].d);
+                    float m = vk_fp16_to_f32(blks[bi].m);
+                    uint32_t qh;
+                    memcpy(&qh, blks[bi].qh, 4u);
+                    for (int j = 0; j < 16; j++) {
+                        uint8_t xh0 = (uint8_t)(((qh >> (j +  0)) << 4) & 0x10u);
+                        uint8_t xh1 = (uint8_t)(((qh >> (j + 12))     ) & 0x10u);
+                        int32_t x0 = (int32_t)((blks[bi].qs[j] & 0x0Fu) | xh0);
+                        int32_t x1 = (int32_t)((blks[bi].qs[j] >>   4)  | xh1);
+                        dst[bi * 32 + j +  0] = (float)x0 * d + m;
+                        dst[bi * 32 + j + 16] = (float)x1 * d + m;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == (int)AWZEAL_VK_TYPE_IQ4_NL) {
+        const size_t row_bytes = 4u * sizeof(vk_block_iq4_nl);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                const vk_block_iq4_nl *blks = (const vk_block_iq4_nl *)(base + (size_t)(uint32_t)rids[h] * row_bytes);
+                float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = vk_fp16_to_f32(blks[bi].d);
+                    for (int j = 0; j < 16; j++) {
+                        dst[bi * 32 + j +  0] = (float)vk_kvalues_iq4nl[blks[bi].qs[j] & 0x0Fu] * d;
+                        dst[bi * 32 + j + 16] = (float)vk_kvalues_iq4nl[blks[bi].qs[j] >>   4]  * d;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == (int)AWZEAL_VK_TYPE_F16) {
+        const size_t row_bytes = (size_t)AWZEAL_VK_PLE_HDIM * sizeof(uint16_t);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                const uint8_t *src_bytes = base + (size_t)(uint32_t)rids[h] * row_bytes;
+                float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+                for (int i = 0; i < AWZEAL_VK_PLE_HDIM; i++) {
+                    uint16_t fp;
+                    memcpy(&fp, src_bytes + (size_t)i * 2u, 2u);
+                    dst[i] = vk_fp16_to_f32(fp);
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == (int)AWZEAL_VK_TYPE_F32) {
+        const size_t row_bytes = (size_t)AWZEAL_VK_PLE_HDIM * sizeof(float);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+            for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+                memcpy(dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM,
+                       base + (size_t)(uint32_t)rids[h] * row_bytes,
+                       row_bytes);
+            }
+        }
+        return;
+    }
+    /* Default: GGML_Q5_0 (bit-identical to CUDA awzeal_qwen4_v2.cu) */
+    const size_t row_bytes = 4u * sizeof(vk_block_q5_0);
+    for (int b = 0; b < B; b++) {
+        const int32_t *rids = row_ids_flat + (size_t)b * AWZEAL_VK_PLE_HEADS;
+        float *dst_b = out_flat + (size_t)b * AWZEAL_VK_PLE_DIM;
+        for (int h = 0; h < AWZEAL_VK_PLE_HEADS; h++) {
+            const vk_block_q5_0 *blks = (const vk_block_q5_0 *)(base + (size_t)(uint32_t)rids[h] * row_bytes);
+            float *dst = dst_b + (size_t)h * AWZEAL_VK_PLE_HDIM;
+            for (int bi = 0; bi < 4; bi++) {
+                float d = vk_fp16_to_f32(blks[bi].d);
+                uint32_t qh;
+                memcpy(&qh, blks[bi].qh, 4u);
+                for (int j = 0; j < 16; j++) {
+                    uint8_t xh0 = (uint8_t)(((qh >> (j +  0)) << 4) & 0x10u);
+                    uint8_t xh1 = (uint8_t)(((qh >> (j + 12))     ) & 0x10u);
+                    int32_t x0 = (int32_t)((blks[bi].qs[j] & 0x0Fu) | xh0) - 16;
+                    int32_t x1 = (int32_t)((blks[bi].qs[j] >>   4)  | xh1) - 16;
+                    dst[bi * 32 + j +  0] = (float)x0 * d;
+                    dst[bi * 32 + j + 16] = (float)x1 * d;
+                }
+            }
+        }
+    }
+}
+
+int q4_set_ple_type(void *handle, int ple_type) {
+    (void)handle;
+    if (vk_ple_row_bytes_impl(ple_type) == 0u) return -1;
+    g_vk_ple_type = ple_type;
+    return 0;
+}
+
+int q4_get_ple_type(void *handle) {
+    (void)handle;
+    return g_vk_ple_type;
+}
+
+size_t q4_ple_row_bytes(int ple_type) {
+    return vk_ple_row_bytes_impl(ple_type);
+}
+
+int q4_dequant_ple_test(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat) {
+    if (!ple_mmap || !row_ids_flat || !out_flat || B <= 0) return -1;
+    if (vk_ple_row_bytes_impl(ple_type) == 0u) return -2;
+    vk_gather_ple_batch(ple_mmap, ple_type, row_ids_flat, B, out_flat);
+    return 0;
+}
+
+int awzeal_vk_ple_gather_batch(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat) {
+    int eff_type = (ple_type < 0) ? g_vk_ple_type : ple_type;
+    return q4_dequant_ple_test(ple_mmap, eff_type, row_ids_flat, B, out_flat);
+}

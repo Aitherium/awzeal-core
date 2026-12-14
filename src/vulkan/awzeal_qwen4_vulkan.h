@@ -4,15 +4,26 @@
 #ifndef AWZEAL_QWEN4_VULKAN_H
 #define AWZEAL_QWEN4_VULKAN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define AWZEAL_VK_TYPE_F32    0u
+#define AWZEAL_VK_TYPE_F16    1u
+#define AWZEAL_VK_TYPE_Q5_0   6u
+#define AWZEAL_VK_TYPE_Q5_1   7u
 #define AWZEAL_VK_TYPE_Q8_0   8u
+#define AWZEAL_VK_TYPE_IQ4_NL 20u
+#define AWZEAL_VK_TYPE_BF16   30u
 #define AWZEAL_VK_TYPE_PQ2_0  142u
 #define AWZEAL_VK_TYPE_PTQ1_0 143u
+
+#define AWZEAL_VK_PLE_HEADS   16
+#define AWZEAL_VK_PLE_HDIM    128
+#define AWZEAL_VK_PLE_DIM     (AWZEAL_VK_PLE_HEADS * AWZEAL_VK_PLE_HDIM)
 
 /* Initialize Vulkan 1.1+ MoE compute runtime (dlopens libvulkan.so.1; 0 on success). */
 int         awzeal_vk_moe_init(void);
@@ -118,6 +129,16 @@ int awzeal_vk_moe_forward_graph(
 
 /* Telemetry counters (cache hits/misses, dispatches, uploaded bytes). */
 void awzeal_vk_moe_stats(uint64_t *dispatches, uint64_t *cache_hits, uint64_t *cache_misses, uint64_t *uploaded_bytes);
+
+/* Multi-dtype PLE / Engram table API (bit-exact parity with libawzeal_qwen4_v2.so ABI).
+ * Supports Q5_0 (6, 88 B/row, default), Q5_1 (7, 96 B), Q8_0 (8, 136 B),
+ * IQ4_NL (20, 72 B), BF16 (30, 256 B), F16 (1, 256 B), and F32 (0, 512 B).
+ */
+int    q4_set_ple_type(void *handle, int ple_type);
+int    q4_get_ple_type(void *handle);
+size_t q4_ple_row_bytes(int ple_type);
+int    q4_dequant_ple_test(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat);
+int    awzeal_vk_ple_gather_batch(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat);
 
 #ifdef __cplusplus
 }
