@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""dsv4_mesh_pp.py — Zero-overhead 40 KiB FP16 / 80 KiB F32 Layer-Split Pipeline Parallelism
-for AitherApex-552B / 284B across AitherMesh (DGX Spark + RTX 5090 + optional awnix0 RTX 5070).
+"""dsv4_mesh_pp.py — Zero-overhead 80 KiB F32 (default) / 40 KiB FP16 (--fp16 opt-in)
+Layer-Split Pipeline Parallelism for AitherApex-552B / 284B across AitherMesh & 2×80GB hosts.
 
 Wire protocol (persistent TCP_NODELAY socket):
   Req:  struct("<4i") (slot, tok_id, pos, flags)
           flags & 1: compute_logits
-          flags & 2: fp16_mode (40 KiB H payload vs 80 KiB F32)
+          flags & 2: fp16_mode (40 KiB FP16 H payload vs default 80 KiB F32 H payload)
         + H payload (hc*n_embd*2 B if fp16 else hc*n_embd*4 B)
         + pre_prev (hc*4 B)
   Resp: struct("<i") (out_tok) when worker has_head=1,
         else H payload + pre_prev for multi-hop 3-node chaining.
+
+Supports comma-separated multi-GGUF shards (--gguf stage0.gguf,stage1.gguf) in load_pp_stage()
+and GgufBpeTokenizer so balanced 20+20 splits work out of the box on 2× H100 / 2× A100-80GB.
 """
 from __future__ import annotations
 
@@ -92,13 +95,38 @@ def bind_dsv4_lib(lib_path: str):
         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_int,
     ]
+    lib.dsv4_configure_engram.restype = ctypes.c_int
     lib.q4_load_global.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     lib.q4_load_layer_tensor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
     lib.q4_capture_graph.argtypes = [ctypes.c_void_p]
     lib.dsv4_pp_step_f32.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     lib.dsv4_pp_step_fp16.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    if hasattr(lib, "dsv4_configure_v41_sparse"):
+        lib.dsv4_configure_v41_sparse.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.dsv4_configure_v41_sparse.restype = None
+    if hasattr(lib, "q4_slot_reset"):
+        lib.q4_slot_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.q4_slot_reset.restype = None
     lib.q4_destroy_v2.argtypes = [ctypes.c_void_p]
     return lib
+
+
+def _reset_slot(lib, h, slot: int) -> None:
+    fn = getattr(lib, "q4_slot_reset", None)
+    if fn is not None:
+        fn(h, slot)
+
+
+def split_gguf_paths(gguf_spec: str) -> list[str]:
+    paths = [p.strip() for p in gguf_spec.split(",") if p.strip()]
+    if not paths:
+        raise ValueError("gguf path specification is empty")
+    return paths
 
 
 def parse_gguf(path: str):
@@ -163,6 +191,29 @@ def parse_gguf(path: str):
     return kvs, tensors, data_start
 
 
+def parse_gguf_sources(gguf_spec: str) -> tuple[list[str], dict, dict[str, tuple[int, list[int], int, int]], list[int]]:
+    """Parse one or more comma-separated GGUF shards into a unified KV + tensor map.
+
+    Earlier shards win on duplicate KVs or tensor names; missing keys/tensors are
+    merged from subsequent shards so e.g. `--gguf stage0.gguf,stage1.gguf` exposes
+    all layers [0..39] plus token_embd/output_norm/output transparently.
+    """
+    paths = split_gguf_paths(gguf_spec)
+    merged_kvs: dict = {}
+    tensor_sources: dict[str, tuple[int, list[int], int, int]] = {}
+    data_starts: list[int] = []
+    for src_idx, path in enumerate(paths):
+        kvs, tensors, data_start = parse_gguf(path)
+        for k, v in kvs.items():
+            if k not in merged_kvs:
+                merged_kvs[k] = v
+        for name, (dims, tt, off) in tensors.items():
+            if name not in tensor_sources:
+                tensor_sources[name] = (src_idx, dims, tt, off)
+        data_starts.append(data_start)
+    return paths, merged_kvs, tensor_sources, data_starts
+
+
 def tensor_nbytes(dims, tt: int) -> int:
     ne = 1
     for d in dims:
@@ -173,6 +224,8 @@ def tensor_nbytes(dims, tt: int) -> int:
     if tt == 12: return (ne // 256) * 144
     if tt == 13: return (ne // 256) * 176
     if tt == 14: return (ne // 256) * 210
+    if tt == 26: return ne * 4
+    if tt == 143: return (ne // 128) * 28
     if tt == 150: return dims[0]
     raise ValueError(f"unsupported ggml_type={tt} dims={dims}")
 
@@ -181,7 +234,7 @@ def load_pp_stage(
     lib,
     gguf_path: str,
     layer_start: int,
-    layer_end: int,
+    layer_end: int | None,
     has_embed: int,
     has_head: int,
     max_ctx: int = 4096,
@@ -190,12 +243,19 @@ def load_pp_stage(
     engram_gguf: str = "",
     no_engram: bool = False,
 ):
-    kvs, tensors, data_start = parse_gguf(gguf_path)
+    paths, kvs, tensor_sources, data_starts = parse_gguf_sources(gguf_path)
     arch = kvs.get("general.architecture", "deepseek41")
     is_v41 = 1 if arch == "deepseek41" else 0
     n_layer = int(kvs[f"{arch}.block_count"])
+    if layer_end is None:
+        layer_end = n_layer
     n_embd = int(kvs[f"{arch}.embedding_length"])
-    n_vocab = int(tensors["token_embd.weight"][0][1]) if "token_embd.weight" in tensors else 129280
+    if "token_embd.weight" in tensor_sources:
+        n_vocab = int(tensor_sources["token_embd.weight"][1][1])
+    elif "output.weight" in tensor_sources:
+        n_vocab = int(tensor_sources["output.weight"][1][1])
+    else:
+        n_vocab = int(kvs.get(f"{arch}.vocab_size", 129280))
     n_head = int(kvs[f"{arch}.attention.head_count"])
     hd = int(kvs[f"{arch}.attention.key_length"])
     n_rot = int(kvs[f"{arch}.rope.dimension_count"])
@@ -224,6 +284,17 @@ def load_pp_stage(
     idx_hd = int(kvs.get(f"{arch}.attention.indexer.key_length", 128))
     idx_tk = int(kvs.get(f"{arch}.attention.indexer.top_k", 512))
 
+    if is_v41 and layer_start > 0:
+        kv_srcs = [int(x) for x in kvs.get(f"{arch}.attention.kv_source_layer_ids", [])]
+        if kv_srcs and layer_start >= min(kv_srcs) and layer_start not in kv_srcs:
+            owner = max(s for s in kv_srcs if s < layer_start)
+            print(
+                f"[pp-stage] WARNING: layer_start={layer_start} splits inside kv_source group owned by L{owner} "
+                f"(kv_source_layer_ids={kv_srcs}); use a kv_source-aligned split such as 20+20 "
+                f"(--layer-start 20 --gguf stage0.gguf,stage1.gguf) for full shared-KV fidelity",
+                flush=True,
+            )
+
     h = lib.q4_create_v2(max_ctx, n_slots, max(4, (max_ctx + 63) // 64), 0, rms_eps, rope_base)
     lib.dsv4_configure(
         h, n_layer, n_embd, n_vocab, n_head, hd, n_rot, q_rank, o_groups, o_rank,
@@ -231,9 +302,18 @@ def load_pp_stage(
         hc, hc_sk, hc_eps, hash_l, comp_base, y_fac, y_orig, y_bf, y_bs,
         idx_nh, idx_hd, idx_tk, is_v41,
     )
-    ratios = kvs.get(f"{arch}.attention.compress_ratios", [0] * n_layer)[:n_layer]
-    ce = kvs.get(f"{arch}.swiglu_clamp_exp", [10.0] * n_layer)[:n_layer]
-    cs = kvs.get(f"{arch}.swiglu_clamp_shexp", ce)[:n_layer]
+    ratios_raw = list(kvs.get(f"{arch}.attention.compress_ratios", [0] * n_layer))
+    if len(ratios_raw) < n_layer:
+        ratios_raw.extend([0] * (n_layer - len(ratios_raw)))
+    ratios = [int(x) for x in ratios_raw[:n_layer]]
+    ce_raw = list(kvs.get(f"{arch}.swiglu_clamp_exp", [10.0] * n_layer))
+    if len(ce_raw) < n_layer:
+        ce_raw.extend([ce_raw[-1] if ce_raw else 10.0] * (n_layer - len(ce_raw)))
+    ce = [float(x) for x in ce_raw[:n_layer]]
+    cs_raw = list(kvs.get(f"{arch}.swiglu_clamp_shexp", ce))
+    if len(cs_raw) < n_layer:
+        cs_raw.extend([cs_raw[-1] if cs_raw else 10.0] * (n_layer - len(cs_raw)))
+    cs = [float(x) for x in cs_raw[:n_layer]]
     lib.dsv4_set_layer_arrays(
         h,
         (ctypes.c_int32 * n_layer)(*ratios),
@@ -241,87 +321,130 @@ def load_pp_stage(
         (ctypes.c_float * n_layer)(*cs),
         n_layer,
     )
+    fn_v41_sparse = getattr(lib, "dsv4_configure_v41_sparse", None)
+    if is_v41 and fn_v41_sparse is not None:
+        kv_srcs_cfg = [int(x) for x in kvs.get(f"{arch}.attention.kv_source_layer_ids", [])]
+        idx_srcs_cfg = [int(x) for x in kvs.get(f"{arch}.attention.index_source_layer_ids", [])]
+        if kv_srcs_cfg or idx_srcs_cfg:
+            cand_src = int(kvs.get(f"{arch}.attention.candidate_source_layer_id", kv_srcs_cfg[-1] if kv_srcs_cfg else -1))
+            cand_topk = int(kvs.get(f"{arch}.attention.candidate_topk_blocks", 2048))
+            cand_bsz = int(kvs.get(f"{arch}.attention.candidate_block_size", 8))
+            kv_arr = (ctypes.c_int32 * len(kv_srcs_cfg))(*kv_srcs_cfg) if kv_srcs_cfg else None
+            idx_arr = (ctypes.c_int32 * len(idx_srcs_cfg))(*idx_srcs_cfg) if idx_srcs_cfg else None
+            fn_v41_sparse(
+                h,
+                kv_arr, len(kv_srcs_cfg),
+                idx_arr, len(idx_srcs_cfg),
+                cand_src, cand_topk, cand_bsz,
+            )
     lib.dsv4_set_layer_range(h, layer_start, layer_end, has_embed, has_head)
 
-    # Configure Engram if any Engram layer falls in [layer_start, layer_end)
-    e_lids = kvs.get(f"{arch}.engram.layer_ids", [])
-    is_http = gguf_path.startswith("http://") or gguf_path.startswith("https://")
-    http_rdr = _HttpRangeReader(gguf_path) if is_http else None
-    fd = -1 if is_http else os.open(gguf_path, os.O_RDONLY)
-    engram_fd = -1
-    if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
-        has_inline_engram = (not is_http) and all(f"blk.{lid}.engram_embd.weight" in tensors for lid in e_lids)
-        if no_engram:
-            print(f"[pp-stage] Engram disabled via --no-engram (layers={e_lids})", flush=True)
-        elif not engram_gguf and not has_inline_engram:
-            print(
-                f"[pp-stage] Engram tables absent from {gguf_path} and --engram-gguf not set; "
-                f"running in no-Engram mode (layers={e_lids})",
-                flush=True,
-            )
+    # Open per-source readers lazily and guarantee cleanup
+    fds: dict[int, int] = {}
+    http_rdrs: dict[int, _HttpRangeReader] = {}
+
+    def _ensure_src(src_idx: int) -> None:
+        if src_idx in fds or src_idx in http_rdrs:
+            return
+        p = paths[src_idx]
+        if p.startswith("http://") or p.startswith("https://"):
+            http_rdrs[src_idx] = _HttpRangeReader(p)
         else:
-            if engram_gguf:
-                _, e_tensors, e_data_start = parse_gguf(engram_gguf)
-                engram_fd = os.open(engram_gguf, os.O_RDONLY)
-                e_offs = [e_data_start + e_tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
-                e_wt = [e_tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
-            else:
-                engram_fd = os.dup(fd)
-                e_offs = [data_start + tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
-                e_wt = [tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
-            mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
-            primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
-            offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
-            tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
-            lib.dsv4_configure_engram(
-                h, engram_fd, len(e_lids),
-                (ctypes.c_int32 * len(e_lids))(*e_lids),
-                (ctypes.c_uint64 * len(e_offs))(*e_offs),
-                (ctypes.c_int32 * len(e_wt))(*e_wt),
-                int(kvs[f"{arch}.engram.max_ngram_size"]),
-                int(kvs[f"{arch}.engram.n_heads"]),
-                int(kvs[f"{arch}.engram.head_dim"]),
-                int(kvs[f"{arch}.engram.pad_id"]),
-                (ctypes.c_uint64 * len(mults))(*mults), len(mults),
-                (ctypes.c_uint32 * len(primes))(*primes),
-                (ctypes.c_uint32 * len(offs))(*offs), len(primes),
-                (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
-            )
-            print(f"[pp-stage] Engram configured from {engram_gguf or gguf_path} (fd={engram_fd}, layers={e_lids})", flush=True)
+            fds[src_idx] = os.open(p, os.O_RDONLY)
 
-    def _pread(nb: int, off: int) -> bytes:
-        return http_rdr.pread(nb, off) if http_rdr is not None else os.pread(fd, nb, off)
+    def _pread(src_idx: int, nb: int, off: int) -> bytes:
+        _ensure_src(src_idx)
+        if src_idx in http_rdrs:
+            return http_rdrs[src_idx].pread(nb, off)
+        return os.pread(fds[src_idx], nb, off)
 
+    engram_fd = -1
     t0 = time.time()
     loaded = 0
-    for name, (dims, tt, off) in tensors.items():
-        if name.endswith(".engram_embd.weight") or name.endswith(".engram_keys.weight"):
-            continue
-        if not name.startswith("blk."):
-            if (name == "token_embd.weight" and not has_embed) or (
-                name in ("output_norm.weight", "output.weight") and not has_head
-            ):
+    try:
+        # Configure Engram if any Engram layer falls in [layer_start, layer_end)
+        e_lids = kvs.get(f"{arch}.engram.layer_ids", [])
+        if e_lids and any(layer_start <= lid < layer_end for lid in e_lids):
+            inline_entries = [tensor_sources.get(f"blk.{lid}.engram_embd.weight") for lid in e_lids]
+            inline_srcs = {ent[0] for ent in inline_entries if ent is not None}
+            inline_src = next(iter(inline_srcs)) if (all(ent is not None for ent in inline_entries) and len(inline_srcs) == 1) else -1
+            has_inline_engram = (
+                inline_src >= 0
+                and not (paths[inline_src].startswith("http://") or paths[inline_src].startswith("https://"))
+            )
+            if no_engram:
+                print(f"[pp-stage] Engram disabled via --no-engram (layers={e_lids})", flush=True)
+            elif not engram_gguf and not has_inline_engram:
+                print(
+                    f"[pp-stage] Engram tables absent from {gguf_path} and --engram-gguf not set; "
+                    f"running in no-Engram mode (layers={e_lids})",
+                    flush=True,
+                )
+            else:
+                if engram_gguf:
+                    _, e_tensors, e_data_start = parse_gguf(engram_gguf)
+                    engram_fd = os.open(engram_gguf, os.O_RDONLY)
+                    e_offs = [e_data_start + e_tensors[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+                    e_wt = [e_tensors[f"blk.{lid}.engram_embd.weight"][1] for lid in e_lids]
+                    engram_src_label = engram_gguf
+                else:
+                    _ensure_src(inline_src)
+                    engram_fd = os.dup(fds[inline_src])
+                    e_offs = [data_starts[inline_src] + tensor_sources[f"blk.{lid}.engram_embd.weight"][3] for lid in e_lids]
+                    e_wt = [tensor_sources[f"blk.{lid}.engram_embd.weight"][2] for lid in e_lids]
+                    engram_src_label = paths[inline_src]
+                mults = [int(x) for x in kvs[f"{arch}.engram.multipliers"]]
+                primes = [int(x) for x in kvs[f"{arch}.engram.primes"]]
+                offs = [int(x) for x in kvs[f"{arch}.engram.offsets"]]
+                tmap = [int(x) for x in kvs[f"{arch}.engram.token_map"]]
+                rc_engram = lib.dsv4_configure_engram(
+                    h, engram_fd, len(e_lids),
+                    (ctypes.c_int32 * len(e_lids))(*e_lids),
+                    (ctypes.c_uint64 * len(e_offs))(*e_offs),
+                    (ctypes.c_int32 * len(e_wt))(*e_wt),
+                    int(kvs[f"{arch}.engram.max_ngram_size"]),
+                    int(kvs[f"{arch}.engram.n_heads"]),
+                    int(kvs[f"{arch}.engram.head_dim"]),
+                    int(kvs[f"{arch}.engram.pad_id"]),
+                    (ctypes.c_uint64 * len(mults))(*mults), len(mults),
+                    (ctypes.c_uint32 * len(primes))(*primes),
+                    (ctypes.c_uint32 * len(offs))(*offs), len(primes),
+                    (ctypes.c_int32 * len(tmap))(*tmap), len(tmap),
+                )
+                assert rc_engram == 0, f"dsv4_configure_engram failed with rc={rc_engram}"
+                print(f"[pp-stage] Engram configured from {engram_src_label} (fd={engram_fd}, layers={e_lids})", flush=True)
+
+        for name, (src_idx, dims, tt, off) in tensor_sources.items():
+            if name.endswith(".engram_embd.weight") or name.endswith(".engram_keys.weight"):
                 continue
-            nb = tensor_nbytes(dims, tt)
-            raw = _pread(nb, data_start + off)
-            assert lib.q4_load_global(h, name.encode(), raw, nb, tt) == 0
-            loaded += 1
-        else:
-            il = int(name.split(".")[1])
-            if il < layer_start or il >= layer_end:
-                continue
-            suf = ".".join(name.split(".")[2:])
-            nb = tensor_nbytes(dims, tt)
-            raw = _pread(nb, data_start + off)
-            assert lib.q4_load_layer_tensor(h, il, suf.encode(), raw, nb, tt, 0) == 0
-            loaded += 1
-    if fd >= 0:
-        os.close(fd)
+            if not name.startswith("blk."):
+                if (name == "token_embd.weight" and not has_embed) or (
+                    name in ("output_norm.weight", "output.weight") and not has_head
+                ):
+                    continue
+                nb = tensor_nbytes(dims, tt)
+                raw = _pread(src_idx, nb, data_starts[src_idx] + off)
+                assert lib.q4_load_global(h, name.encode(), raw, nb, tt) == 0
+                loaded += 1
+            else:
+                il = int(name.split(".")[1])
+                if il < layer_start or il >= layer_end:
+                    continue
+                suf = ".".join(name.split(".")[2:])
+                nb = tensor_nbytes(dims, tt)
+                raw = _pread(src_idx, nb, data_starts[src_idx] + off)
+                assert lib.q4_load_layer_tensor(h, il, suf.encode(), raw, nb, tt, 0) == 0
+                loaded += 1
+    finally:
+        for sfd in fds.values():
+            if sfd >= 0:
+                os.close(sfd)
+
     if capture:
         assert lib.q4_capture_graph(h) == 0
     print(
         f"[pp-stage] loaded [{layer_start},{layer_end}) embed={has_embed} head={has_head} "
-        f"tensors={loaded} in {time.time()-t0:.1f}s (hc_dim={hc*n_embd})",
+        f"sources={len(paths)} tensors={loaded} in {time.time()-t0:.1f}s (hc_dim={hc*n_embd})",
         flush=True,
     )
     return h, hc, n_embd, engram_fd
@@ -377,6 +500,8 @@ def run_worker(args) -> None:
                     is_fp16 = bool(flags & 2)
                     h_bytes = hc_dim * (2 if is_fp16 else 4)
                     body = recv_exact(conn, h_bytes + hc * 4)
+                    if pos == 0:
+                        _reset_slot(lib, h, slot)
                     in_pre[:] = np.frombuffer(body[h_bytes:], dtype=np.float32)
                     if is_fp16:
                         in_h_f16[:] = np.frombuffer(body[:h_bytes], dtype=np.uint16)
@@ -419,7 +544,7 @@ def run_worker(args) -> None:
             os.close(engram_fd)
 
 
-def load_gguf_tokenizer_meta(path: str) -> tuple[list[str], list[str], str, int | None, int | None, str]:
+def _load_single_gguf_tokenizer_meta(path: str) -> tuple[list[str], list[str], str, int | None, int | None, str]:
     tokens, merges = [], []
     chat_template = ""
     bos_id: int | None = None
@@ -470,6 +595,17 @@ def load_gguf_tokenizer_meta(path: str) -> tuple[list[str], list[str], str, int 
             else:
                 skip_val(vt)
     return tokens, merges, chat_template, bos_id, eos_id, general_name
+
+
+def load_gguf_tokenizer_meta(path: str) -> tuple[list[str], list[str], str, int | None, int | None, str]:
+    fallback = ([], [], "", None, None, "")
+    for idx, src_path in enumerate(split_gguf_paths(path)):
+        meta = _load_single_gguf_tokenizer_meta(src_path)
+        if idx == 0:
+            fallback = meta
+        if meta[0]:
+            return meta
+    return fallback
 
 
 def load_gguf_tokenizer(path: str) -> tuple[list[str], list[str]]:
@@ -664,6 +800,114 @@ def load_gguf_vocab(path: str) -> list[str]:
     return load_gguf_tokenizer(path)[0]
 
 
+def pack_pp_request(
+    slot: int,
+    tid: int,
+    pos: int,
+    comp_log: int,
+    fp16: bool,
+    h_arr: np.ndarray,
+    pre_arr: np.ndarray,
+) -> bytes:
+    flags = (1 if comp_log else 0) | (2 if fp16 else 0)
+    return struct.pack("<4i", slot, tid, pos, flags) + h_arr.tobytes() + pre_arr.tobytes()
+
+
+class PpRemoteClient:
+    """Persistent TCP_NODELAY PP transport with F32 default wire, slot reset at pos=0,
+    and depth-1 pipelined prefill overlapping Stage 0 and Stage 1."""
+
+    def __init__(
+        self,
+        lib,
+        handle,
+        hc: int,
+        n_embd: int,
+        connect_fn,
+        fp16: bool = False,
+        pipeline_prefill: bool = True,
+    ):
+        self.lib = lib
+        self.h = handle
+        self.hc = hc
+        self.hc_dim = hc * n_embd
+        self.fp16 = bool(fp16)
+        self.pipeline_prefill = bool(pipeline_prefill)
+        self._connect_fn = connect_fn
+        self.sock: socket.socket = connect_fn()
+        self.out_h_f32 = np.empty(self.hc_dim, dtype=np.float32)
+        self.out_h_f16 = np.empty(self.hc_dim, dtype=np.uint16)
+        self.out_pre = np.empty(hc, dtype=np.float32)
+
+    def _local_step_and_pack(self, slot: int, tid: int, pos: int, comp_log: int) -> bytes:
+        if pos == 0:
+            _reset_slot(self.lib, self.h, slot)
+        if self.fp16:
+            rc = self.lib.dsv4_pp_step_fp16(
+                self.h, slot, tid, pos, 0, 0,
+                self.out_h_f16.ctypes.data, self.out_pre.ctypes.data, 0, 0,
+            )
+            assert rc == 0
+            return pack_pp_request(slot, tid, pos, comp_log, True, self.out_h_f16, self.out_pre)
+        rc = self.lib.dsv4_pp_step_f32(
+            self.h, slot, tid, pos, 0, 0,
+            self.out_h_f32.ctypes.data, self.out_pre.ctypes.data, 0, 0,
+        )
+        assert rc == 0
+        return pack_pp_request(slot, tid, pos, comp_log, False, self.out_h_f32, self.out_pre)
+
+    def step(self, slot: int, tid: int, pos: int, comp_log: int) -> tuple[int, float, float]:
+        t0 = time.perf_counter()
+        pkt = self._local_step_and_pack(slot, tid, pos, comp_log)
+        t1 = time.perf_counter()
+        for attempt in range(2):
+            try:
+                self.sock.sendall(pkt)
+                next_tok = struct.unpack("<i", recv_exact(self.sock, 4))[0]
+                t2 = time.perf_counter()
+                return next_tok, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+            except (ConnectionError, OSError):
+                if attempt == 1:
+                    raise
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = self._connect_fn()
+        raise RuntimeError("unreachable")
+
+    def prefill(self, slot: int, prompt_ids: list[int]) -> tuple[int, int]:
+        n = len(prompt_ids)
+        if n == 0:
+            raise ValueError("prompt_ids must be non-empty")
+        if (not self.pipeline_prefill) or n <= 2:
+            next_tok = 0
+            for i, tid in enumerate(prompt_ids):
+                next_tok, _, _ = self.step(slot, tid, i, 1 if (i + 1 == n) else 0)
+            return next_tok, n
+
+        # Token 0 runs synchronously so any stale idle TCP socket reconnects cleanly
+        # and worker executes pos==0 slot reset before we pipeline tokens 1..n-1.
+        self.step(slot, prompt_ids[0], 0, 0)
+
+        # Depth-1 overlap: compute Stage 0 for token i while Stage 1 processes token i-1.
+        pkt_prev = self._local_step_and_pack(slot, prompt_ids[1], 1, 0)
+        self.sock.sendall(pkt_prev)
+        for i in range(2, n):
+            comp_log = 1 if (i + 1 == n) else 0
+            pkt_cur = self._local_step_and_pack(slot, prompt_ids[i], i, comp_log)
+            recv_exact(self.sock, 4)
+            self.sock.sendall(pkt_cur)
+        next_tok = struct.unpack("<i", recv_exact(self.sock, 4))[0]
+        return next_tok, n
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 def run_coordinator(args) -> None:
     lib = bind_dsv4_lib(args.lib)
     vocab = load_gguf_vocab(args.gguf)
@@ -673,60 +917,36 @@ def run_coordinator(args) -> None:
         engram_gguf=args.engram_gguf,
         no_engram=getattr(args, "no_engram", False),
     )
-    hc_dim = hc * n_embd
-    out_h_f32 = np.empty(hc_dim, dtype=np.float32)
-    out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
-    out_pre = np.empty(hc, dtype=np.float32)
-
     prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
-    sock = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def _connect_peer() -> socket.socket:
+        s = socket.create_connection((args.peer_host, args.peer_port), timeout=30)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return s
+
+    client = PpRemoteClient(
+        lib, h, hc, n_embd, _connect_peer,
+        fp16=args.fp16,
+        pipeline_prefill=not getattr(args, "no_pipeline_prefill", False),
+    )
     print(
         f"[pp-coord] connected to {args.peer_host}:{args.peer_port} "
-        f"fp16={args.fp16} prompt_len={len(prompt_ids)} max_tokens={args.max_tokens}",
+        f"wire={'fp16' if args.fp16 else 'f32'} pipeline_prefill={client.pipeline_prefill} "
+        f"prompt_len={len(prompt_ids)} max_tokens={args.max_tokens}",
         flush=True,
     )
 
-    def step_remote(slot: int, tid: int, pos: int, comp_log: int) -> tuple[int, float, float]:
-        t0 = time.perf_counter()
-        if args.fp16:
-            rc = lib.dsv4_pp_step_fp16(
-                h, slot, tid, pos, 0, 0,
-                out_h_f16.ctypes.data, out_pre.ctypes.data, 0, 0,
-            )
-            assert rc == 0
-            t1 = time.perf_counter()
-            flags = (1 if comp_log else 0) | 2
-            sock.sendall(struct.pack("<4i", slot, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes())
-        else:
-            rc = lib.dsv4_pp_step_f32(
-                h, slot, tid, pos, 0, 0,
-                out_h_f32.ctypes.data, out_pre.ctypes.data, 0, 0,
-            )
-            assert rc == 0
-            t1 = time.perf_counter()
-            flags = 1 if comp_log else 0
-            sock.sendall(struct.pack("<4i", slot, tid, pos, flags) + out_h_f32.tobytes() + out_pre.tobytes())
-        next_tok = struct.unpack("<i", recv_exact(sock, 4))[0]
-        t2 = time.perf_counter()
-        return next_tok, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
-
     try:
         t_start = time.perf_counter()
-        pos = 0
-        next_tok = 0
-        for i, tid in enumerate(prompt_ids):
-            comp_log = 1 if (i + 1 == len(prompt_ids)) else 0
-            next_tok, s0_ms, s1_ms = step_remote(0, tid, pos, comp_log)
-            pos += 1
+        next_tok, pos = client.prefill(0, prompt_ids)
         ttft_ms = (time.perf_counter() - t_start) * 1000.0
         gen_ids = [next_tok]
         s0_list, s1_list = [], []
         t_dec0 = time.perf_counter()
         for _ in range(args.max_tokens - 1):
-            if next_tok in (1, 2):
+            if next_tok in (1, 2) or pos >= args.max_ctx:
                 break
-            next_tok, s0_ms, s1_ms = step_remote(0, next_tok, pos, 1)
+            next_tok, s0_ms, s1_ms = client.step(0, next_tok, pos, 1)
             pos += 1
             gen_ids.append(next_tok)
             s0_list.append(s0_ms)
@@ -743,7 +963,7 @@ def run_coordinator(args) -> None:
         print(f"[pp-coord] generated_ids={gen_ids}", flush=True)
         print(f"[pp-coord] text={text!r}", flush=True)
     finally:
-        sock.close()
+        client.close()
         lib.q4_destroy_v2(h)
         if engram_fd >= 0:
             os.close(engram_fd)
@@ -800,7 +1020,7 @@ def run_single(args) -> None:
     lib = bind_dsv4_lib(args.lib)
     vocab = load_gguf_vocab(args.engram_gguf or args.gguf)
     h, hc, n_embd, engram_fd = load_pp_stage(
-        lib, args.gguf, 0, 40,
+        lib, args.gguf, 0, None,
         has_embed=1, has_head=1, max_ctx=args.max_ctx, capture=args.capture,
         engram_gguf=args.engram_gguf,
         no_engram=getattr(args, "no_engram", False),
@@ -808,6 +1028,7 @@ def run_single(args) -> None:
     out_tok = ctypes.c_int32(0)
     prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
     try:
+        _reset_slot(lib, h, 0)
         t0 = time.perf_counter()
         pos = 0
         for i, tid in enumerate(prompt_ids):
@@ -819,7 +1040,7 @@ def run_single(args) -> None:
         gen_ids = [out_tok.value]
         t_dec0 = time.perf_counter()
         for _ in range(args.max_tokens - 1):
-            if out_tok.value in (1, 2):
+            if out_tok.value in (1, 2) or pos >= args.max_ctx:
                 break
             rc = lib.dsv4_pp_step_f32(h, 0, out_tok.value, pos, 0, 0, 0, 0, ctypes.byref(out_tok), 1)
             assert rc == 0
@@ -890,9 +1111,10 @@ def run_openai_coordinator(args) -> None:
         engram_gguf=args.engram_gguf,
         no_engram=getattr(args, "no_engram", False),
     )
-    hc_dim = hc * n_embd
-    out_h_f16 = np.empty(hc_dim, dtype=np.uint16)
-    out_pre = np.empty(hc, dtype=np.float32)
+    primary_gguf = split_gguf_paths(args.gguf)[0]
+    use_fp16 = bool(getattr(args, "fp16", False))
+    pipeline_prefill = not bool(getattr(args, "no_pipeline_prefill", False))
+    wire_dtype = "fp16" if use_fp16 else "f32"
 
     default_model_id = getattr(args, "model_id", "") or (
         "aitherapex-552b-1214-full384"
@@ -906,31 +1128,17 @@ def run_openai_coordinator(args) -> None:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return s
 
-    sock_box = [_connect_peer()]
+    client = PpRemoteClient(
+        lib, h, hc, n_embd, _connect_peer,
+        fp16=use_fp16,
+        pipeline_prefill=pipeline_prefill,
+    )
     lock = threading.Lock()
     stats = {"requests": 0, "last_tps": 0.0, "last_prefill_tps": 0.0, "last_ttft_ms": 0.0}
 
     def step_remote(tid: int, pos: int, comp_log: int) -> int:
-        rc = lib.dsv4_pp_step_fp16(
-            h, 0, tid, pos, 0, 0,
-            out_h_f16.ctypes.data, out_pre.ctypes.data, 0, 0,
-        )
-        assert rc == 0
-        flags = (1 if comp_log else 0) | 2
-        pkt = struct.pack("<4i", 0, tid, pos, flags) + out_h_f16.tobytes() + out_pre.tobytes()
-        for attempt in range(2):
-            try:
-                sock_box[0].sendall(pkt)
-                return struct.unpack("<i", recv_exact(sock_box[0], 4))[0]
-            except (ConnectionError, OSError):
-                if attempt == 1:
-                    raise
-                try:
-                    sock_box[0].close()
-                except OSError:
-                    pass
-                sock_box[0] = _connect_peer()
-        raise RuntimeError("unreachable")
+        next_tok, _, _ = client.step(0, tid, pos, comp_log)
+        return next_tok
 
     def _resolve_thinking(body: dict) -> bool:
         if "enable_thinking" in body and body["enable_thinking"] is not None:
@@ -960,9 +1168,11 @@ def run_openai_coordinator(args) -> None:
                 self._send(200, {
                     "status": "ok",
                     "model": default_model_id,
-                    "gguf_name": tok.general_name or os.path.basename(args.gguf),
+                    "gguf_name": tok.general_name or os.path.basename(primary_gguf),
                     "gguf_path": args.gguf,
-                    "mode": "2node-pp-fp16",
+                    "mode": f"2node-pp-{wire_dtype}",
+                    "wire_dtype": wire_dtype,
+                    "pipeline_prefill": pipeline_prefill,
                     "peer": f"{args.peer_host}:{args.peer_port}",
                     "max_ctx": args.max_ctx,
                     "engram_enabled": engram_fd >= 0,
@@ -982,7 +1192,7 @@ def run_openai_coordinator(args) -> None:
                         "created": started_ts,
                         "owned_by": "aitherium",
                         "max_model_len": args.max_ctx,
-                        "gguf_name": tok.general_name or os.path.basename(args.gguf),
+                        "gguf_name": tok.general_name or os.path.basename(primary_gguf),
                     }],
                 })
             else:
@@ -1013,20 +1223,19 @@ def run_openai_coordinator(args) -> None:
                 reasoning_effort=reasoning_effort,
                 tools=tools,
             )
+            if not prompt_ids:
+                prompt_ids = [tok.bos_id]
             if len(prompt_ids) >= args.max_ctx - 8:
-                prompt_ids = prompt_ids[-(args.max_ctx - 64):]
-            max_toks = min(int(req_max), max(1, args.max_ctx - len(prompt_ids) - 1))
+                keep = max(1, args.max_ctx - 64) if args.max_ctx > 64 else max(1, args.max_ctx - 8)
+                prompt_ids = prompt_ids[-keep:]
+            max_toks = min(int(req_max), max(1, args.max_ctx - len(prompt_ids)))
             created = int(time.time())
 
             with lock:
                 req_num = stats["requests"] + 1
                 req_id = f"chatcmpl-pp-{req_num}"
                 t0 = time.perf_counter()
-                pos = 0
-                next_tok = 0
-                for i, tid in enumerate(prompt_ids):
-                    next_tok = step_remote(tid, pos, 1 if (i + 1 == len(prompt_ids)) else 0)
-                    pos += 1
+                next_tok, pos = client.prefill(0, prompt_ids)
                 ttft_s = time.perf_counter() - t0
                 ttft_ms = ttft_s * 1000.0
                 prefill_tps = len(prompt_ids) / ttft_s if ttft_s > 0 else 0.0
@@ -1073,7 +1282,7 @@ def run_openai_coordinator(args) -> None:
                                 finish = "stop"
                             else:
                                 for _ in range(max_toks - 1):
-                                    if pos >= args.max_ctx - 1:
+                                    if pos >= args.max_ctx:
                                         break
                                     next_tok = step_remote(next_tok, pos, 1)
                                     pos += 1
@@ -1129,7 +1338,7 @@ def run_openai_coordinator(args) -> None:
                         finish = "stop"
                     else:
                         for _ in range(max_toks - 1):
-                            if pos >= args.max_ctx - 1:
+                            if pos >= args.max_ctx:
                                 break
                             next_tok = step_remote(next_tok, pos, 1)
                             pos += 1
@@ -1183,7 +1392,8 @@ def run_openai_coordinator(args) -> None:
     srv = _ReuseThreadingHTTPServer((args.host, args.port), Handler)
     print(
         f"[openai-pp] READY on http://{args.host}:{args.port}/v1/chat/completions "
-        f"model={default_model_id} gguf={args.gguf} template={tok.chat_template_source} "
+        f"model={default_model_id} wire={wire_dtype} pipeline_prefill={pipeline_prefill} "
+        f"gguf={args.gguf} template={tok.chat_template_source} "
         f"engram={engram_fd >= 0} max_ctx={args.max_ctx} -> peer {args.peer_host}:{args.peer_port}",
         flush=True,
     )
@@ -1191,27 +1401,25 @@ def run_openai_coordinator(args) -> None:
         srv.serve_forever()
     finally:
         srv.server_close()
-        try:
-            sock_box[0].close()
-        except OSError:
-            pass
+        client.close()
         lib.q4_destroy_v2(h)
         if engram_fd >= 0:
             os.close(engram_fd)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AitherMesh 40 KiB / 80 KiB Layer-Split PP Transport")
+    ap = argparse.ArgumentParser(description="AitherMesh 80 KiB F32 (default) / 40 KiB FP16 Layer-Split PP Transport")
     ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator", "openai-coordinator", "single", "serve-gguf"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
     ap.add_argument("--peer-host", default="100.64.0.2")
     ap.add_argument("--peer-port", type=int, default=8139)
     ap.add_argument("--hc-dim", type=int, default=4 * 5120)
-    ap.add_argument("--fp16", action="store_true")
+    ap.add_argument("--fp16", action="store_true", help="Opt in to legacy 40 KiB FP16 activation hop (default: 80 KiB F32)")
+    ap.add_argument("--no-pipeline-prefill", action="store_true", help="Disable depth-1 Stage0/Stage1 prefill overlap (use serial prefill)")
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--lib", default="")
-    ap.add_argument("--gguf", default="")
+    ap.add_argument("--gguf", default="", help="GGUF path or comma-separated multi-GGUF shard list (e.g. stage0.gguf,stage1.gguf)")
     ap.add_argument("--engram-gguf", default="")
     ap.add_argument("--no-engram", action="store_true", help="Disable Engram table loading (clean no-Engram mode)")
     ap.add_argument("--model-id", default="", help="Served OpenAI model ID (auto-detected from GGUF if omitted)")
