@@ -22,6 +22,92 @@ pub const DEFAULT_PLE_ROW_BYTES: u32 = 88;
 /// GGML tensor type ID for `Q5_0` (legacy default PLE format).
 pub const GGML_TYPE_Q5_0: u32 = 6;
 
+/// Default `POSIX_FADV_DONTNEED` miss cadence for small-RAM laptop SSD-LRU caches (`< 1024 MiB`).
+pub const SMALL_CACHE_DONTNEED_EVERY: u64 = 65_536;
+
+/// Resolve `dontneed_every` for `PleTable::open_ssd_lru`:
+/// - Honors explicit `AWZEAL_PLE_DONTNEED_EVERY` env override (`0` disables full-file drops).
+/// - Defaults to `0` when `ple_cache_mb >= 1024` so large workstation/server caches do not call
+///   `posix_fadvise(POSIX_FADV_DONTNEED)` across all 41 GB every 65k misses and thrash page cache.
+/// - Preserves `65_536` for small-RAM laptop caches (`< 1024 MiB`).
+pub fn resolve_ple_dontneed_every(ple_cache_mb: usize, env_override: Option<&str>) -> u64 {
+    if let Some(raw) = env_override {
+        if let Ok(v) = raw.trim().parse::<u64>() {
+            return v;
+        }
+    }
+    if ple_cache_mb >= 1024 {
+        0
+    } else {
+        SMALL_CACHE_DONTNEED_EVERY
+    }
+}
+
+/// Whether async `MADV_WILLNEED` mmap prefetch is enabled (`AWZEAL_PLE_MMAP_PREFETCH`, default `true`).
+pub(crate) fn ple_mmap_prefetch_env_enabled() -> bool {
+    match std::env::var("AWZEAL_PLE_MMAP_PREFETCH") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Direct `libc::madvise(..., MADV_WILLNEED)` async prefetch fallback for `MmapDirect`
+/// (and `MmapLib` when running against an older `libawzeal_ple_cache.so` without `ple_mmap_prefetch`).
+pub(crate) fn prefetch_mmap_rows(
+    ple_ptr: *const u8,
+    ple_nbytes: u64,
+    raw_ids: &[i32],
+    row_bytes: u32,
+    page_sz: usize,
+) -> i32 {
+    if ple_ptr.is_null() || ple_nbytes == 0 || raw_ids.is_empty() || row_bytes == 0 {
+        return 0;
+    }
+    let ps = if page_sz > 0 { page_sz } else { 4096 };
+    let pmask = ps - 1;
+    let total_rows = ple_nbytes / (row_bytes as u64);
+    if total_rows == 0 {
+        return 0;
+    }
+    let ple_addr = ple_ptr as usize;
+    let base_addr = ple_addr & !pmask;
+    let end_addr = ple_addr.saturating_add(ple_nbytes as usize);
+
+    let mut seen = [0usize; 64];
+    let mut advised: i32 = 0;
+
+    for &raw_id in raw_ids {
+        let rid = raw_id as u32;
+        if (rid as u64) >= total_rows {
+            continue;
+        }
+        let row_start = ple_addr + (rid as usize) * (row_bytes as usize);
+        let row_end = row_start + (row_bytes as usize);
+        let p_start = (row_start & !pmask).max(base_addr);
+        let p_end = (((row_end - 1) & !pmask) + ps).min(end_addr);
+        if p_end <= p_start {
+            continue;
+        }
+        let len = p_end - p_start;
+        if len == ps {
+            let h = (((p_start >> 12) ^ (p_start >> 18)).wrapping_mul(2_654_435_761usize)) & 63;
+            let tag = p_start | 1;
+            if seen[h] == tag {
+                continue;
+            }
+            seen[h] = tag;
+        }
+        unsafe {
+            libc::madvise(p_start as *mut c_void, len, libc::MADV_WILLNEED);
+        }
+        advised += 1;
+    }
+    advised
+}
+
 /// Exact byte width of one 128-dim PLE head row for a supported GGML tensor type.
 pub fn ple_row_bytes_for_ggml_type(ggml_type: u32) -> Result<u32> {
     match ggml_type {
@@ -541,12 +627,18 @@ pub enum PleTable {
     /// Fixed-RAM 4-way set-associative QD=8 parallel `pread` cache via `libawzeal_ple_cache.so`.
     SsdLru { cache: PleCacheHandle },
     /// Read-only `MAP_SHARED` + `MADV_RANDOM` via `libawzeal_ple_cache.so`.
-    MmapLib { mmap: PleMmapHandle },
+    MmapLib {
+        mmap: PleMmapHandle,
+        row_bytes: u32,
+    },
     /// Direct `MAP_SHARED` + `MADV_RANDOM` via `libc::mmap` (works even without `libawzeal_ple_cache.so`).
     MmapDirect {
         region: MmapRegion,
         delta: usize,
         ple_nbytes: u64,
+        row_bytes: u32,
+        page_sz: usize,
+        prefetch_enabled: bool,
     },
 }
 
@@ -595,16 +687,28 @@ impl PleTable {
     }
 
     /// Attach read-only `MAP_SHARED` + `MADV_RANDOM` mmap (uses `libawzeal_ple_cache.so` if provided,
-    /// otherwise direct `libc::mmap`).
+    /// otherwise direct `libc::mmap`) assuming `DEFAULT_PLE_ROW_BYTES` (88 B) for prefetch sizing.
     pub fn open_mmap(
         lib: Option<Arc<PleCacheLib>>,
         fd: RawFd,
         ple_file_off: u64,
         ple_nbytes: u64,
     ) -> Result<Self> {
+        Self::open_mmap_with_row_bytes(lib, fd, ple_file_off, ple_nbytes, DEFAULT_PLE_ROW_BYTES)
+    }
+
+    /// Attach read-only `MAP_SHARED` + `MADV_RANDOM` mmap with exact `row_bytes` for async
+    /// `MADV_WILLNEED` prefetch (`ple_mmap_prefetch`).
+    pub fn open_mmap_with_row_bytes(
+        lib: Option<Arc<PleCacheLib>>,
+        fd: RawFd,
+        ple_file_off: u64,
+        ple_nbytes: u64,
+        row_bytes: u32,
+    ) -> Result<Self> {
         if let Some(ple_lib) = lib {
             let mmap = PleMmapHandle::open(ple_lib, fd, ple_file_off, ple_nbytes)?;
-            return Ok(Self::MmapLib { mmap });
+            return Ok(Self::MmapLib { mmap, row_bytes });
         }
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_sz = if ps > 0 { ps as u64 } else { 4096 };
@@ -616,6 +720,9 @@ impl PleTable {
             region,
             delta,
             ple_nbytes,
+            row_bytes,
+            page_sz: page_sz as usize,
+            prefetch_enabled: ple_mmap_prefetch_env_enabled(),
         })
     }
 
@@ -626,7 +733,7 @@ impl PleTable {
             Self::Empty => std::ptr::null(),
             Self::Ram { data } => data.as_ptr() as *const c_void,
             Self::SsdLru { cache } => cache.data_ptr(),
-            Self::MmapLib { mmap } => mmap.data_ptr(),
+            Self::MmapLib { mmap, .. } => mmap.data_ptr(),
             Self::MmapDirect { region, delta, .. } => unsafe {
                 region.as_ptr().add(*delta) as *const c_void
             },
@@ -642,16 +749,44 @@ impl PleTable {
         }
     }
 
-    /// Remap raw PLE row IDs into cache slot indices in-place when `SsdLru` is active;
-    /// zero-cost no-op for `Ram` and `Mmap`.
+    /// Remap raw PLE row IDs into cache slot indices in-place when `SsdLru` is active
+    /// (zero heap allocation for `rows.len() <= 256`), or issue async `MADV_WILLNEED`
+    /// prefetch for `MmapLib` / `MmapDirect` so cold lookups overlap at full hardware QD.
+    /// Zero-cost no-op for `Empty` and `Ram`.
     pub fn remap_in_place(&self, rows: &mut [i32]) -> Result<()> {
-        if let Self::SsdLru { cache } = self {
-            if rows.is_empty() {
-                return Ok(());
+        if rows.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::SsdLru { cache } => {
+                if rows.len() <= 256 {
+                    let mut stack_buf = [0i32; 256];
+                    let dst = &mut stack_buf[..rows.len()];
+                    cache.remap(rows, dst)?;
+                    rows.copy_from_slice(dst);
+                } else {
+                    let mut remapped = vec![0i32; rows.len()];
+                    cache.remap(rows, &mut remapped)?;
+                    rows.copy_from_slice(&remapped);
+                }
             }
-            let mut remapped = vec![0i32; rows.len()];
-            cache.remap(rows, &mut remapped)?;
-            rows.copy_from_slice(&remapped);
+            Self::MmapLib { mmap, row_bytes } => {
+                mmap.prefetch(rows, *row_bytes);
+            }
+            Self::MmapDirect {
+                region,
+                delta,
+                ple_nbytes,
+                row_bytes,
+                page_sz,
+                prefetch_enabled,
+            } => {
+                if *prefetch_enabled {
+                    let ple_ptr = unsafe { region.as_ptr().add(*delta) };
+                    prefetch_mmap_rows(ple_ptr, *ple_nbytes, rows, *row_bytes, *page_sz);
+                }
+            }
+            Self::Empty | Self::Ram { .. } => {}
         }
         Ok(())
     }
@@ -686,7 +821,7 @@ impl PleTable {
                     cache: Some(st),
                 }
             }
-            Self::MmapLib { mmap } => PleTableStats {
+            Self::MmapLib { mmap, .. } => PleTableStats {
                 mode: "mmap".into(),
                 ram_bytes: 0,
                 ram_gib: 0.0,
@@ -701,5 +836,174 @@ impl PleTable {
                 cache: None,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    fn load_test_ple_lib() -> Option<Arc<PleCacheLib>> {
+        for cand in [
+            "/opt/_itarchitect/awzeal-core/build/libawzeal_ple_cache.so",
+            crate::ffi::DEFAULT_PLE_CACHE_LIB_PATH,
+        ] {
+            if Path::new(cand).is_file() {
+                if let Ok(lib) = PleCacheLib::load(cand) {
+                    return Some(lib);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn test_resolve_ple_dontneed_every() {
+        // Small-RAM laptop caches (< 1024 MiB) keep 65_536 periodic page-cache drops.
+        assert_eq!(resolve_ple_dontneed_every(256, None), SMALL_CACHE_DONTNEED_EVERY);
+        assert_eq!(resolve_ple_dontneed_every(384, None), SMALL_CACHE_DONTNEED_EVERY);
+        assert_eq!(resolve_ple_dontneed_every(1023, None), SMALL_CACHE_DONTNEED_EVERY);
+        // Workstation / server caches (>= 1024 MiB) disable full-file DONTNEED thrashing.
+        assert_eq!(resolve_ple_dontneed_every(1024, None), 0);
+        assert_eq!(resolve_ple_dontneed_every(4096, None), 0);
+        // Explicit AWZEAL_PLE_DONTNEED_EVERY env override always wins.
+        assert_eq!(resolve_ple_dontneed_every(4096, Some("131072")), 131_072);
+        assert_eq!(resolve_ple_dontneed_every(256, Some("0")), 0);
+        assert_eq!(resolve_ple_dontneed_every(4096, Some("  42 ")), 42);
+        // Malformed env falls back to cache-size heuristic.
+        assert_eq!(resolve_ple_dontneed_every(4096, Some("not-a-number")), 0);
+        assert_eq!(
+            resolve_ple_dontneed_every(384, Some("")),
+            SMALL_CACHE_DONTNEED_EVERY
+        );
+    }
+
+    #[test]
+    fn test_ple_table_remap_stack_and_heap_and_mmap_prefetch() {
+        // Build a synthetic PLE tensor at non-page-aligned offset (32 B) with 1024 BF16 rows (256 B).
+        let ple_off: u64 = 32;
+        let row_bytes: usize = 256;
+        let n_rows: usize = 1024;
+        let ple_nbytes: u64 = (n_rows * row_bytes) as u64;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "zeal_ple_unit_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = File::create(&tmp_path).expect("create temp ple");
+            f.write_all(&vec![0xAAu8; ple_off as usize]).unwrap();
+            let mut row = vec![0u8; row_bytes];
+            for r in 0..n_rows {
+                for (j, b) in row.iter_mut().enumerate() {
+                    *b = ((r.wrapping_mul(31).wrapping_add(j)) & 0xFF) as u8;
+                }
+                f.write_all(&row).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        let file = File::open(&tmp_path).expect("open temp ple");
+
+        // 1. MmapDirect: remap_in_place leaves row IDs untouched while issuing MADV_WILLNEED safely
+        //    (including out-of-range and negative row IDs).
+        let mmap_direct = PleTable::open_mmap_with_row_bytes(
+            None,
+            file.as_raw_fd(),
+            ple_off,
+            ple_nbytes,
+            row_bytes as u32,
+        )
+        .expect("open_mmap_direct");
+        let mut ids_direct = vec![0i32, 15, 16, 1023, -1, 999_999];
+        let orig_direct = ids_direct.clone();
+        mmap_direct.remap_in_place(&mut ids_direct).unwrap();
+        assert_eq!(ids_direct, orig_direct);
+        unsafe {
+            let base = mmap_direct.data_ptr() as *const u8;
+            let row_77 = std::slice::from_raw_parts(base.add(77 * row_bytes), row_bytes);
+            for (j, &b) in row_77.iter().enumerate() {
+                assert_eq!(b, ((77usize.wrapping_mul(31).wrapping_add(j)) & 0xFF) as u8);
+            }
+        }
+
+        // 2. If libawzeal_ple_cache.so is available, test both MmapLib prefetch and SsdLru
+        //    (stack path len=16, boundary len=256, heap path len=512).
+        if let Some(ple_lib) = load_test_ple_lib() {
+            let mmap_lib = PleTable::open_mmap_with_row_bytes(
+                Some(Arc::clone(&ple_lib)),
+                file.as_raw_fd(),
+                ple_off,
+                ple_nbytes,
+                row_bytes as u32,
+            )
+            .expect("open_mmap_lib");
+            let mut ids_lib = vec![0i32, 1, 17, 512, 1023, -5, 5_000_000];
+            let orig_lib = ids_lib.clone();
+            mmap_lib.remap_in_place(&mut ids_lib).unwrap();
+            assert_eq!(ids_lib, orig_lib);
+
+            let ssd = PleTable::open_ssd_lru(
+                Arc::clone(&ple_lib),
+                file.as_raw_fd(),
+                ple_off,
+                ple_nbytes,
+                row_bytes as u32,
+                16,
+                32,
+                0,
+            )
+            .expect("open_ssd_lru");
+
+            for len in [16usize, 256usize, 512usize] {
+                let mut rows: Vec<i32> = (0..len).map(|i| ((i * 7) % n_rows) as i32).collect();
+                let raw_copy = rows.clone();
+                ssd.remap_in_place(&mut rows).expect("ssd remap");
+                let base = ssd.data_ptr() as *const u8;
+                for (&raw_r, &slot) in raw_copy.iter().zip(rows.iter()) {
+                    assert!(slot >= 0);
+                    let got = unsafe {
+                        std::slice::from_raw_parts(
+                            base.add((slot as usize) * row_bytes),
+                            row_bytes,
+                        )
+                    };
+                    for (j, &b) in got.iter().enumerate() {
+                        assert_eq!(
+                            b,
+                            (((raw_r as usize).wrapping_mul(31).wrapping_add(j)) & 0xFF) as u8,
+                            "byte mismatch for len={len} raw_r={raw_r} slot={slot} j={j}"
+                        );
+                    }
+                }
+            }
+
+            // Re-access same 16 rows -> must be 100% cache hits with 0 fadvise_drops.
+            let before = ssd.stats().cache.unwrap();
+            let mut hot: Vec<i32> = (0..16).map(|i| ((i * 7) % n_rows) as i32).collect();
+            ssd.remap_in_place(&mut hot).unwrap();
+            let after = ssd.stats().cache.unwrap();
+            assert_eq!(after.hits - before.hits, 16);
+            assert_eq!(after.misses, before.misses);
+            assert_eq!(after.fadvise_drops, 0);
+
+            // Verify non-pow2 cache sizing uses >= 90% of requested budget (when using new .so).
+            if ple_lib.ple_mmap_prefetch.is_some() {
+                let st = ssd.stats();
+                assert!(
+                    st.ram_bytes >= (15 * 1024 * 1024),
+                    "expected >= 15 MiB allocated for 16 MiB budget, got {} B",
+                    st.ram_bytes
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

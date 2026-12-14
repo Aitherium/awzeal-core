@@ -526,6 +526,12 @@ pub type FnPleCacheStats = unsafe extern "C" fn(
 pub type FnPleMmapOpen =
     unsafe extern "C" fn(fd: c_int, ple_file_off: u64, ple_nbytes: u64) -> *mut c_void;
 pub type FnPleMmapPtr = unsafe extern "C" fn(m: *mut c_void) -> *mut c_void;
+pub type FnPleMmapPrefetch = unsafe extern "C" fn(
+    m: *mut c_void,
+    raw_ids: *const i32,
+    n: c_int,
+    row_bytes: u32,
+) -> c_int;
 pub type FnPleMmapDropPages = unsafe extern "C" fn(m: *mut c_void) -> c_int;
 pub type FnPleMmapClose = unsafe extern "C" fn(m: *mut c_void);
 pub type FnAwzealSampleLogitsF32 = unsafe extern "C" fn(
@@ -1254,6 +1260,7 @@ pub struct PleCacheLib {
     pub ple_cache_stats: FnPleCacheStats,
     pub ple_mmap_open: FnPleMmapOpen,
     pub ple_mmap_ptr: FnPleMmapPtr,
+    pub ple_mmap_prefetch: Option<FnPleMmapPrefetch>,
     pub ple_mmap_drop_pages: FnPleMmapDropPages,
     pub ple_mmap_close: FnPleMmapClose,
     pub awzeal_sample_logits_f32: Option<FnAwzealSampleLogitsF32>,
@@ -1267,6 +1274,7 @@ impl std::fmt::Debug for PleCacheLib {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PleCacheLib")
             .field("path", &self.path)
+            .field("has_mmap_prefetch", &self.ple_mmap_prefetch.is_some())
             .field("has_c_sampler", &self.awzeal_sample_logits_f32.is_some())
             .finish()
     }
@@ -1290,6 +1298,7 @@ impl PleCacheLib {
                 ple_cache_stats: load_req(&lib, "ple_cache_stats", b"ple_cache_stats\0")?,
                 ple_mmap_open: load_req(&lib, "ple_mmap_open", b"ple_mmap_open\0")?,
                 ple_mmap_ptr: load_req(&lib, "ple_mmap_ptr", b"ple_mmap_ptr\0")?,
+                ple_mmap_prefetch: load_opt(&lib, b"ple_mmap_prefetch\0"),
                 ple_mmap_drop_pages: load_req(&lib, "ple_mmap_drop_pages", b"ple_mmap_drop_pages\0")?,
                 ple_mmap_close: load_req(&lib, "ple_mmap_close", b"ple_mmap_close\0")?,
                 awzeal_sample_logits_f32: load_opt(&lib, b"awzeal_sample_logits_f32\0"),
@@ -1481,6 +1490,8 @@ pub struct PleMmapHandle {
     ptr: *mut c_void,
     ple_ptr: *mut c_void,
     ple_nbytes: u64,
+    page_sz: usize,
+    prefetch_enabled: bool,
 }
 
 unsafe impl Send for PleMmapHandle {}
@@ -1495,11 +1506,15 @@ impl PleMmapHandle {
             });
         }
         let ple_ptr = unsafe { (lib.ple_mmap_ptr)(ptr) };
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_sz = if ps > 0 { ps as usize } else { 4096 };
         Ok(Self {
             lib,
             ptr,
             ple_ptr,
             ple_nbytes,
+            page_sz,
+            prefetch_enabled: crate::ple::ple_mmap_prefetch_env_enabled(),
         })
     }
 
@@ -1509,6 +1524,25 @@ impl PleMmapHandle {
 
     pub fn nbytes(&self) -> u64 {
         self.ple_nbytes
+    }
+
+    /// Issue async `MADV_WILLNEED` prefetch for all pages backing `raw_ids` (each `row_bytes` wide).
+    /// Uses C `ple_mmap_prefetch` when exported by `libawzeal_ple_cache.so`, falling back to
+    /// direct `libc::madvise` so older `.so` deployments also benefit.
+    pub fn prefetch(&self, raw_ids: &[i32], row_bytes: u32) -> i32 {
+        if raw_ids.is_empty() || row_bytes == 0 || !self.prefetch_enabled {
+            return 0;
+        }
+        if let Some(f) = self.lib.ple_mmap_prefetch {
+            return unsafe { f(self.ptr, raw_ids.as_ptr(), raw_ids.len() as c_int, row_bytes) };
+        }
+        crate::ple::prefetch_mmap_rows(
+            self.ple_ptr as *const u8,
+            self.ple_nbytes,
+            raw_ids,
+            row_bytes,
+            self.page_sz,
+        )
     }
 
     pub fn drop_pages(&self) -> i32 {

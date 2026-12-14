@@ -16,8 +16,8 @@ use crate::ffi::{
 };
 use crate::gguf::{GgufFile, SafeTensorsFile};
 use crate::ple::{
-    ple_row_bytes_for_ggml_type, ple_type_name, resolve_ple_profile, PleHasher, PleMode, PleTable,
-    PleTableStats, GGML_TYPE_Q5_0,
+    ple_row_bytes_for_ggml_type, ple_type_name, resolve_ple_dontneed_every, resolve_ple_profile,
+    PleHasher, PleMode, PleTable, PleTableStats, GGML_TYPE_Q5_0,
 };
 use crate::tokenizer::Qwen4Tokenizer;
 
@@ -612,6 +612,10 @@ impl Qwen4Engine {
                             "ple_mode=ssd-lru requires libawzeal_ple_cache.so".into(),
                         )
                     })?;
+                    let dontneed_every = resolve_ple_dontneed_every(
+                        prof.ple_cache_mb,
+                        std::env::var("AWZEAL_PLE_DONTNEED_EVERY").ok().as_deref(),
+                    );
                     PleTable::open_ssd_lru(
                         pl,
                         ple_fd,
@@ -620,12 +624,16 @@ impl Qwen4Engine {
                         ple_row_bytes,
                         prof.ple_cache_mb,
                         (n_slots * 2).max(32) as u32,
-                        65_536,
+                        dontneed_every,
                     )?
                 }
-                PleMode::Mmap | PleMode::Auto => {
-                    PleTable::open_mmap(ple_lib, ple_fd, ple_file_off, ple_nbytes)?
-                }
+                PleMode::Mmap | PleMode::Auto => PleTable::open_mmap_with_row_bytes(
+                    ple_lib,
+                    ple_fd,
+                    ple_file_off,
+                    ple_nbytes,
+                    ple_row_bytes,
+                )?,
             };
             // Drop external header-mmap GGUF now that PleTable owns its dup'd fd / MADV_RANDOM map / RAM buffer.
             drop(ext_ple_gguf);
