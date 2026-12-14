@@ -36,10 +36,12 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu cuda vulkan vulkan-moe hip trt install clean check-tree
+.PHONY: all cpu arm64-cpu cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so $(BUILD)/libawzeal_ple_cache.so
+cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so $(BUILD)/libawzeal_ple_cache.so $(BUILD)/libawzeal_deepseek_v4_arm64.so $(BUILD)/test_arm64_ptq1_parity
+
+arm64-cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/libawzeal_deepseek_v4_arm64.so $(BUILD)/test_arm64_ptq1_parity
 
 vulkan: $(BUILD)/libawzeal_vulkan.so $(BUILD)/libawzeal_qwen4_vulkan.so
 
@@ -70,6 +72,13 @@ $(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
 
 $(BUILD)/libawzeal_ple_cache.so: src/ple/awzeal_ple_cache.c | $(BUILD)
 	$(CC) -O3 -pthread -shared -fPIC -Wall -Wextra -o $@ src/ple/awzeal_ple_cache.c -lm
+
+# Native ARM64 NEON SDOT + 4-row-tiled + fused-barrier MoE CPU engine (Graviton 5 / Spark / aarch64)
+$(BUILD)/libawzeal_deepseek_v4_arm64.so: src/cpu/awzeal_dsv4_arm64.c src/cpu/awzeal_dsv4_arm64.h | $(BUILD)
+	$(CC) $(CFLAGS_CORE) -fopenmp -shared -o $@ src/cpu/awzeal_dsv4_arm64.c -lm
+
+$(BUILD)/test_arm64_ptq1_parity: tests/test_arm64_ptq1_parity.c $(BUILD)/libawzeal_deepseek_v4_arm64.so | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -fopenmp -o $@ tests/test_arm64_ptq1_parity.c -L$(BUILD) -lawzeal_deepseek_v4_arm64 -Wl,-rpath,'$$ORIGIN' -lm
 
 # Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan.so.1 at runtime; AMD/Intel/Apple/NVIDIA)
 $(BUILD)/libawzeal_vulkan.so: src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
