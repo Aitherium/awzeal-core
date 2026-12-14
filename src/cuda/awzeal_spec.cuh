@@ -692,7 +692,7 @@ static int spec_stage_inputs(Q4Engine *e, int slot, const int32_t *toks, int sta
      * with a fork sibling / donor / radix entry. */
     if (pkv_cow_range(e, slot, start_pos, start_pos + K - 1) < 0) return -103;
 #endif
-    gather_ple_batch(ple_mmap, ple_rows, K, e->h_ple_emb);
+    gather_ple_batch(ple_mmap, e->ple_type, ple_rows, K, e->h_ple_emb);
     for (int b = 0; b < K; b++) {
         e->h_toks[b] = toks[b];
         e->h_slots[b] = slot;

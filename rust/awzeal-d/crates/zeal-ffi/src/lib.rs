@@ -25,8 +25,9 @@ pub use gguf::{
 };
 pub use lora::{load_lora_gguf, lora_target_id, LoraAdapterGguf, LoraAdapterInfo, LoraPair};
 pub use ple::{
-    read_host_ram_gib, resolve_ple_profile, PleConfig, PleHasher, PleMode, PleProfile, PleTable,
-    PleTableStats, DEFAULT_PLE_ROW_BYTES,
+    ple_row_bytes_for_ggml_type, ple_type_name, read_available_ram_gib, read_host_ram_gib,
+    resolve_ple_profile, PleConfig, PleHasher, PleMode, PleProfile, PleTable, PleTableStats,
+    DEFAULT_PLE_ROW_BYTES, GGML_TYPE_Q5_0,
 };
 pub use sampling::{
     sample_logits_f32, sample_logits_f32_with_scratch, splitmix64_u01, SamplerScratch,

@@ -16,7 +16,8 @@ use crate::ffi::{
 };
 use crate::gguf::{GgufFile, SafeTensorsFile};
 use crate::ple::{
-    resolve_ple_profile, PleHasher, PleMode, PleTable, PleTableStats, DEFAULT_PLE_ROW_BYTES,
+    ple_row_bytes_for_ggml_type, ple_type_name, resolve_ple_profile, PleHasher, PleMode, PleTable,
+    PleTableStats, GGML_TYPE_Q5_0,
 };
 use crate::tokenizer::Qwen4Tokenizer;
 
@@ -90,6 +91,8 @@ pub struct EngineConfig {
     pub vram_headroom_gib: f64,
     pub ple_mode: PleMode,
     pub ple_cache_mb: usize,
+    /// Optional external GGUF file holding `per_layer_token_embd.weight` (e.g. BF16 or Q8_0 engram sidecar).
+    pub ple_file_path: Option<PathBuf>,
     pub laptop_8gb: bool,
     pub dflash2_path: Option<PathBuf>,
     pub dflash2_quant: i32,
@@ -116,6 +119,7 @@ impl EngineConfig {
             vram_headroom_gib: 0.45,
             ple_mode: PleMode::Auto,
             ple_cache_mb: 384,
+            ple_file_path: None,
             laptop_8gb: false,
             dflash2_path: None,
             dflash2_quant: 0,
@@ -172,6 +176,9 @@ pub struct Qwen4Engine {
     tokenizer: Arc<Qwen4Tokenizer>,
     ple_hasher: PleHasher,
     ple_table: PleTable,
+    ple_ggml_type: u32,
+    ple_file_path: Option<PathBuf>,
+    ple_tensor_bytes: u64,
     max_ctx: usize,
     n_slots: usize,
     max_pages: usize,
@@ -231,16 +238,60 @@ impl Qwen4Engine {
         };
         let lib = AwzealLib::load(&resolved_lib_path)?;
 
+        // Resolve PLE tensor source: optional external sidecar GGUF (`--ple-file`) or embedded in primary GGUF.
+        let mut ext_ple_gguf: Option<GgufFile> = None;
         let ple_info = if is_dsv4 {
             None
         } else {
-            let ple_tensor = gguf
-                .tensor("per_layer_token_embd.weight")
-                .ok_or_else(|| ZealError::MissingTensor("per_layer_token_embd.weight".into()))?
-                .clone();
-            let ple_file_off = gguf.tensor_file_offset(&ple_tensor);
+            let (ple_src_path, ple_tensor, ple_file_off) = if let Some(ext_path) = &cfg.ple_file_path
+            {
+                let ext = GgufFile::open(ext_path)?;
+                let t = ext
+                    .tensor("per_layer_token_embd.weight")
+                    .ok_or_else(|| {
+                        ZealError::MissingTensor(format!(
+                            "per_layer_token_embd.weight in external --ple-file {}",
+                            ext_path.display()
+                        ))
+                    })?
+                    .clone();
+                let off = ext.tensor_file_offset(&t);
+                ext_ple_gguf = Some(ext);
+                (ext_path.clone(), t, off)
+            } else {
+                let t = gguf
+                    .tensor("per_layer_token_embd.weight")
+                    .ok_or_else(|| ZealError::MissingTensor("per_layer_token_embd.weight".into()))?
+                    .clone();
+                let off = gguf.tensor_file_offset(&t);
+                (cfg.gguf_path.clone(), t, off)
+            };
+
+            let req_rows = ple_hasher.config().required_rows();
+            if ple_tensor.dims.len() != 2 || ple_tensor.dims[0] != 128 {
+                return Err(ZealError::InvalidGguf(format!(
+                    "unexpected per_layer_token_embd.weight dims {:?} in {} (expected [128, >= {req_rows}])",
+                    ple_tensor.dims,
+                    ple_src_path.display()
+                )));
+            }
+            if req_rows > 0 && ple_tensor.dims[1] < req_rows {
+                return Err(ZealError::InvalidGguf(format!(
+                    "per_layer_token_embd.weight in {} has {} rows, but model requires at least {req_rows} rows",
+                    ple_src_path.display(),
+                    ple_tensor.dims[1]
+                )));
+            }
+            let row_bytes = ple_row_bytes_for_ggml_type(ple_tensor.ggml_type)?;
             let ple_nbytes = ple_tensor.nbytes as u64;
-            Some((ple_file_off, ple_tensor.nbytes, ple_nbytes))
+            Some((
+                ple_src_path,
+                ple_file_off,
+                ple_tensor.nbytes,
+                ple_nbytes,
+                ple_tensor.ggml_type,
+                row_bytes,
+            ))
         };
 
         let (free_b, total_b) = lib.vram_info();
@@ -255,7 +306,7 @@ impl Qwen4Engine {
             cfg.laptop_8gb,
             None,
             gpu_vram_gib,
-            ple_info.map(|(_, _, nb)| nb).unwrap_or(0),
+            ple_info.as_ref().map(|x| x.3).unwrap_or(0),
         );
 
         let mut kv_quant = cfg.kv_quant;
@@ -504,15 +555,57 @@ impl Qwen4Engine {
         }
 
         // Attach PLE table (0 B VRAM) for qwen4exp; Empty for deepseek4/41.
-        let ple_table = if let Some((ple_file_off, ple_tensor_nbytes, ple_nbytes)) = ple_info {
-            let ple_lib = cfg
+        let (ple_table, ple_ggml_type, ple_tensor_bytes) = if let Some((
+            ple_src_path,
+            ple_file_off,
+            ple_tensor_nbytes,
+            ple_nbytes,
+            ple_ggml_type,
+            ple_row_bytes,
+        )) = ple_info
+        {
+            if let Some(f_ple) = lib.q4_set_ple_type {
+                let rc = unsafe { f_ple(handle, ple_ggml_type as c_int) };
+                if rc != 0 {
+                    if let Some(destroy) = lib.q4_destroy_v2 {
+                        unsafe { destroy(handle) };
+                    }
+                    return Err(ZealError::FfiCallFailed {
+                        func: "q4_set_ple_type",
+                        rc: rc as i64,
+                    });
+                }
+            } else if ple_ggml_type != GGML_TYPE_Q5_0 {
+                if let Some(destroy) = lib.q4_destroy_v2 {
+                    unsafe { destroy(handle) };
+                }
+                return Err(ZealError::Library(format!(
+                    "PLE dtype {} (ggml_type={ple_ggml_type}) requires libawzeal_qwen4_v2.so with q4_set_ple_type support",
+                    ple_type_name(ple_ggml_type)
+                )));
+            }
+
+            let ple_lib_cand = cfg
                 .ple_cache_lib_path
                 .as_ref()
                 .filter(|p| p.is_file())
+                .cloned()
+                .or_else(|| {
+                    resolved_lib_path
+                        .parent()
+                        .map(|d| d.join("libawzeal_ple_cache.so"))
+                        .filter(|p| p.is_file())
+                });
+            let ple_lib = ple_lib_cand
+                .as_ref()
                 .and_then(|p| PleCacheLib::load(p).ok());
+            let ple_fd = ext_ple_gguf
+                .as_ref()
+                .map(GgufFile::raw_fd)
+                .unwrap_or_else(|| gguf.raw_fd());
 
-            match prof.ple_mode {
-                PleMode::Ram => PleTable::load_ram(&cfg.gguf_path, ple_file_off, ple_tensor_nbytes)?,
+            let tbl = match prof.ple_mode {
+                PleMode::Ram => PleTable::load_ram(&ple_src_path, ple_file_off, ple_tensor_nbytes)?,
                 PleMode::SsdLru => {
                     let pl = ple_lib.ok_or_else(|| {
                         ZealError::Library(
@@ -521,21 +614,24 @@ impl Qwen4Engine {
                     })?;
                     PleTable::open_ssd_lru(
                         pl,
-                        gguf.raw_fd(),
+                        ple_fd,
                         ple_file_off,
                         ple_nbytes,
-                        DEFAULT_PLE_ROW_BYTES,
+                        ple_row_bytes,
                         prof.ple_cache_mb,
                         (n_slots * 2).max(32) as u32,
                         65_536,
                     )?
                 }
                 PleMode::Mmap | PleMode::Auto => {
-                    PleTable::open_mmap(ple_lib, gguf.raw_fd(), ple_file_off, ple_nbytes)?
+                    PleTable::open_mmap(ple_lib, ple_fd, ple_file_off, ple_nbytes)?
                 }
-            }
+            };
+            // Drop external header-mmap GGUF now that PleTable owns its dup'd fd / MADV_RANDOM map / RAM buffer.
+            drop(ext_ple_gguf);
+            (tbl, ple_ggml_type, ple_nbytes)
         } else {
-            PleTable::Empty
+            (PleTable::Empty, 0, 0)
         };
 
         // Upload globals and 40 transformer layers sequentially via pread.
@@ -619,6 +715,9 @@ impl Qwen4Engine {
             tokenizer,
             ple_hasher,
             ple_table,
+            ple_ggml_type,
+            ple_file_path: cfg.ple_file_path.clone(),
+            ple_tensor_bytes,
             max_ctx: effective_max_ctx,
             n_slots,
             max_pages: desired_pages,
@@ -692,6 +791,26 @@ impl Qwen4Engine {
 
     pub fn ple_stats(&self) -> PleTableStats {
         self.ple_table.stats()
+    }
+
+    pub fn ple_ggml_type(&self) -> u32 {
+        self.ple_ggml_type
+    }
+
+    pub fn ple_type_name(&self) -> &'static str {
+        if self.ple_tensor_bytes == 0 {
+            "none"
+        } else {
+            ple_type_name(self.ple_ggml_type)
+        }
+    }
+
+    pub fn ple_file_path(&self) -> Option<&Path> {
+        self.ple_file_path.as_deref()
+    }
+
+    pub fn ple_tensor_bytes(&self) -> u64 {
+        self.ple_tensor_bytes
     }
 
     pub fn max_ctx(&self) -> usize {

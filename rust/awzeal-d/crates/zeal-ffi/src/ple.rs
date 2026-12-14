@@ -19,6 +19,39 @@ use crate::gguf::{GgufFile, MmapRegion};
 /// Default Q5_0 PLE row width: 4 x `block_q5_0` (22 B) = 88 bytes per head row (128 dims).
 pub const DEFAULT_PLE_ROW_BYTES: u32 = 88;
 
+/// GGML tensor type ID for `Q5_0` (legacy default PLE format).
+pub const GGML_TYPE_Q5_0: u32 = 6;
+
+/// Exact byte width of one 128-dim PLE head row for a supported GGML tensor type.
+pub fn ple_row_bytes_for_ggml_type(ggml_type: u32) -> Result<u32> {
+    match ggml_type {
+        0 => Ok(512),  // F32: 128 * 4
+        1 => Ok(256),  // F16: 128 * 2
+        6 => Ok(88),   // Q5_0: 4 * 22
+        7 => Ok(96),   // Q5_1: 4 * 24
+        8 => Ok(136),  // Q8_0: 4 * 34
+        20 => Ok(72),  // IQ4_NL: 4 * 18
+        30 => Ok(256), // BF16: 128 * 2
+        other => Err(ZealError::InvalidGguf(format!(
+            "unsupported per_layer_token_embd.weight ggml_type={other}; supported: Q5_0(6), Q5_1(7), Q8_0(8), IQ4_NL(20), BF16(30), F16(1), F32(0)"
+        ))),
+    }
+}
+
+/// Human-readable GGML dtype label for a PLE tensor type ID.
+pub fn ple_type_name(ggml_type: u32) -> &'static str {
+    match ggml_type {
+        0 => "F32",
+        1 => "F16",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        20 => "IQ4_NL",
+        30 => "BF16",
+        _ => "UNKNOWN",
+    }
+}
+
 /// PLE table residency mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -81,6 +114,21 @@ pub fn read_host_ram_gib() -> f64 {
     32.0
 }
 
+/// Read currently available host RAM (`MemAvailable`) in GiB from `/proc/meminfo`.
+pub fn read_available_ram_gib() -> Option<f64> {
+    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = kb_str.parse::<u64>() {
+                    return Some(((kb as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Choose safe PLE + KV settings from host RAM & VRAM so 16 GB laptops never OOM.
 pub fn resolve_ple_profile(
     requested_mode: PleMode,
@@ -91,6 +139,11 @@ pub fn resolve_ple_profile(
     ple_nbytes: u64,
 ) -> PleProfile {
     let ram_gib = host_ram_gib.unwrap_or_else(read_host_ram_gib);
+    let avail_gib = if host_ram_gib.is_none() {
+        read_available_ram_gib().unwrap_or(ram_gib)
+    } else {
+        ram_gib
+    };
     let ple_gib = (ple_nbytes as f64) / (1024.0 * 1024.0 * 1024.0);
 
     if laptop_8gb {
@@ -113,9 +166,16 @@ pub fn resolve_ple_profile(
     }
 
     if requested_mode == PleMode::Auto {
-        if ram_gib < (ple_gib + 10.0) {
+        let effective_ram_gib = if ple_gib > 20.0 {
+            ram_gib.min(avail_gib)
+        } else {
+            ram_gib
+        };
+        if effective_ram_gib < (ple_gib + 10.0) {
             let cache_mb = if ram_gib <= 16.5 {
                 256
+            } else if ple_gib > 20.0 {
+                ple_cache_mb.max(2048)
             } else {
                 ple_cache_mb.max(256)
             };
@@ -129,8 +189,9 @@ pub fn resolve_ple_profile(
                 vram_headroom_gib: if small_vram { 0.5 } else { 0.45 },
                 host_ram_gib: ram_gib,
                 reason: format!(
-                    "auto ssd-lru (host_ram={ram_gib:.1} GiB < {:.1} GiB safe preload threshold)",
-                    ple_gib + 10.0
+                    "auto ssd-lru (effective_ram={effective_ram_gib:.1} GiB < {:.1} GiB safe preload threshold for {:.2} GiB PLE)",
+                    ple_gib + 10.0,
+                    ple_gib
                 ),
             };
         }
@@ -243,6 +304,16 @@ impl PleConfig {
     #[inline]
     pub fn n_heads(&self) -> usize {
         self.head_offsets.len()
+    }
+
+    /// Minimum number of rows required in `per_layer_token_embd.weight`.
+    pub fn required_rows(&self) -> u64 {
+        self.head_offsets
+            .iter()
+            .zip(self.head_vocab_sizes.iter())
+            .map(|(&off, &voc)| off.saturating_add(voc))
+            .max()
+            .unwrap_or(0)
     }
 }
 

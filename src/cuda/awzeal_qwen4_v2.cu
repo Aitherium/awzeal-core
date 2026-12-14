@@ -45,10 +45,13 @@ typedef __int64 off_t;
 #include <float.h>
 
 #define GGML_F32     0
+#define GGML_F16     1
 #define GGML_Q5_0    6
+#define GGML_Q5_1    7
 #define GGML_Q8_0    8
 #define GGML_Q4_K    12
 #define GGML_Q6_K    14
+#define GGML_IQ4_NL  20
 #define GGML_BF16    30
 #define GGML_PTQ1_0  143
 #define GGML_LB2_BIN 150  /* sub-1-bit binary low-rank records (awzeal_lb2.cu / lb2_export.py) */
@@ -142,6 +145,26 @@ struct block_q5_0 {
     uint8_t  qs[16];
 };
 
+struct block_q5_1 {
+    uint16_t d;
+    uint16_t m;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+};
+
+#ifndef AWZEAL_BLOCK_Q8_0_DEFINED
+#define AWZEAL_BLOCK_Q8_0_DEFINED
+struct block_q8_0 {
+    uint16_t d;
+    int8_t   qs[32];
+};
+#endif
+
+struct block_iq4_nl {
+    uint16_t d;
+    uint8_t  qs[16];
+};
+
 struct block_ptq1_0 {
     uint8_t  qs[26];
     uint16_t d;
@@ -151,7 +174,14 @@ struct block_ptq1_0 {
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 B");
 static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be 210 B");
 static_assert(sizeof(block_q5_0) == 22,  "block_q5_0 must be 22 B");
+static_assert(sizeof(block_q5_1) == 24,  "block_q5_1 must be 24 B");
+static_assert(sizeof(block_q8_0) == 34,  "block_q8_0 must be 34 B");
+static_assert(sizeof(block_iq4_nl) == 18,"block_iq4_nl must be 18 B");
 static_assert(sizeof(block_ptq1_0) == 28,"block_ptq1_0 must be 28 B");
+
+static const int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
 
 static __device__ __forceinline__ float d_fp16(uint16_t h) {
     __half hh = *reinterpret_cast<const __half *>(&h);
@@ -2436,6 +2466,7 @@ struct Q4Engine {
     cudaStream_t stream;
     int n_exp;           /* live routed experts per layer (dynexp; default 256, bound once from GGUF) */
     int n_exp_locked;    /* 1 once bound by q4_set_n_experts / first ffn_gate_inp / LB2 tensor */
+    int ple_type;        /* GGML tensor type for per_layer_token_embd.weight (default GGML_Q5_0; supports BF16/Q8_0/Q5_1/Q5_0/IQ4_NL/F16/F32) */
     int max_ctx;
     int n_slots;
     int max_pages;       /* physical KV pages (excl. 1 dummy page at index max_pages) */
@@ -2641,8 +2672,138 @@ static inline float h_fp16(uint16_t h) {
     return out;
 }
 
-static void gather_ple_batch(const void *ple_mmap, const int32_t *row_ids_flat, int B, float *out_flat) {
+static inline size_t q4_ple_row_bytes_impl(int ple_type) {
+    switch (ple_type) {
+        case GGML_Q5_0:   return 4 * sizeof(block_q5_0);    /* 88 B  */
+        case GGML_Q5_1:   return 4 * sizeof(block_q5_1);    /* 96 B  */
+        case GGML_Q8_0:   return 4 * sizeof(block_q8_0);    /* 136 B */
+        case GGML_IQ4_NL: return 4 * sizeof(block_iq4_nl);  /* 72 B  */
+        case GGML_BF16:   return Q4_PLE_HDIM * sizeof(uint16_t); /* 256 B */
+        case GGML_F16:    return Q4_PLE_HDIM * sizeof(uint16_t); /* 256 B */
+        case GGML_F32:    return Q4_PLE_HDIM * sizeof(float);    /* 512 B */
+        default:          return 0;
+    }
+}
+
+static inline const char *q4_ple_type_name(int ple_type) {
+    switch (ple_type) {
+        case GGML_Q5_0:   return "Q5_0";
+        case GGML_Q5_1:   return "Q5_1";
+        case GGML_Q8_0:   return "Q8_0";
+        case GGML_IQ4_NL: return "IQ4_NL";
+        case GGML_BF16:   return "BF16";
+        case GGML_F16:    return "F16";
+        case GGML_F32:    return "F32";
+        default:          return "UNKNOWN";
+    }
+}
+
+static void gather_ple_batch(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat) {
     const uint8_t *base = (const uint8_t *)ple_mmap;
+    if (ple_type == GGML_BF16) {
+        const size_t row_bytes = Q4_PLE_HDIM * sizeof(uint16_t);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                const uint16_t *src = (const uint16_t *)(base + (size_t)rids[h] * row_bytes);
+                float *dst = dst_b + h * Q4_PLE_HDIM;
+                for (int i = 0; i < Q4_PLE_HDIM; i++) {
+                    uint32_t u = ((uint32_t)src[i]) << 16;
+                    memcpy(&dst[i], &u, 4);
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == GGML_Q8_0) {
+        const size_t row_bytes = 4 * sizeof(block_q8_0);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                const block_q8_0 *blks = (const block_q8_0 *)(base + (size_t)rids[h] * row_bytes);
+                float *dst = dst_b + h * Q4_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = h_fp16(blks[bi].d);
+                    for (int j = 0; j < 32; j++) {
+                        dst[bi * 32 + j] = (float)blks[bi].qs[j] * d;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == GGML_Q5_1) {
+        const size_t row_bytes = 4 * sizeof(block_q5_1);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                const block_q5_1 *blks = (const block_q5_1 *)(base + (size_t)rids[h] * row_bytes);
+                float *dst = dst_b + h * Q4_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = h_fp16(blks[bi].d);
+                    float m = h_fp16(blks[bi].m);
+                    uint32_t qh;
+                    memcpy(&qh, blks[bi].qh, 4);
+                    for (int j = 0; j < 16; j++) {
+                        uint8_t xh0 = ((qh >> (j +  0)) << 4) & 0x10;
+                        uint8_t xh1 = ((qh >> (j + 12))     ) & 0x10;
+                        int32_t x0 = (blks[bi].qs[j] & 0x0F) | xh0;
+                        int32_t x1 = (blks[bi].qs[j] >>   4) | xh1;
+                        dst[bi * 32 + j +  0] = (float)x0 * d + m;
+                        dst[bi * 32 + j + 16] = (float)x1 * d + m;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == GGML_IQ4_NL) {
+        const size_t row_bytes = 4 * sizeof(block_iq4_nl);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                const block_iq4_nl *blks = (const block_iq4_nl *)(base + (size_t)rids[h] * row_bytes);
+                float *dst = dst_b + h * Q4_PLE_HDIM;
+                for (int bi = 0; bi < 4; bi++) {
+                    float d = h_fp16(blks[bi].d);
+                    for (int j = 0; j < 16; j++) {
+                        dst[bi * 32 + j +  0] = (float)kvalues_iq4nl[blks[bi].qs[j] & 0x0F] * d;
+                        dst[bi * 32 + j + 16] = (float)kvalues_iq4nl[blks[bi].qs[j] >>   4] * d;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (ple_type == GGML_F16) {
+        const size_t row_bytes = Q4_PLE_HDIM * sizeof(uint16_t);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                const uint16_t *src = (const uint16_t *)(base + (size_t)rids[h] * row_bytes);
+                float *dst = dst_b + h * Q4_PLE_HDIM;
+                for (int i = 0; i < Q4_PLE_HDIM; i++) dst[i] = h_fp16(src[i]);
+            }
+        }
+        return;
+    }
+    if (ple_type == GGML_F32) {
+        const size_t row_bytes = Q4_PLE_HDIM * sizeof(float);
+        for (int b = 0; b < B; b++) {
+            const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
+            float *dst_b = out_flat + (size_t)b * Q4_E;
+            for (int h = 0; h < Q4_PLE_HEADS; h++) {
+                memcpy(dst_b + h * Q4_PLE_HDIM, base + (size_t)rids[h] * row_bytes, row_bytes);
+            }
+        }
+        return;
+    }
+    /* Default: GGML_Q5_0 (bit-identical to legacy fixed-Q5_0 path) */
     const size_t row_bytes = 4 * sizeof(block_q5_0);
     for (int b = 0; b < B; b++) {
         const int32_t *rids = row_ids_flat + (size_t)b * Q4_PLE_HEADS;
@@ -3237,6 +3398,7 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
     e->rope_base  = rope_base;
     e->n_exp      = Q4_N_EXP;
     e->n_exp_locked = 0;
+    e->ple_type   = GGML_Q5_0;
     if (cudaStreamCreate(&e->stream) != cudaSuccess) {
         cudaGetLastError();
         q4_destroy_v2_impl(e);
@@ -3466,6 +3628,31 @@ int q4_get_n_experts(void *handle) {
     return e ? e->n_exp : Q4_N_EXP;
 }
 int q4_dynexp_abi(void) { return 1; }
+
+/* PLE / Engram table dtype API: select GGML tensor dtype for per_layer_token_embd.weight
+ * (supports Q5_0=6 [default], Q5_1=7, Q8_0=8, IQ4_NL=20, BF16=30, F16=1, F32=0). */
+int q4_set_ple_type(void *handle, int ple_type) {
+    Q4Engine *e = (Q4Engine *)handle;
+    size_t rb = q4_ple_row_bytes_impl(ple_type);
+    if (!e || rb == 0) return -1;
+    e->ple_type = ple_type;
+    fprintf(stderr, "[awzeal-qwen4-v2] PLE table dtype: %s (ggml_type=%d, %zu B/row)\n",
+            q4_ple_type_name(ple_type), ple_type, rb);
+    return 0;
+}
+int q4_get_ple_type(void *handle) {
+    Q4Engine *e = (Q4Engine *)handle;
+    return e ? e->ple_type : GGML_Q5_0;
+}
+size_t q4_ple_row_bytes(int ple_type) {
+    return q4_ple_row_bytes_impl(ple_type);
+}
+int q4_dequant_ple_test(const void *ple_mmap, int ple_type, const int32_t *row_ids_flat, int B, float *out_flat) {
+    if (!ple_mmap || !row_ids_flat || !out_flat || B <= 0) return -1;
+    if (q4_ple_row_bytes_impl(ple_type) == 0) return -2;
+    gather_ple_batch(ple_mmap, ple_type, row_ids_flat, B, out_flat);
+    return 0;
+}
 
 /* Routing profiler. enable(1) allocates + zeroes [40 x 256] accumulators and starts counting on every NON-graph forward
  * (prefill chunks / eager decode); enable(0) stops (buffers kept). Never enable on a serving engine. */
@@ -3901,7 +4088,7 @@ int32_t q4_prefill_chunk(
         int is_tail = (done + B == n_toks) ? 1 : 0;
         int logits_mode = (is_tail && compute_last_logits) ? 2 : 0;
 
-        gather_ple_batch(ple_table_mmap, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
+        gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
         for (int b = 0; b < B; b++) {
             e->h_toks[b]      = tok_ids[done + b];
             e->h_slots[b]     = slot;
@@ -3957,7 +4144,7 @@ int q4_batch_decode(
     cudaGraphExec_t g_exec = nullptr;
     int use_graph = q4_select_decode_graph(e, B, &Bp, &g_exec);
 
-    gather_ple_batch(ple_table_mmap, ple_rows_flat, B, e->h_ple_emb);
+    gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat, B, e->h_ple_emb);
     for (int b = 0; b < B; b++) {
         e->h_toks[b]      = tok_ids[b];
         e->h_slots[b]     = slots[b];
@@ -4025,7 +4212,7 @@ int q4_batch_decode_sampled(
     cudaGraphExec_t g_exec = nullptr;
     int use_graph = q4_select_decode_graph(e, B, &Bp, &g_exec);
 
-    gather_ple_batch(ple_table_mmap, ple_rows_flat, B, e->h_ple_emb);
+    gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat, B, e->h_ple_emb);
     int any_sample = 0;
     for (int b = 0; b < B; b++) {
         e->h_toks[b]      = tok_ids[b];
@@ -4166,7 +4353,7 @@ int32_t q4_prefill_mm_chunk(
         int is_tail = (done + B == n_toks) ? 1 : 0;
         int logits_mode = (is_tail && compute_last_logits) ? 2 : 0;
 
-        gather_ple_batch(ple_table_mmap, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
+        gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
         int any_ext = 0;
         for (int b = 0; b < B; b++) {
             e->h_toks[b]      = tok_ids[done + b];

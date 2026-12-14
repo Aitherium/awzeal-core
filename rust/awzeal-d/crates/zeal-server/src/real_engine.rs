@@ -225,6 +225,8 @@ impl RealQwen4Backend {
         cfg.vram_headroom_gib = cli.vram_headroom_gib;
         cfg.ple_mode = to_ffi_ple(cli.ple_mode, cli.no_ple_ram);
         cfg.ple_cache_mb = cli.ple_cache_mb;
+        cfg.ple_file_path = (!cli.ple_file.trim().is_empty())
+            .then(|| PathBuf::from(cli.ple_file.trim()));
         cfg.laptop_8gb = cli.laptop_8gb;
         cfg.dflash2_path = (!cli.dflash2_path.trim().is_empty())
             .then(|| PathBuf::from(cli.dflash2_path.trim()));
@@ -332,6 +334,13 @@ impl RealQwen4Backend {
             dflash2_weights_bytes: df2_info.as_ref().map(|d| d.weight_bytes as u64).unwrap_or(0),
             dflash2_quant_mode: df2_info.as_ref().map(|d| d.quant_mode),
             ple_mode: engine.ple_mode().as_str().to_string(),
+            ple_type: engine.ple_type_name().to_string(),
+            ple_file: engine.ple_file_path().and_then(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            }),
+            ple_table_bytes: engine.ple_tensor_bytes(),
             ple_ram_bytes: ple_stats.ram_bytes,
             cuda_graph: engine.graph_captured(),
             max_ctx: engine.max_ctx(),

@@ -48,6 +48,8 @@
 #define MTP_DEF_KV_WIN 20480
 #define MTP_FULL_VOCAB 248320
 
+#ifndef AWZEAL_BLOCK_Q8_0_DEFINED
+#define AWZEAL_BLOCK_Q8_0_DEFINED
 #pragma pack(push, 1)
 struct block_q8_0 {
     uint16_t d;
@@ -55,6 +57,7 @@ struct block_q8_0 {
 };
 #pragma pack(pop)
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 B");
+#endif
 
 struct MtpTensorRec {
     char   name[64];
@@ -2417,7 +2420,7 @@ int q4_harvest_hidden_seq(
         int B = n_toks - done;
         if (B > Q4_MAX_B) B = Q4_MAX_B;
 
-        gather_ple_batch(ple_table_mmap, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
+        gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
         for (int b = 0; b < B; b++) {
             e->h_toks[b]      = tok_ids[done + b];
             e->h_slots[b]     = slot;

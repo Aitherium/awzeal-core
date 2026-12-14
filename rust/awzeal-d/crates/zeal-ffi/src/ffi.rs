@@ -158,6 +158,16 @@ pub type FnQ4KvFormat = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 pub type FnQ4KvPageBytes = unsafe extern "C" fn(handle: *mut c_void) -> usize;
 pub type FnQ4SetNExperts = unsafe extern "C" fn(handle: *mut c_void, n_experts: c_int) -> c_int;
 pub type FnQ4GetNExperts = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4SetPleType = unsafe extern "C" fn(handle: *mut c_void, ple_type: c_int) -> c_int;
+pub type FnQ4GetPleType = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4PleRowBytes = unsafe extern "C" fn(ple_type: c_int) -> usize;
+pub type FnQ4DequantPleTest = unsafe extern "C" fn(
+    ple_mmap: *const c_void,
+    ple_type: c_int,
+    row_ids_flat: *const i32,
+    b: c_int,
+    out_flat: *mut c_float,
+) -> c_int;
 pub type FnQ4MoeRoutingAbi = unsafe extern "C" fn() -> c_int;
 pub type FnQ4SetMoeRouting =
     unsafe extern "C" fn(handle: *mut c_void, top_k: c_int, eq4_rescale: c_int) -> c_int;
@@ -732,6 +742,10 @@ pub struct AwzealLib {
     pub q4_kv_page_bytes: Option<FnQ4KvPageBytes>,
     pub q4_set_n_experts: Option<FnQ4SetNExperts>,
     pub q4_get_n_experts: Option<FnQ4GetNExperts>,
+    pub q4_set_ple_type: Option<FnQ4SetPleType>,
+    pub q4_get_ple_type: Option<FnQ4GetPleType>,
+    pub q4_ple_row_bytes: Option<FnQ4PleRowBytes>,
+    pub q4_dequant_ple_test: Option<FnQ4DequantPleTest>,
     pub q4_moe_routing_abi: Option<FnQ4MoeRoutingAbi>,
     pub q4_set_moe_routing: Option<FnQ4SetMoeRouting>,
     pub q4_get_moe_routing: Option<FnQ4GetMoeRouting>,
@@ -921,6 +935,10 @@ impl AwzealLib {
                 q4_kv_page_bytes: load_opt(&lib, b"q4_kv_page_bytes\0"),
                 q4_set_n_experts: load_opt(&lib, b"q4_set_n_experts\0"),
                 q4_get_n_experts: load_opt(&lib, b"q4_get_n_experts\0"),
+                q4_set_ple_type: load_opt(&lib, b"q4_set_ple_type\0"),
+                q4_get_ple_type: load_opt(&lib, b"q4_get_ple_type\0"),
+                q4_ple_row_bytes: load_opt(&lib, b"q4_ple_row_bytes\0"),
+                q4_dequant_ple_test: load_opt(&lib, b"q4_dequant_ple_test\0"),
                 q4_moe_routing_abi: load_opt(&lib, b"q4_moe_routing_abi\0"),
                 q4_set_moe_routing: load_opt(&lib, b"q4_set_moe_routing\0"),
                 q4_get_moe_routing: load_opt(&lib, b"q4_get_moe_routing\0"),
