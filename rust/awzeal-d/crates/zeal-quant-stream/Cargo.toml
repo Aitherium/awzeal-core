@@ -2,7 +2,7 @@
 name = "zeal-quant-stream"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-only"
+license = "AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial"
 description = "Zero-staging sliding-window streaming GGUF quantizer (MXFP4/Q8_0 -> PTQ1_0/LB2 v3 HYBRID_SPARSE) built into awzeal"
 
 [[bin]]

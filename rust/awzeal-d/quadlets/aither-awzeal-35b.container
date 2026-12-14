@@ -1,6 +1,6 @@
 # X-Aither-GpuManaged=1 -- GPU model lane managed by awmodels / model_lifecycle; no [Install] on purpose (GBP004)
 # Drop-in zero-Python Plane 1 replacement for /etc/containers/systemd/aither-awzeal-35b.container
-# License: GPL-3.0-only / Commercial (paired with Aitherium/awzeal-core)
+# License: AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial (paired with Aitherium/awzeal-core)
 #
 # Replaces `python3 /opt/awzeal/awzeal_qwen4_v2_serve.py` with native Rust `/opt/awzeal/bin/awzeal-d`
 # while preserving exact port (:8126), network alias (aither-awzeal-35b), model aliases,

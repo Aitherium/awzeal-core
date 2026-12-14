@@ -1,4 +1,4 @@
-# Plane 1 Inference Daemon (GPL-3.0-only / Commercial, paired with Aitherium/awzeal-core)
+# Plane 1 Inference Daemon (AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial, paired with Aitherium/awzeal-core)
 # X-Aither-GpuManaged=1 -- GPU model lane managed by awmodels / model_lifecycle; no [Install] on purpose (GBP004)
 #
 # Drop-in zero-Python replacement for aither-awzeal-35b (:8126).
@@ -12,7 +12,7 @@
 #   sudo systemctl daemon-reload
 
 [Unit]
-Description=AitherOS Plane 1 Native Rust Inference Daemon (awzeal-d :8126, GPL-3.0-only)
+Description=AitherOS Plane 1 Native Rust Inference Daemon (awzeal-d :8126, AGPL-3.0-or-later / Commercial)
 Documentation=https://github.com/Aitherium/awzeal-core
 After=network-online.target
 Wants=network-online.target
