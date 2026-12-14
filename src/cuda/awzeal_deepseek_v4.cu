@@ -783,7 +783,7 @@ static __device__ __forceinline__ void d_rope_yarn_cos_sin(
         float low  = fmaxf(floorf(d_rope_yarn_corr_dim(n_rot, n_ctx_orig, beta_fast, freq_base)), 0.0f);
         float high = fminf(ceilf(d_rope_yarn_corr_dim(n_rot, n_ctx_orig, beta_slow, freq_base)), (float)(n_rot - 1));
         float denom = fmaxf(0.001f, high - low);
-        float y = ((float)i0 - low) / denom;
+        float y = ((float)(i0 >> 1) - low) / denom;
         float ramp = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
         float ramp_mix = ramp * ext_factor;
         theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
@@ -1017,22 +1017,264 @@ __global__ void k_finalize_hca_comp(
     if (d < D) hca_k_out[(size_t)block_idx * D + d] = __float2half(s_val[d]);
 }
 
+/* =========================== DeepSeek-V4.1 Shared Compressor & Candidate Kernels =========================== */
+
+/* Non-overlapping ratio>1 V4.1 Compressor (e.g. ratio=2 on L2/L8/L14):
+ * Stores (comp_kv, comp_sc) into state ring [ratio, D] (no APE).
+ * When (pos + 1) % ratio == 0, softmax-pools over [0..ratio-1], applies RMSNorm with comp_norm,
+ * and writes PRE-RoPE latent[D] to latent_out so Indexer can derive index_k before RoPE.
+ * 100% CUDA Graph safe. */
+__global__ void k_v41_comp_store_and_pool(
+    const float * __restrict__ comp_kv,   /* [D] */
+    const float * __restrict__ comp_sc,   /* [D] */
+    float * __restrict__ st_kv,           /* [ratio, D] */
+    float * __restrict__ st_sc,           /* [ratio, D] */
+    const float * __restrict__ comp_norm, /* [D] */
+    float * __restrict__ latent_out,      /* [D] (pre-RoPE) */
+    const int32_t * __restrict__ d_pos,
+    int D, int ratio, float eps
+) {
+    const int pos = *d_pos;
+    const int d = threadIdx.x;
+    const int rslot = pos % ratio;
+    if (d < D) {
+        st_kv[(size_t)rslot * D + d] = comp_kv[d];
+        st_sc[(size_t)rslot * D + d] = comp_sc[d];
+    }
+    if (((pos + 1) % ratio) != 0) return;
+
+    __shared__ float s_val[512];
+    __shared__ float s_red[16];
+
+    float val = 0.0f;
+    if (d < D) {
+        float mx = -FLT_MAX;
+        for (int j = 0; j < ratio; j++) {
+            float sc = st_sc[(size_t)j * D + d];
+            if (sc > mx) mx = sc;
+        }
+        float z = 0.0f, acc = 0.0f;
+        for (int j = 0; j < ratio; j++) {
+            float w = expf(st_sc[(size_t)j * D + d] - mx);
+            z += w;
+            acc += w * st_kv[(size_t)j * D + d];
+        }
+        val = acc / z;
+        s_val[d] = val;
+    }
+    __syncthreads();
+
+    float ss = (d < D) ? (val * val) : 0.0f;
+    ss = warp_sum(ss);
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) s_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < (blockDim.x >> 5)) ? s_red[lane] : 0.0f;
+        t = warp_sum(t);
+        if (lane == 0) s_red[0] = rsqrtf(t / (float)D + eps);
+    }
+    __syncthreads();
+    if (d < D) {
+        latent_out[d] = s_val[d] * s_red[0] * comp_norm[d];
+    }
+}
+
+/* Gated RMSNorm + YaRN RoPE(comp_pos = pos + 1 - ratio) + FP16 store to out_k[pos / ratio].
+ * Used for V4.1 Indexer key (D=128) on kv_source layers. 100% CUDA Graph safe. */
+__global__ void k_v41_norm_rope_store(
+    const float * __restrict__ in_vec,   /* [D] */
+    const float * __restrict__ norm_w,   /* [D] */
+    __half * __restrict__ out_k,         /* [max_comp, D] */
+    const int32_t * __restrict__ d_pos,
+    int D, int n_rot, int ratio,
+    float freq_base, float freq_scale, float ext_factor,
+    int n_ctx_orig, float beta_fast, float beta_slow, float eps
+) {
+    const int pos = *d_pos;
+    if (((pos + 1) % ratio) != 0) return;
+    const int d = threadIdx.x;
+    const int comp_pos = pos + 1 - ratio;
+    const int block_idx = pos / ratio;
+
+    __shared__ float s_val[512];
+    __shared__ float s_red[16];
+
+    float val = (d < D) ? in_vec[d] : 0.0f;
+    float ss = warp_sum(val * val);
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) s_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < (blockDim.x >> 5)) ? s_red[lane] : 0.0f;
+        t = warp_sum(t);
+        if (lane == 0) s_red[0] = rsqrtf(t / (float)D + eps);
+    }
+    __syncthreads();
+    if (d < D) {
+        s_val[d] = val * s_red[0] * norm_w[d];
+    }
+    __syncthreads();
+
+    const int rope_off = D - n_rot;
+    if (d < (n_rot >> 1)) {
+        int i0 = d * 2;
+        float c, s;
+        d_rope_yarn_cos_sin(comp_pos, i0, n_rot, freq_base, freq_scale, ext_factor, n_ctx_orig, beta_fast, beta_slow, true, c, s);
+        float x0 = s_val[rope_off + i0];
+        float x1 = s_val[rope_off + i0 + 1];
+        s_val[rope_off + i0]     = x0 * c - x1 * s;
+        s_val[rope_off + i0 + 1] = x0 * s + x1 * c;
+    }
+    __syncthreads();
+
+    if (d < D) {
+        out_k[(size_t)block_idx * D + d] = __float2half(s_val[d]);
+    }
+}
+
+/* Gated YaRN RoPE(comp_pos = pos + 1 - ratio) + FP16 store to out_k[pos / ratio].
+ * Used for V4.1 Compressed KV (D=512, already RMSNorm'd) on kv_source layers. 100% CUDA Graph safe. */
+__global__ void k_v41_rope_store(
+    const float * __restrict__ in_vec,   /* [D] */
+    __half * __restrict__ out_k,         /* [max_comp, D] */
+    const int32_t * __restrict__ d_pos,
+    int D, int n_rot, int ratio,
+    float freq_base, float freq_scale, float ext_factor,
+    int n_ctx_orig, float beta_fast, float beta_slow
+) {
+    const int pos = *d_pos;
+    if (((pos + 1) % ratio) != 0) return;
+    const int d = threadIdx.x;
+    const int comp_pos = pos + 1 - ratio;
+    const int block_idx = pos / ratio;
+
+    __shared__ float s_val[512];
+    if (d < D) s_val[d] = in_vec[d];
+    __syncthreads();
+
+    const int rope_off = D - n_rot;
+    if (d < (n_rot >> 1)) {
+        int i0 = d * 2;
+        float c, s;
+        d_rope_yarn_cos_sin(comp_pos, i0, n_rot, freq_base, freq_scale, ext_factor, n_ctx_orig, beta_fast, beta_slow, true, c, s);
+        float x0 = s_val[rope_off + i0];
+        float x1 = s_val[rope_off + i0 + 1];
+        s_val[rope_off + i0]     = x0 * c - x1 * s;
+        s_val[rope_off + i0 + 1] = x0 * s + x1 * c;
+    }
+    __syncthreads();
+
+    if (d < D) {
+        out_k[(size_t)block_idx * D + d] = __float2half(s_val[d]);
+    }
+}
+
+/* Two-level candidate block selection (DeepSeek-V4.1 select_candidate_blocks):
+ * Keeps top `topk_blocks` blocks of `block_size` compressed positions (always pinning the newest block).
+ * Writes per-position uint8 mask cand_mask[0..n_vis-1]. 100% CUDA Graph safe. */
+__global__ void k_v41_select_candidates(
+    const float * __restrict__ scores, /* [n_vis] */
+    float * __restrict__ blk_scores,   /* [max_cand_blocks] */
+    uint8_t * __restrict__ cand_mask,  /* [max_comp] */
+    const int32_t * __restrict__ d_pos,
+    int ratio, int topk_blocks, int block_size
+) {
+    const int n_vis = (*d_pos + 1) / ratio;
+    if (n_vis <= 0) return;
+    const int tid = threadIdx.x;
+    const int num_blocks = (n_vis + block_size - 1) / block_size;
+    if (num_blocks <= topk_blocks) {
+        for (int i = tid; i < n_vis; i += blockDim.x) cand_mask[i] = 1u;
+        return;
+    }
+
+    /* 1. Compute per-block max score and clear cand_mask */
+    for (int i = tid; i < n_vis; i += blockDim.x) cand_mask[i] = 0u;
+    const int last_blk = (n_vis - 1) / block_size;
+    for (int blk = tid; blk < num_blocks; blk += blockDim.x) {
+        if (blk == last_blk) {
+            blk_scores[blk] = FLT_MAX;
+        } else {
+            int start = blk * block_size;
+            int end = min(start + block_size, n_vis);
+            float mx = -FLT_MAX;
+            for (int j = start; j < end; j++) {
+                float v = scores[j];
+                if (v > mx) mx = v;
+            }
+            blk_scores[blk] = mx;
+        }
+    }
+    __syncthreads();
+
+    /* 2. Select topk_blocks highest-scoring blocks */
+    __shared__ float s_bval[8];
+    __shared__ int32_t s_bidx[8];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int k = 0; k < topk_blocks; k++) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = -1;
+        for (int blk = tid; blk < num_blocks; blk += blockDim.x) {
+            float v = blk_scores[blk];
+            if (v > best_v || (v == best_v && (best_i < 0 || blk < best_i))) {
+                best_v = v;
+                best_i = blk;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov; best_i = oi;
+            }
+        }
+        if (lane == 0) { s_bval[wid] = best_v; s_bidx[wid] = best_i; }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = -FLT_MAX; int32_t bi = -1;
+            for (int w = 0; w < n_warps; w++) {
+                if (s_bval[w] > bv || (s_bval[w] == bv && s_bidx[w] >= 0 && (bi < 0 || s_bidx[w] < bi))) {
+                    bv = s_bval[w]; bi = s_bidx[w];
+                }
+            }
+            if (bi >= 0 && bv > -1e30f) {
+                blk_scores[bi] = -FLT_MAX;
+                int start = bi * block_size;
+                int end = min(start + block_size, n_vis);
+                for (int j = start; j < end; j++) cand_mask[j] = 1u;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /* =========================== Lightning Indexer (LID) + Top-K =========================== */
 
-/* Score all visible CSA blocks b in [0 .. (pos+1)/4 - 1]:
- * score[b] = sum_{h=0..63} iw[h] * max(0, dot(iq[h], lid_k[b]))
- * One block per visible CSA block b (launched with max_blocks or active grid). */
+/* Score all visible compressed positions b in [0 .. (pos+1)/ratio - 1]:
+ * score[b] = sum_{h=0..n_head-1} iw[h] * max(0, dot(iq[h], lid_k[b]))
+ * If cand_mask != nullptr and cand_mask[b] == 0, score[b] = -FLT_MAX. */
 __global__ void k_lid_score(
-    const float * __restrict__ iq,    /* [64, 128] */
-    const float * __restrict__ iw,    /* [64] (already scaled by 1/sqrt(64*128)) */
-    const __half * __restrict__ lid_k,/* [max_blocks, 128] */
-    float * __restrict__ scores_out,  /* [max_blocks] */
+    const float * __restrict__ iq,         /* [n_head, 128] */
+    const float * __restrict__ iw,         /* [n_head] (scaled by 1/sqrt(n_head*head_dim)) */
+    const __half * __restrict__ lid_k,     /* [max_blocks, 128] */
+    const uint8_t * __restrict__ cand_mask,/* [max_blocks] or nullptr */
+    float * __restrict__ scores_out,       /* [max_blocks] */
     const int32_t * __restrict__ d_pos,
-    int n_head, int head_dim
+    int n_head, int head_dim, int ratio
 ) {
-    const int n_vis = (*d_pos + 1) >> 2;
+    const int n_vis = (*d_pos + 1) / ratio;
     const int b = blockIdx.x;
     if (b >= n_vis) return;
+    if (cand_mask && cand_mask[b] == 0u) {
+        if (threadIdx.x == 0) scores_out[b] = -FLT_MAX;
+        return;
+    }
 
     const __half *kb = lid_k + (size_t)b * head_dim;
     __shared__ float s_k[128];
@@ -1066,24 +1308,25 @@ __global__ void k_lid_score(
     }
 }
 
-/* Select top-K (up to 512) CSA block indices from scores[0..n_vis-1].
- * Fast path: if n_vis <= top_k, emit 0..n_vis-1 directly! */
+/* Select top-K compressed block indices from scores[0..n_vis-1].
+ * Fast path: if n_vis <= top_k, emit i (or -1 if masked out).
+ * General path: in-place argmax marking chosen scores[bi] = -FLT_MAX (O(top_k * n_vis / 256)). */
 __global__ void k_lid_topk(
-    const float * __restrict__ scores,
+    float * __restrict__ scores,
     int32_t * __restrict__ topk_out,
     const int32_t * __restrict__ d_pos,
-    int top_k
+    int ratio, int top_k
 ) {
-    const int n_vis = (*d_pos + 1) >> 2;
+    const int n_vis = (*d_pos + 1) / ratio;
     if (n_vis <= 0) return;
     if (n_vis <= top_k) {
-        for (int i = threadIdx.x; i < n_vis; i += blockDim.x) topk_out[i] = i;
+        for (int i = threadIdx.x; i < n_vis; i += blockDim.x) {
+            topk_out[i] = (scores[i] <= -1e30f) ? -1 : i;
+        }
         return;
     }
-    /* Iterative parallel argmax for n_vis > top_k (512 iterations, only triggers when ctx > 2048) */
     __shared__ float s_bval[8];
     __shared__ int32_t s_bidx[8];
-    __shared__ int32_t s_chosen[DSV4_LID_TOPK_MAX];
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -1094,17 +1337,11 @@ __global__ void k_lid_topk(
         int32_t best_i = -1;
         for (int i = tid; i < n_vis; i += blockDim.x) {
             float v = scores[i];
-            /* Skip already chosen */
-            bool used = false;
-            for (int c = 0; c < k; c++) {
-                if (s_chosen[c] == i) { used = true; break; }
-            }
-            if (!used && (v > best_v || (v == best_v && (best_i < 0 || i < best_i)))) {
+            if (v > best_v || (v == best_v && (best_i < 0 || i < best_i))) {
                 best_v = v;
                 best_i = i;
             }
         }
-        /* Warp reduce */
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
@@ -1121,8 +1358,12 @@ __global__ void k_lid_topk(
                     bv = s_bval[w]; bi = s_bidx[w];
                 }
             }
-            s_chosen[k] = bi;
-            topk_out[k] = bi;
+            if (bi >= 0 && bv > -1e30f) {
+                scores[bi] = -FLT_MAX;
+                topk_out[k] = bi;
+            } else {
+                topk_out[k] = -1;
+            }
         }
         __syncthreads();
     }
@@ -1133,18 +1374,18 @@ __global__ void k_lid_topk(
 /* 1 block per query head h = 0..63, blockDim.x = 256 (8 warps).
  * Each thread owns 2 dims of head_dim=512: d0 = tid, d1 = tid + 256.
  * Online softmax over:
- *   - raw window [raw_start .. pos] (linear if ratio==0, ring mod n_swa if ratio>0)
- *   - compressed blocks (CSA top-k if ratio==4, all HCA blocks if ratio==128)
+ *   - raw window [raw_start .. pos] (ring mod n_swa when raw_is_swa!=0, else full [0..pos])
+ *   - compressed blocks (top-k via topk_ids for V4.1 ratio=1/2 & V4 CSA ratio=4, or all blocks for V4 HCA)
  *   - attn_sinks[h] (virtual zero-value logit) */
 __global__ void k_dsv4_attn_decode(
     const float * __restrict__ Q,          /* [n_head, 512] */
     const __half * __restrict__ raw_k,     /* [cap, 512] */
     const __half * __restrict__ comp_k,    /* [max_comp, 512] or nullptr */
-    const int32_t * __restrict__ topk_ids, /* [top_k] for CSA, or nullptr for HCA */
+    const int32_t * __restrict__ topk_ids, /* [top_k] for indexed sparse, or nullptr for HCA */
     const float * __restrict__ sinks,      /* [n_head] */
     float * __restrict__ out,              /* [n_head, 512] */
     const int32_t * __restrict__ d_pos,
-    int head_dim, int n_swa, int ratio, int lid_top_k, float kq_scale
+    int head_dim, int n_swa, int raw_is_swa, int ratio, int lid_top_k, float kq_scale
 ) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1187,24 +1428,25 @@ __global__ void k_dsv4_attn_decode(
     };
 
     /* 1. Raw window */
-    const int raw_start = (ratio == 0) ? 0 : max(0, pos - n_swa + 1);
+    const int raw_start = raw_is_swa ? max(0, pos - n_swa + 1) : 0;
     for (int j = raw_start; j <= pos; j++) {
-        const int idx = (ratio == 0) ? j : (j % n_swa);
+        const int idx = raw_is_swa ? (j % n_swa) : j;
         attend_vec(raw_k + (size_t)idx * head_dim);
     }
 
     /* 2. Compressed KV blocks */
-    if (ratio == 4 && comp_k && topk_ids) {
-        const int n_vis = (pos + 1) >> 2;
-        const int n_use = min(n_vis, lid_top_k);
-        for (int m = 0; m < n_use; m++) {
-            int b = topk_ids[m];
-            if (b >= 0) attend_vec(comp_k + (size_t)b * head_dim);
-        }
-    } else if (ratio == 128 && comp_k) {
-        const int n_vis = (pos + 1) >> 7;
-        for (int b = 0; b < n_vis; b++) {
-            attend_vec(comp_k + (size_t)b * head_dim);
+    if (comp_k && ratio > 0) {
+        const int n_vis = (pos + 1) / ratio;
+        if (topk_ids) {
+            const int n_use = min(n_vis, lid_top_k);
+            for (int m = 0; m < n_use; m++) {
+                int b = topk_ids[m];
+                if (b >= 0) attend_vec(comp_k + (size_t)b * head_dim);
+            }
+        } else {
+            for (int b = 0; b < n_vis; b++) {
+                attend_vec(comp_k + (size_t)b * head_dim);
+            }
         }
     }
 
@@ -1708,6 +1950,7 @@ struct Dsv4Layer {
 
     Dsv4Tensor attn_comp_wkv, attn_comp_wgate, attn_comp_ape, attn_comp_norm;
     Dsv4Tensor indexer_proj, indexer_attn_q_b;
+    Dsv4Tensor indexer_attn_k, indexer_k_norm; /* DeepSeek-V4.1 Indexer key projection + RMSNorm */
     Dsv4Tensor indexer_comp_wkv, indexer_comp_wgate, indexer_comp_ape, indexer_comp_norm;
 
     Dsv4Tensor ffn_norm, ffn_gate_inp, exp_probs_b, ffn_gate_tid2eid;
@@ -1717,10 +1960,18 @@ struct Dsv4Layer {
     /* DeepSeek-V4.1 Engram tensors */
     Dsv4Tensor engram_kv, engram_gate, engram_q, engram_k;
 
-    int compress_ratio;     /* 0 = full, 4 = CSA+LID, 128 = HCA */
+    int compress_ratio;     /* V4: 0=full, 4=CSA+LID, 128=HCA; V4.1: 0=pure SWA-128, 1/2=SWA-128+shared compressed KV */
     int orig_compress_ratio;/* original GGUF compress_ratio for RoPE base/YaRN selection */
     int kv_slot_idx;        /* index within full(0..1) / csa(0..20) / hca(0..19) pool */
-    int swa_slot_idx;       /* index within swa(0..40) pool, -1 for full */
+    int swa_slot_idx;       /* index within swa pool, -1 for V4 full */
+    /* DeepSeek-V4.1 shared compressed KV / Indexer / Candidate roles */
+    int v41_is_kv_source;
+    int v41_is_index_source;
+    int v41_is_candidate_source;
+    int v41_uses_candidates;
+    int v41_kv_pool_idx;     /* pool index owned by this kv_source (-1 if not kv_source) */
+    int v41_kv_src_pool_idx; /* pool index consumed by this layer (-1 if ratio==0 or unavailable) */
+    int v41_st_pool_idx;     /* state ring pool index for ratio>1 kv_source (-1 if none) */
     float swiglu_clamp_exp;
     float swiglu_clamp_shexp;
 };
@@ -1772,6 +2023,18 @@ struct Dsv4Engine {
     int   n_csa_layers;
     int   n_hca_layers;
 
+    /* DeepSeek-V4.1 sparse attention config (auto-inferred from loaded tensors or set via dsv4_configure_v41_sparse) */
+    int   v41_explicit_sparse;
+    int   v41_kv_sources[DSV4_MAX_LAYERS];
+    int   v41_idx_sources[DSV4_MAX_LAYERS];
+    int   v41_cand_source_layer;
+    int   v41_cand_topk_blocks;
+    int   v41_cand_block_size;
+    int   n_v41_kv_sources;
+    int   n_v41_st_sources;
+    int   v41_max_comp_len;
+    int   v41_max_ratio;
+
     /* Global weights */
     Dsv4Tensor tok_embd;
     Dsv4Tensor output_norm;
@@ -1785,6 +2048,8 @@ struct Dsv4Engine {
     __half *d_csa_k;        /* [n_slots, n_csa_layers, max_csa, 512] */
     __half *d_lid_k;        /* [n_slots, n_csa_layers, max_csa, 128] */
     __half *d_hca_k;        /* [n_slots, n_hca_layers, max_hca, 512] */
+    __half *d_v41_comp_k;   /* [n_slots, n_v41_kv_sources, v41_max_comp_len, 512] */
+    __half *d_v41_index_k;  /* [n_slots, n_v41_kv_sources, v41_max_comp_len, indexer_head_size] */
     int     max_csa_blocks;
     int     max_hca_blocks;
 
@@ -1795,6 +2060,12 @@ struct Dsv4Engine {
     float *d_lid_st_sc;     /* [n_slots, n_csa_layers, 8, 256] */
     float *d_hca_st_kv;     /* [n_slots, n_hca_layers, 128, 512] */
     float *d_hca_st_sc;     /* [n_slots, n_hca_layers, 128, 512] */
+    float *d_v41_st_kv;     /* [n_slots, n_v41_st_sources, v41_max_ratio, 512] */
+    float *d_v41_st_sc;     /* [n_slots, n_v41_st_sources, v41_max_ratio, 512] */
+    float *d_v41_latent;    /* [head_dim] pre-RoPE compressed latent scratch */
+    float *d_v41_ik_tmp;    /* [indexer_head_size] pre-norm/RoPE index_k scratch */
+    uint8_t *d_v41_cand_mask;      /* [n_slots, v41_max_comp_len] */
+    float   *d_v41_cand_blk_scores;/* [ceil(v41_max_comp_len / cand_block_size)] */
 
     /* Activation scratchpads (B=1 decode / sequential prefill) */
     float *d_H0, *d_H1;             /* [hc_mult, n_embd] */
@@ -1920,28 +2191,108 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     /* Assign per-layer pool indices (scoped to [pp_layer_start, pp_layer_end) when PP is active) */
     const int il_s = e->pp_enabled ? e->pp_layer_start : 0;
     const int il_e = e->pp_enabled ? e->pp_layer_end   : e->n_layer;
-    e->n_full_layers = 0;
-    e->n_swa_layers  = 0;
-    e->n_csa_layers  = 0;
-    e->n_hca_layers  = 0;
-    for (int il = il_s; il < il_e; il++) {
-        int r = e->L[il].compress_ratio;
-        e->L[il].orig_compress_ratio = r;
-        /* DeepSeek-V4.1 (552B) uses compress_ratios 1/2 with sparse compressor layers;
-         * fall back to full KV attention whenever compressor weights are absent or ratio != 4/128. */
-        if (r != 0 && ((r != 4 && r != 128) || e->L[il].attn_comp_wkv.ptr == nullptr)) {
-            e->L[il].compress_ratio = 0;
-            r = 0;
+    e->n_full_layers    = 0;
+    e->n_swa_layers     = 0;
+    e->n_csa_layers     = 0;
+    e->n_hca_layers     = 0;
+    e->n_v41_kv_sources = 0;
+    e->n_v41_st_sources = 0;
+    e->v41_max_comp_len = 0;
+    e->v41_max_ratio    = 1;
+
+    if (e->is_v41) {
+        /* DeepSeek-V4.1: EVERY layer uses SWA-128 raw KV (even compress_ratio==0 on L0..L1!),
+         * and compress_ratio>0 layers add shared compressed KV from kv_source_layer_ids
+         * selected by shared Lightning Indexer from index_source_layer_ids. */
+        int cur_kv_pool = -1;
+        int min_ratio_on_rank = 0;
+        int n_idx_sources = 0;
+        int cand_src = e->v41_cand_source_layer;
+        for (int il = il_s; il < il_e; il++) {
+            Dsv4Layer &L = e->L[il];
+            int r = L.compress_ratio;
+            L.orig_compress_ratio = r;
+            L.kv_slot_idx = -1;
+            L.swa_slot_idx = e->n_swa_layers++;
+            L.v41_is_kv_source = 0;
+            L.v41_is_index_source = 0;
+            L.v41_is_candidate_source = 0;
+            L.v41_uses_candidates = 0;
+            L.v41_kv_pool_idx = -1;
+            L.v41_kv_src_pool_idx = -1;
+            L.v41_st_pool_idx = -1;
+
+            if (r > 0) {
+                int is_kv = e->v41_explicit_sparse
+                    ? (e->v41_kv_sources[il] && L.attn_comp_wkv.ptr != nullptr)
+                    : (L.attn_comp_wkv.ptr != nullptr);
+                int is_idx = e->v41_explicit_sparse
+                    ? (e->v41_idx_sources[il] && L.indexer_attn_q_b.ptr != nullptr && L.indexer_proj.ptr != nullptr)
+                    : (L.indexer_attn_q_b.ptr != nullptr && L.indexer_proj.ptr != nullptr);
+                if (is_kv) {
+                    L.v41_is_kv_source = 1;
+                    L.v41_kv_pool_idx = e->n_v41_kv_sources++;
+                    cur_kv_pool = L.v41_kv_pool_idx;
+                    if (r > 1) {
+                        L.v41_st_pool_idx = e->n_v41_st_sources++;
+                        if (r > e->v41_max_ratio) e->v41_max_ratio = r;
+                    }
+                    if (min_ratio_on_rank == 0 || r < min_ratio_on_rank) min_ratio_on_rank = r;
+                }
+                if (is_idx) {
+                    L.v41_is_index_source = 1;
+                    n_idx_sources++;
+                    if (cand_src < 0 && is_kv && r == 1) {
+                        cand_src = il;
+                    }
+                }
+                L.v41_kv_src_pool_idx = cur_kv_pool;
+                if (cur_kv_pool < 0) {
+                    fprintf(stderr,
+                            "[awzeal-dsv4] WARNING: V4.1 layer %d (ratio=%d) has no kv_source in PP range [%d,%d); "
+                            "split PP on a kv_source_layer_id (e.g. L20) so shared compressed KV stays local!\n",
+                            il, r, il_s, il_e);
+                }
+            }
         }
-        if (r == 0) {
-            e->L[il].kv_slot_idx  = e->n_full_layers++;
-            e->L[il].swa_slot_idx = -1;
-        } else if (r == 4) {
-            e->L[il].kv_slot_idx  = e->n_csa_layers++;
-            e->L[il].swa_slot_idx = e->n_swa_layers++;
-        } else {
-            e->L[il].kv_slot_idx  = e->n_hca_layers++;
-            e->L[il].swa_slot_idx = e->n_swa_layers++;
+        /* Wire two-level candidate block pre-filtering (e.g. L20 -> L24, L28, L32, L36) */
+        if (cand_src >= il_s && cand_src < il_e && e->L[cand_src].v41_is_index_source) {
+            e->L[cand_src].v41_is_candidate_source = 1;
+            int cand_pool = e->L[cand_src].v41_kv_src_pool_idx;
+            for (int il = cand_src + 1; il < il_e; il++) {
+                if (e->L[il].v41_is_index_source && e->L[il].v41_kv_src_pool_idx == cand_pool) {
+                    e->L[il].v41_uses_candidates = 1;
+                }
+            }
+        }
+        if (e->n_v41_kv_sources > 0 && min_ratio_on_rank > 0) {
+            e->v41_max_comp_len = e->max_ctx / min_ratio_on_rank;
+            if (e->v41_max_comp_len < 1) e->v41_max_comp_len = 1;
+        }
+        fprintf(stderr,
+                "[awzeal-dsv4] V4.1 sparse layout: layers=[%d,%d) swa=%d(win=%d) kv_sources=%d(max_comp=%d) "
+                "idx_sources=%d cand_src=%d(topk_blk=%d,bs=%d)\n",
+                il_s, il_e, e->n_swa_layers, e->n_swa, e->n_v41_kv_sources, e->v41_max_comp_len,
+                n_idx_sources, (cand_src >= il_s && cand_src < il_e) ? cand_src : -1,
+                e->v41_cand_topk_blocks, e->v41_cand_block_size);
+    } else {
+        for (int il = il_s; il < il_e; il++) {
+            int r = e->L[il].compress_ratio;
+            e->L[il].orig_compress_ratio = r;
+            if (r != 0 && ((r != 4 && r != 128) || e->L[il].attn_comp_wkv.ptr == nullptr)) {
+                e->L[il].compress_ratio = 0;
+                r = 0;
+            }
+            if (r == 0) {
+                e->L[il].kv_slot_idx  = e->n_full_layers++;
+                e->L[il].swa_slot_idx = -1;
+            } else if (r == 4) {
+                e->L[il].kv_slot_idx  = e->n_csa_layers++;
+                e->L[il].swa_slot_idx = e->n_swa_layers++;
+            } else {
+                e->L[il].kv_slot_idx  = e->n_hca_layers++;
+                e->L[il].swa_slot_idx = e->n_swa_layers++;
+            }
         }
     }
 
@@ -1966,6 +2317,8 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_csa_k,     ns * e->n_csa_layers  * e->max_csa_blocks * e->n_head_dim * sizeof(__half));
     D4_ALLOC(e->d_lid_k,     ns * e->n_csa_layers  * e->max_csa_blocks * e->indexer_head_size * sizeof(__half));
     D4_ALLOC(e->d_hca_k,     ns * e->n_hca_layers  * e->max_hca_blocks * e->n_head_dim * sizeof(__half));
+    D4_ALLOC(e->d_v41_comp_k,  ns * e->n_v41_kv_sources * e->v41_max_comp_len * e->n_head_dim * sizeof(__half));
+    D4_ALLOC(e->d_v41_index_k, ns * e->n_v41_kv_sources * e->v41_max_comp_len * e->indexer_head_size * sizeof(__half));
 
     D4_ALLOC(e->d_csa_st_kv, ns * e->n_csa_layers * 8   * (2 * e->n_head_dim) * sizeof(float));
     D4_ALLOC(e->d_csa_st_sc, ns * e->n_csa_layers * 8   * (2 * e->n_head_dim) * sizeof(float));
@@ -1973,6 +2326,19 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_lid_st_sc, ns * e->n_csa_layers * 8   * (2 * e->indexer_head_size) * sizeof(float));
     D4_ALLOC(e->d_hca_st_kv, ns * e->n_hca_layers * 128 * e->n_head_dim * sizeof(float));
     D4_ALLOC(e->d_hca_st_sc, ns * e->n_hca_layers * 128 * e->n_head_dim * sizeof(float));
+    D4_ALLOC(e->d_v41_st_kv, ns * e->n_v41_st_sources * e->v41_max_ratio * e->n_head_dim * sizeof(float));
+    D4_ALLOC(e->d_v41_st_sc, ns * e->n_v41_st_sources * e->v41_max_ratio * e->n_head_dim * sizeof(float));
+    D4_ALLOC(e->d_v41_latent, e->n_head_dim * sizeof(float));
+    D4_ALLOC(e->d_v41_ik_tmp, e->indexer_head_size * sizeof(float));
+    int cand_bs = e->v41_cand_block_size > 0 ? e->v41_cand_block_size : 8;
+    int max_cand_blks = (e->v41_max_comp_len + cand_bs - 1) / cand_bs;
+    D4_ALLOC(e->d_v41_cand_mask, ns * e->v41_max_comp_len * sizeof(uint8_t));
+    D4_ALLOC(e->d_v41_cand_blk_scores, max_cand_blks * sizeof(float));
+
+    int lid_scores_cap = e->max_csa_blocks;
+    if (e->v41_max_comp_len > lid_scores_cap) lid_scores_cap = e->v41_max_comp_len;
+    if (e->max_ctx > lid_scores_cap) lid_scores_cap = e->max_ctx;
+    int lid_topk_cap = e->indexer_top_k > DSV4_LID_TOPK_MAX ? e->indexer_top_k : DSV4_LID_TOPK_MAX;
 
     int hc_dim = e->hc_mult * e->n_embd;
     D4_ALLOC(e->d_H0,           hc_dim * sizeof(float));
@@ -1992,8 +2358,8 @@ static int dsv4_ensure_kv_and_scratch(Dsv4Engine *e) {
     D4_ALLOC(e->d_comp_sc,      2 * e->n_head_dim * sizeof(float));
     D4_ALLOC(e->d_iq,           (size_t)e->indexer_n_head * e->indexer_head_size * sizeof(float));
     D4_ALLOC(e->d_iw,           e->indexer_n_head * sizeof(float));
-    D4_ALLOC(e->d_lid_scores,   e->max_csa_blocks * sizeof(float));
-    D4_ALLOC(e->d_lid_topk,     DSV4_LID_TOPK_MAX * sizeof(int32_t));
+    D4_ALLOC(e->d_lid_scores,   lid_scores_cap * sizeof(float));
+    D4_ALLOC(e->d_lid_topk,     lid_topk_cap * sizeof(int32_t));
     D4_ALLOC(e->d_attn_out,     (size_t)e->n_head * e->n_head_dim * sizeof(float));
     D4_ALLOC(e->d_oa,           (size_t)e->o_groups * e->o_lora_rank * sizeof(float));
     D4_ALLOC(e->d_router_logits, e->n_experts * sizeof(float));
@@ -2371,8 +2737,9 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         );
 
         /* Store raw KV */
+        const int raw_is_swa = (e->is_v41 || ratio != 0) ? 1 : 0;
         __half *raw_k_ptr = nullptr;
-        if (ratio == 0) {
+        if (!raw_is_swa) {
             raw_k_ptr = e->d_full_k + ((size_t)slot * e->n_full_layers + L.kv_slot_idx) * e->max_ctx * hd;
             k_store_raw_kv<<<(hd + 255) / 256, 256, 0, st>>>(e->d_kv, raw_k_ptr, e->d_pos, hd, 0);
         } else {
@@ -2383,7 +2750,81 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         /* --- D. Compressor Update & Finalize --- */
         __half *comp_k_ptr = nullptr;
         int32_t *topk_ptr = nullptr;
-        if (ratio == 4) {
+        if (e->is_v41) {
+            if (ratio > 0 && L.v41_kv_src_pool_idx >= 0) {
+                const int lid_d = e->indexer_head_size;
+                const size_t pool_off = (size_t)slot * e->n_v41_kv_sources + L.v41_kv_src_pool_idx;
+                comp_k_ptr = e->d_v41_comp_k + pool_off * e->v41_max_comp_len * hd;
+                __half *v41_idx_k = e->d_v41_index_k + pool_off * e->v41_max_comp_len * lid_d;
+
+                if (L.v41_is_kv_source) {
+                    if (ratio == 1) {
+                        k_gemv_any<<<(hd + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                            L.attn_comp_wkv.ptr, L.attn_comp_wkv.wtype, e->d_norm, e->d_v41_latent, hd, n_embd, 1.0f
+                        );
+                        k_rmsnorm<<<1, 256, 0, st>>>(
+                            e->d_v41_latent, (const float *)L.attn_comp_norm.ptr, e->d_v41_latent, hd, e->rms_eps
+                        );
+                    } else {
+                        size_t st_idx = (size_t)slot * e->n_v41_st_sources + L.v41_st_pool_idx;
+                        float *st_kv = e->d_v41_st_kv + st_idx * e->v41_max_ratio * hd;
+                        float *st_sc = e->d_v41_st_sc + st_idx * e->v41_max_ratio * hd;
+                        k_gemv_any<<<(hd + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                            L.attn_comp_wkv.ptr, L.attn_comp_wkv.wtype, e->d_norm, e->d_comp_kv, hd, n_embd, 1.0f
+                        );
+                        k_gemv_any<<<(hd + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                            L.attn_comp_wgate.ptr, L.attn_comp_wgate.wtype, e->d_norm, e->d_comp_sc, hd, n_embd, 1.0f
+                        );
+                        k_v41_comp_store_and_pool<<<1, 512, 0, st>>>(
+                            e->d_comp_kv, e->d_comp_sc, st_kv, st_sc, (const float *)L.attn_comp_norm.ptr,
+                            e->d_v41_latent, e->d_pos, hd, ratio, e->rms_eps
+                        );
+                    }
+                    /* Derive Indexer key from PRE-RoPE latent, then RoPE + store both index_k and comp_k */
+                    if (L.indexer_attn_k.ptr != nullptr && L.indexer_k_norm.ptr != nullptr) {
+                        k_gemv_any<<<(lid_d + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                            L.indexer_attn_k.ptr, L.indexer_attn_k.wtype, e->d_v41_latent, e->d_v41_ik_tmp, lid_d, hd, 1.0f
+                        );
+                        k_v41_norm_rope_store<<<1, 128, 0, st>>>(
+                            e->d_v41_ik_tmp, (const float *)L.indexer_k_norm.ptr, v41_idx_k, e->d_pos,
+                            lid_d, n_rot, ratio, fb, fs, ef, co, bf, bs, e->rms_eps
+                        );
+                    }
+                    k_v41_rope_store<<<1, 512, 0, st>>>(
+                        e->d_v41_latent, comp_k_ptr, e->d_pos, hd, n_rot, ratio, fb, fs, ef, co, bf, bs
+                    );
+                }
+
+                if (L.v41_is_index_source) {
+                    const int n_ih = e->indexer_n_head;
+                    k_gemv_any<<<(n_ih * lid_d + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                        L.indexer_attn_q_b.ptr, L.indexer_attn_q_b.wtype, e->d_qr, e->d_iq, n_ih * lid_d, e->q_lora_rank, 1.0f
+                    );
+                    k_rope_norm_offset<true><<<n_ih, n_rot / 2, 0, st>>>(
+                        e->d_iq, e->d_pos, n_ih, lid_d, n_rot, fb, fs, ef, co, bf, bs
+                    );
+                    float iw_scale = 1.0f / sqrtf((float)(n_ih * lid_d));
+                    k_gemv_any<<<(n_ih + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                        L.indexer_proj.ptr, L.indexer_proj.wtype, e->d_norm, e->d_iw, n_ih, n_embd, iw_scale
+                    );
+                    uint8_t *slot_cand = e->d_v41_cand_mask + (size_t)slot * e->v41_max_comp_len;
+                    const uint8_t *use_cand = L.v41_uses_candidates ? slot_cand : nullptr;
+                    int max_b = e->max_ctx / ratio;
+                    if (max_b < 1) max_b = 1;
+                    k_lid_score<<<max_b, 128, 0, st>>>(
+                        e->d_iq, e->d_iw, v41_idx_k, use_cand, e->d_lid_scores, e->d_pos, n_ih, lid_d, ratio
+                    );
+                    if (L.v41_is_candidate_source) {
+                        k_v41_select_candidates<<<1, 256, 0, st>>>(
+                            e->d_lid_scores, e->d_v41_cand_blk_scores, slot_cand, e->d_pos,
+                            ratio, e->v41_cand_topk_blocks, e->v41_cand_block_size
+                        );
+                    }
+                    k_lid_topk<<<1, 256, 0, st>>>(e->d_lid_scores, e->d_lid_topk, e->d_pos, ratio, e->indexer_top_k);
+                }
+                topk_ptr = e->d_lid_topk;
+            }
+        } else if (ratio == 4) {
             size_t c_idx = (size_t)slot * e->n_csa_layers + L.kv_slot_idx;
             float *csa_skv = e->d_csa_st_kv + c_idx * 8 * (2 * hd);
             float *csa_ssc = e->d_csa_st_sc + c_idx * 8 * (2 * hd);
@@ -2436,9 +2877,9 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
                 L.indexer_proj.ptr, L.indexer_proj.wtype, e->d_norm, e->d_iw, n_ih, n_embd, iw_scale
             );
             k_lid_score<<<e->max_csa_blocks, 128, 0, st>>>(
-                e->d_iq, e->d_iw, lid_k, e->d_lid_scores, e->d_pos, n_ih, lid_d
+                e->d_iq, e->d_iw, lid_k, nullptr, e->d_lid_scores, e->d_pos, n_ih, lid_d, 4
             );
-            k_lid_topk<<<1, 256, 0, st>>>(e->d_lid_scores, e->d_lid_topk, e->d_pos, e->indexer_top_k);
+            k_lid_topk<<<1, 256, 0, st>>>(e->d_lid_scores, e->d_lid_topk, e->d_pos, 4, e->indexer_top_k);
             topk_ptr = e->d_lid_topk;
         } else if (ratio == 128) {
             size_t h_idx = (size_t)slot * e->n_hca_layers + L.kv_slot_idx;
@@ -2464,7 +2905,7 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         /* --- E. Flash MQA Attention + Sinks --- */
         k_dsv4_attn_decode<<<n_head, 256, 0, st>>>(
             e->d_q, raw_k_ptr, comp_k_ptr, topk_ptr, (const float *)L.attn_sinks.ptr,
-            e->d_attn_out, e->d_pos, hd, e->n_swa, ratio, e->indexer_top_k, kq_scale
+            e->d_attn_out, e->d_pos, hd, e->n_swa, raw_is_swa, ratio, e->indexer_top_k, kq_scale
         );
 
         /* --- F. De-RoPE + Grouped Output Projection --- */
@@ -2705,6 +3146,36 @@ void dsv4_set_layer_arrays(
     }
 }
 
+/* Optional explicit DeepSeek-V4.1 sparse-attention metadata setter (auto-inferred from loaded tensors if omitted). */
+void dsv4_configure_v41_sparse(
+    void *handle,
+    const int32_t *kv_sources, int n_kv_sources,
+    const int32_t *idx_sources, int n_idx_sources,
+    int cand_source_layer, int cand_topk_blocks, int cand_block_size
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e) return;
+    memset(e->v41_kv_sources, 0, sizeof(e->v41_kv_sources));
+    memset(e->v41_idx_sources, 0, sizeof(e->v41_idx_sources));
+    if (kv_sources && n_kv_sources > 0) {
+        for (int i = 0; i < n_kv_sources; i++) {
+            int lid = kv_sources[i];
+            if (lid >= 0 && lid < DSV4_MAX_LAYERS) e->v41_kv_sources[lid] = 1;
+        }
+        e->v41_explicit_sparse = 1;
+    }
+    if (idx_sources && n_idx_sources > 0) {
+        for (int i = 0; i < n_idx_sources; i++) {
+            int lid = idx_sources[i];
+            if (lid >= 0 && lid < DSV4_MAX_LAYERS) e->v41_idx_sources[lid] = 1;
+        }
+        e->v41_explicit_sparse = 1;
+    }
+    e->v41_cand_source_layer = cand_source_layer;
+    if (cand_topk_blocks > 0) e->v41_cand_topk_blocks = cand_topk_blocks;
+    if (cand_block_size > 0)  e->v41_cand_block_size  = cand_block_size;
+}
+
 int dsv4_configure_engram(
     void *handle,
     int gguf_fd,
@@ -2800,6 +3271,9 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
     e->indexer_top_k = 512;
     e->is_v41 = 0;
     e->has_q_rms_norm = 1;
+    e->v41_cand_source_layer = -1;
+    e->v41_cand_topk_blocks = 2048;
+    e->v41_cand_block_size = 8;
     e->lb2_r_max = 640;
     e->engram_fd = -1;
     for (int il = 0; il < DSV4_MAX_LAYERS; il++) e->engram_layer_idx[il] = -1;
@@ -2848,6 +3322,7 @@ void q4_destroy_v2(void *handle) {
         dsv4_free_tensor(L.attn_comp_wkv); dsv4_free_tensor(L.attn_comp_wgate);
         dsv4_free_tensor(L.attn_comp_ape); dsv4_free_tensor(L.attn_comp_norm);
         dsv4_free_tensor(L.indexer_proj); dsv4_free_tensor(L.indexer_attn_q_b);
+        dsv4_free_tensor(L.indexer_attn_k); dsv4_free_tensor(L.indexer_k_norm);
         dsv4_free_tensor(L.indexer_comp_wkv); dsv4_free_tensor(L.indexer_comp_wgate);
         dsv4_free_tensor(L.indexer_comp_ape); dsv4_free_tensor(L.indexer_comp_norm);
         dsv4_free_tensor(L.ffn_norm); dsv4_free_tensor(L.ffn_gate_inp);
@@ -2862,17 +3337,26 @@ void q4_destroy_v2(void *handle) {
     if (e->d_csa_k) cudaFree(e->d_csa_k);
     if (e->d_lid_k) cudaFree(e->d_lid_k);
     if (e->d_hca_k) cudaFree(e->d_hca_k);
+    if (e->d_v41_comp_k) cudaFree(e->d_v41_comp_k);
+    if (e->d_v41_index_k) cudaFree(e->d_v41_index_k);
     if (e->d_csa_st_kv) cudaFree(e->d_csa_st_kv);
     if (e->d_csa_st_sc) cudaFree(e->d_csa_st_sc);
     if (e->d_lid_st_kv) cudaFree(e->d_lid_st_kv);
     if (e->d_lid_st_sc) cudaFree(e->d_lid_st_sc);
     if (e->d_hca_st_kv) cudaFree(e->d_hca_st_kv);
     if (e->d_hca_st_sc) cudaFree(e->d_hca_st_sc);
+    if (e->d_v41_st_kv) cudaFree(e->d_v41_st_kv);
+    if (e->d_v41_st_sc) cudaFree(e->d_v41_st_sc);
+    if (e->d_v41_latent) cudaFree(e->d_v41_latent);
+    if (e->d_v41_ik_tmp) cudaFree(e->d_v41_ik_tmp);
+    if (e->d_v41_cand_mask) cudaFree(e->d_v41_cand_mask);
+    if (e->d_v41_cand_blk_scores) cudaFree(e->d_v41_cand_blk_scores);
     if (e->d_H0) cudaFree(e->d_H0);
     if (e->d_H1) cudaFree(e->d_H1);
     if (e->d_flat_norm) cudaFree(e->d_flat_norm);
     if (e->d_hc_mixes) cudaFree(e->d_hc_mixes);
     if (e->d_hc_pre) cudaFree(e->d_hc_pre);
+    if (e->d_hc_pre_prev) cudaFree(e->d_hc_pre_prev);
     if (e->d_hc_post) cudaFree(e->d_hc_post);
     if (e->d_hc_comb) cudaFree(e->d_hc_comb);
     if (e->d_cur) cudaFree(e->d_cur);
@@ -2969,6 +3453,8 @@ int q4_load_layer_tensor(
     if (strcmp(suffix, "attn_compressor_norm.weight") == 0)     return dsv4_upload_tensor(e, L.attn_comp_norm, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "indexer.proj.weight") == 0)             return dsv4_upload_tensor(e, L.indexer_proj, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "indexer.attn_q_b.weight") == 0)         return dsv4_upload_tensor(e, L.indexer_attn_q_b, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "indexer.attn_k.weight") == 0)           return dsv4_upload_tensor(e, L.indexer_attn_k, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "indexer.k_norm.weight") == 0)           return dsv4_upload_tensor(e, L.indexer_k_norm, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "indexer_compressor_kv.weight") == 0)    return dsv4_upload_tensor(e, L.indexer_comp_wkv, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "indexer_compressor_gate.weight") == 0)  return dsv4_upload_tensor(e, L.indexer_comp_wgate, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "indexer_compressor_ape.weight") == 0)   return dsv4_upload_tensor(e, L.indexer_comp_ape, host_ptr, nbytes, wtype);
@@ -3221,12 +3707,29 @@ void q4_slot_reset(void *handle, int slot) {
     size_t csa_st_sz = (size_t)e->n_csa_layers * 8 * (2 * e->n_head_dim) * sizeof(float);
     size_t lid_st_sz = (size_t)e->n_csa_layers * 8 * (2 * e->indexer_head_size) * sizeof(float);
     size_t hca_st_sz = (size_t)e->n_hca_layers * 128 * e->n_head_dim * sizeof(float);
-    cudaMemsetAsync(e->d_csa_st_kv + (size_t)slot * (csa_st_sz / 4), 0, csa_st_sz, e->stream);
-    cudaMemsetAsync(e->d_csa_st_sc + (size_t)slot * (csa_st_sz / 4), 0, csa_st_sz, e->stream);
-    cudaMemsetAsync(e->d_lid_st_kv + (size_t)slot * (lid_st_sz / 4), 0, lid_st_sz, e->stream);
-    cudaMemsetAsync(e->d_lid_st_sc + (size_t)slot * (lid_st_sz / 4), 0, lid_st_sz, e->stream);
-    cudaMemsetAsync(e->d_hca_st_kv + (size_t)slot * (hca_st_sz / 4), 0, hca_st_sz, e->stream);
-    cudaMemsetAsync(e->d_hca_st_sc + (size_t)slot * (hca_st_sz / 4), 0, hca_st_sz, e->stream);
+    if (csa_st_sz > 0) {
+        cudaMemsetAsync(e->d_csa_st_kv + (size_t)slot * (csa_st_sz / 4), 0, csa_st_sz, e->stream);
+        cudaMemsetAsync(e->d_csa_st_sc + (size_t)slot * (csa_st_sz / 4), 0, csa_st_sz, e->stream);
+    }
+    if (lid_st_sz > 0) {
+        cudaMemsetAsync(e->d_lid_st_kv + (size_t)slot * (lid_st_sz / 4), 0, lid_st_sz, e->stream);
+        cudaMemsetAsync(e->d_lid_st_sc + (size_t)slot * (lid_st_sz / 4), 0, lid_st_sz, e->stream);
+    }
+    if (hca_st_sz > 0) {
+        cudaMemsetAsync(e->d_hca_st_kv + (size_t)slot * (hca_st_sz / 4), 0, hca_st_sz, e->stream);
+        cudaMemsetAsync(e->d_hca_st_sc + (size_t)slot * (hca_st_sz / 4), 0, hca_st_sz, e->stream);
+    }
+    size_t v41_st_sz = (size_t)e->n_v41_st_sources * e->v41_max_ratio * e->n_head_dim * sizeof(float);
+    if (v41_st_sz > 0 && e->d_v41_st_kv && e->d_v41_st_sc) {
+        cudaMemsetAsync(e->d_v41_st_kv + (size_t)slot * (v41_st_sz / 4), 0, v41_st_sz, e->stream);
+        cudaMemsetAsync(e->d_v41_st_sc + (size_t)slot * (v41_st_sz / 4), 0, v41_st_sz, e->stream);
+    }
+    if (e->v41_max_comp_len > 0 && e->d_v41_cand_mask) {
+        cudaMemsetAsync(e->d_v41_cand_mask + (size_t)slot * e->v41_max_comp_len, 1, (size_t)e->v41_max_comp_len, e->stream);
+    }
+    if (e->slot_tok_hist[slot]) {
+        memset(e->slot_tok_hist[slot], 0xFF, (size_t)e->max_ctx * sizeof(int32_t));
+    }
 }
 
 void q4_reset_state(void *handle) {
