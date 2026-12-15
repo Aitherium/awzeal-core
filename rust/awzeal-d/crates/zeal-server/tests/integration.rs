@@ -68,6 +68,7 @@ async fn start_mock_server(
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state)
         .await
@@ -535,6 +536,7 @@ async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -607,6 +609,7 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml,
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -726,6 +729,7 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml,
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -810,6 +814,7 @@ async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolat
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1043,6 +1048,7 @@ async fn loop_steer_controlled_reflection_content_escape_and_toggle() {
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1432,6 +1438,7 @@ async fn loop_steer_structured_json_zero_false_positives_and_catches_verbatim_js
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
+            worldmodel: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1630,4 +1637,95 @@ async fn reasoning_effort_activates_thinking_unless_explicitly_disabled() {
 
     srv.shutdown().await;
     sched.shutdown();
+}
+
+
+#[tokio::test]
+async fn embedded_worldmodel_rollout_status_unload_reload_and_health() {
+    use zeal_server::worldmodel::WorldModelRuntime;
+
+    let backend = MockBackend::new(4, 4096, 64, KvQuant::Tq2, 1, 1, false);
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 128,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: false,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+        loop_steer: LoopSteerConfig::default(),
+    };
+    let scheduler = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let nvml = Arc::new(NvmlReader::disabled());
+    let wm = WorldModelRuntime::mock_default();
+    let state = Arc::new(AppState {
+        scheduler,
+        nvml,
+        worldmodel: Some(wm),
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    let (status, h) = http_get_json(addr, "/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h["worldmodel_ready"], true);
+    assert_eq!(h["worldmodel_loaded"], true);
+    assert_eq!(h["worldmodel_arch"], "jepa");
+
+    let (status, raw) = http_post_raw(
+        addr,
+        "/v1/worldmodel/rollout",
+        &[],
+        &json!({ "batch": 16, "horizon": 5, "gamma": 0.99, "return_trajectory": true }),
+    )
+    .await;
+    let r: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(status, StatusCode::OK, "rollout failed: {r}");
+    assert_eq!(r["z_final"].as_array().unwrap().len(), 16);
+    assert_eq!(r["z_trajectory"].as_array().unwrap().len(), 16);
+    assert_eq!(r["awzeal"]["runtime"], "rust-awzeal-d");
+
+    let (status, _) = http_post_raw(
+        addr,
+        "/v1/worldmodel/rollout",
+        &[],
+        &json!({ "batch": 99999, "horizon": 5 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, raw) = http_post_raw(addr, "/v1/worldmodel/unload", &[], &json!({})).await;
+    let u: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(u["worldmodel"]["loaded"], false);
+
+    let (status, raw) = http_post_raw(addr, "/v1/worldmodel/reload", &[], &json!({})).await;
+    let rl: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rl["worldmodel"]["loaded"], true);
+}
+
+#[tokio::test]
+async fn worldmodel_unconfigured_returns_503() {
+    let (addr, _sched, _srv) = start_mock_server(2, 1, 64, 16, 1, 1).await;
+    let (status, _) = http_get_json(addr, "/v1/worldmodel/status").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = http_post_raw(addr, "/v1/worldmodel/rollout", &[], &json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

@@ -12,6 +12,7 @@ use zeal_server::loop_steer::LoopSteerConfig;
 use zeal_server::nvml::{NvmlReader, run_nvml_helper_main};
 use zeal_server::real_engine::RealQwen4Backend;
 use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
+use zeal_server::worldmodel::WorldModelRuntime;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -83,9 +84,40 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ContinuousBatchScheduler::spawn(backend, tok, sched_cfg)
     };
 
+    let worldmodel = if cli.wm_plan.trim().is_empty() {
+        None
+    } else if cli.mock_engine && cli.wm_plan.trim().eq_ignore_ascii_case("mock") {
+        let wm = WorldModelRuntime::mock_default();
+        tracing::info!(arch = wm.dims().arch_name(), "embedded mock worldmodel enabled");
+        Some(wm)
+    } else {
+        let wm = WorldModelRuntime::load_real(
+            &cli.wm_lib,
+            &cli.wm_plan,
+            &cli.wm_trt_lib_dir,
+            cli.wm_device,
+            cli.wm_on_demand,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let d = wm.dims();
+        tracing::info!(
+            plan = %cli.wm_plan,
+            arch = d.arch_name(),
+            tier = wm.plan_tier(),
+            max_batch = d.max_batch,
+            latent_dim = d.latent_dim,
+            action_dim = d.action_dim,
+            max_horizon = d.max_horizon,
+            on_demand = cli.wm_on_demand,
+            "embedded native TensorRT worldmodel ready inside awzeal-d"
+        );
+        Some(wm)
+    };
+
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&scheduler),
         nvml,
+        worldmodel,
     });
 
     let bind = format!("{}:{}", cli.host, cli.port);

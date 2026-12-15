@@ -11,6 +11,7 @@ pub mod lora;
 pub mod ple;
 pub mod sampling;
 pub mod tokenizer;
+pub mod worldmodel;
 
 pub use engine::{DFlash2Info, EngineConfig, KvQuant, MmProjInfo, MtpInfo, Qwen4Engine};
 pub use error::{Result, ZealError};
@@ -38,4 +39,10 @@ pub use tokenizer::{
     message_contains_vision_input, ChatMessage, ExtractedOutput, IncrementalUtf8Decoder,
     ParsedToolCall, ParsedToolFunction, PreTokenIter, Qwen4Tokenizer, StreamDecoder, StreamEvent,
     StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
+};
+
+pub use worldmodel::{
+    wm_arch_name, WmDims, WmRolloutOutput, WmStatus, WorldModelEngine, WorldModelLib,
+    AWWM_ARCH_DREAMER, AWWM_ARCH_GENERIC, AWWM_ARCH_JEPA, AWWM_ARCH_RSSM,
+    AWZEAL_WM_ERR_PREEMPTED, DEFAULT_TRT_LIB_DIR, DEFAULT_WM_LIB_PATH,
 };

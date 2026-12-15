@@ -15,3 +15,4 @@ pub mod scheduler;
 pub mod speculative;
 pub mod stream_parser;
 pub mod vision;
+pub mod worldmodel;

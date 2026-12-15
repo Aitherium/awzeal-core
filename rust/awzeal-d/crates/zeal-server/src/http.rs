@@ -13,6 +13,7 @@ use crate::ephemeral_recall::{
     extract_surprisal_spans, parse_recall_context,
 };
 use crate::nvml::NvmlReader;
+use crate::worldmodel::WorldModelRuntime;
 use crate::priority::parse_request_priority;
 use crate::scheduler::{ContinuousBatchScheduler, DoneStats, StreamEvent, SubmitParams};
 use crate::stream_parser::{ParsedDelta, StreamDeltaParser, extract_reasoning_and_tool_calls};
@@ -40,6 +41,7 @@ pub type RespBody = BoxBody<Bytes, Infallible>;
 pub struct AppState {
     pub scheduler: Arc<ContinuousBatchScheduler>,
     pub nvml: Arc<NvmlReader>,
+    pub worldmodel: Option<Arc<WorldModelRuntime>>,
 }
 
 /// Drops immediately on TCP disconnect / future cancellation -> frees GPU slot on next tick.
@@ -133,6 +135,10 @@ pub async fn handle_request(
         (Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             handle_chat_completions(req, headers, state).await
         }
+        (Method::POST, "/v1/worldmodel/rollout") => handle_worldmodel_rollout(req, state).await,
+        (Method::GET, "/v1/worldmodel/status") => handle_worldmodel_status(&state),
+        (Method::POST, "/v1/worldmodel/unload") => handle_worldmodel_unload(&state),
+        (Method::POST, "/v1/worldmodel/reload") => handle_worldmodel_reload(state).await,
         _ => json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("Unknown path: {path}") }),
@@ -176,6 +182,11 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             "dflash2_ready": info.dflash2_ready,
             "dflash2_weights_gib": round3(info.dflash2_weights_bytes as f64 / gib),
             "dflash2_quant_mode": info.dflash2_quant_mode,
+            "worldmodel_ready": state.worldmodel.is_some(),
+            "worldmodel_loaded": state.worldmodel.as_ref().map(|w| w.status().loaded).unwrap_or(false),
+            "worldmodel_vram_mib": state.worldmodel.as_ref().map(|w| w.status().vram_mb).unwrap_or(0.0),
+            "worldmodel_arch": state.worldmodel.as_ref().map(|w| w.status().arch).unwrap_or("none"),
+            "worldmodel_rollouts_total": state.worldmodel.as_ref().map(|w| w.status().total_rollouts).unwrap_or(0),
             "ple_mode": info.ple_mode,
             "ple_type": info.ple_type,
             "ple_file": info.ple_file,
@@ -1515,5 +1526,100 @@ mod tests {
         assert!(!resolve_enable_thinking(&json!({"chat_template_kwargs": "bad"})));
         assert!(!resolve_enable_thinking(&json!({"reasoning_effort": 123})));
         assert!(!resolve_enable_thinking(&Value::Null));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Native Plane 1 World Model endpoints (`/v1/worldmodel/*`)
+// ---------------------------------------------------------------------------
+
+fn handle_worldmodel_status(state: &AppState) -> Response<RespBody> {
+    match &state.worldmodel {
+        Some(wm) => json_response(StatusCode::OK, &json!({ "ok": true, "worldmodel": wm.status() })),
+        None => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "worldmodel not configured (pass --wm-plan)" }),
+        ),
+    }
+}
+
+fn handle_worldmodel_unload(state: &AppState) -> Response<RespBody> {
+    match &state.worldmodel {
+        Some(wm) => {
+            wm.unload();
+            json_response(StatusCode::OK, &json!({ "ok": true, "worldmodel": wm.status() }))
+        }
+        None => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "worldmodel not configured (pass --wm-plan)" }),
+        ),
+    }
+}
+
+async fn handle_worldmodel_reload(state: Arc<AppState>) -> Response<RespBody> {
+    let Some(wm) = state.worldmodel.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "worldmodel not configured (pass --wm-plan)" }),
+        );
+    };
+    let wm_task = Arc::clone(&wm);
+    match tokio::task::spawn_blocking(move || wm_task.reload()).await {
+        Ok(Ok(())) => json_response(StatusCode::OK, &json!({ "ok": true, "worldmodel": wm.status() })),
+        Ok(Err(e)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": e }),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("worldmodel reload task panicked: {e}") }),
+        ),
+    }
+}
+
+async fn handle_worldmodel_rollout(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let Some(wm) = state.worldmodel.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "worldmodel not configured (pass --wm-plan)" }),
+        );
+    };
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = if raw.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+                );
+            }
+        }
+    };
+
+    match tokio::task::spawn_blocking(move || wm.rollout_from_json(&parsed)).await {
+        Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+        Ok(Err((code, msg))) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_response(status, &json!({ "ok": false, "error": msg }))
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("worldmodel rollout task panicked: {e}") }),
+        ),
     }
 }

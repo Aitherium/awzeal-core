@@ -1,0 +1,415 @@
+//! Native Plane 1 World Model runtime embedded inside `awzeal-d`.
+//!
+//! Exposes `libawzeal_worldmodel.so` (`"AWWM"` v1 TensorRT CUDA Graph rollouts) directly
+//! from `awzeal-d` — zero Python, zero extra daemon hop, shared GPU lifecycle.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use zeal_ffi::{
+    WmDims, WmRolloutOutput, WmStatus, WorldModelEngine, WorldModelLib, AWWM_ARCH_JEPA,
+    DEFAULT_TRT_LIB_DIR,
+};
+
+/// Embedded world model backend (real TensorRT/CUDA or deterministic mock for `--mock-engine`).
+pub enum WorldModelRuntime {
+    Real(Arc<WorldModelEngine>),
+    Mock(MockWorldModel),
+}
+
+/// Deterministic in-process mock world model for `--mock-engine` HTTP & scheduler tests.
+pub struct MockWorldModel {
+    dims: WmDims,
+    loaded: AtomicBool,
+    total_rollouts: AtomicU64,
+    total_futures_simulated: AtomicU64,
+}
+
+impl MockWorldModel {
+    pub fn new(max_batch: usize, latent_dim: usize, action_dim: usize, max_horizon: usize) -> Self {
+        Self {
+            dims: WmDims {
+                max_batch,
+                latent_dim,
+                action_dim,
+                max_horizon,
+                arch_flags: AWWM_ARCH_JEPA,
+                gamma: 0.99,
+            },
+            loaded: AtomicBool::new(true),
+            total_rollouts: AtomicU64::new(0),
+            total_futures_simulated: AtomicU64::new(0),
+        }
+    }
+
+    fn rollout(
+        &self,
+        z_init: &[f32],
+        actions: &[f32],
+        batch_size: usize,
+        horizon: usize,
+        gamma: f32,
+        return_trajectory: bool,
+    ) -> Result<WmRolloutOutput, String> {
+        let d = self.dims.latent_dim;
+        let a = self.dims.action_dim;
+        if batch_size == 0 || batch_size > self.dims.max_batch {
+            return Err(format!(
+                "batch_size={batch_size} outside 1..={}",
+                self.dims.max_batch
+            ));
+        }
+        if horizon == 0 || horizon > self.dims.max_horizon {
+            return Err(format!(
+                "horizon={horizon} outside 1..={}",
+                self.dims.max_horizon
+            ));
+        }
+        if z_init.len() != batch_size * d || actions.len() != batch_size * horizon * a {
+            return Err("z_init or actions length mismatch".into());
+        }
+        if !z_init.iter().all(|v| v.is_finite()) || !actions.iter().all(|v| v.is_finite()) {
+            return Err("non-finite value in z_init or actions".into());
+        }
+        self.loaded.store(true, Ordering::Relaxed);
+
+        let t0 = Instant::now();
+        let mut z_final = z_init.to_vec();
+        let mut z_traj = if return_trajectory {
+            Some(Vec::with_capacity(batch_size * horizon * d))
+        } else {
+            None
+        };
+        let mut rewards = Vec::with_capacity(batch_size * horizon);
+        let mut sigmas = Vec::with_capacity(batch_size * horizon);
+        let mut dones = Vec::with_capacity(batch_size * horizon);
+        let mut cum_reward = vec![0.0f32; batch_size];
+
+        for b in 0..batch_size {
+            let mut disc = 1.0f32;
+            let mut alive = 1.0f32;
+            for h in 0..horizon {
+                let a_off = (b * horizon + h) * a;
+                let act_sum: f32 = actions[a_off..a_off + a].iter().copied().sum();
+                let z_off = b * d;
+                for j in 0..d {
+                    let act_j = actions[a_off + (j % a)];
+                    z_final[z_off + j] = (z_final[z_off + j] * 0.95 + act_j * 0.1).tanh();
+                }
+                if let Some(ref mut traj) = z_traj {
+                    traj.extend_from_slice(&z_final[z_off..z_off + d]);
+                }
+                let r = (act_sum * 0.1).tanh();
+                let sigma = (0.05f32 + (act_sum.abs() * 0.01)).max(0.0);
+                let done = (1.0f32 / (1.0f32 + (-(-2.0f32 + 0.05 * h as f32)).exp())).clamp(0.0, 1.0);
+                rewards.push(r);
+                sigmas.push(sigma);
+                dones.push(done);
+                cum_reward[b] += disc * alive * r;
+                disc *= gamma;
+                alive *= 1.0 - done;
+            }
+        }
+
+        let exec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.total_rollouts.fetch_add(1, Ordering::Relaxed);
+        self.total_futures_simulated
+            .fetch_add((batch_size * horizon) as u64, Ordering::Relaxed);
+
+        let best_future_idx = cum_reward
+            .iter()
+            .enumerate()
+            .max_by(|(_, x), (_, y)| x.total_cmp(y))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        Ok(WmRolloutOutput {
+            batch_size,
+            horizon,
+            latent_dim: d,
+            action_dim: a,
+            gamma,
+            z_final,
+            z_trajectory: z_traj,
+            rewards,
+            uncertainty_sigma: sigmas,
+            done_prob: dones,
+            cumulative_reward: cum_reward,
+            best_future_idx,
+            exec_ms,
+            per_step_ms: exec_ms / (horizon as f64),
+            vram_mb: 0.0,
+        })
+    }
+
+    fn status(&self) -> WmStatus {
+        WmStatus {
+            plan_path: "mock://wm-jepa".into(),
+            lib_path: "mock://libawzeal_worldmodel.so".into(),
+            device_id: -1,
+            lane: "WM_LANE_P2",
+            arch: self.dims.arch_name(),
+            plan_tier: "mock",
+            loaded: self.loaded.load(Ordering::Relaxed),
+            on_demand: false,
+            vram_bytes: 0,
+            vram_mb: 0.0,
+            max_batch: self.dims.max_batch,
+            latent_dim: self.dims.latent_dim,
+            action_dim: self.dims.action_dim,
+            max_horizon: self.dims.max_horizon,
+            gamma: self.dims.gamma,
+            total_rollouts: self.total_rollouts.load(Ordering::Relaxed),
+            total_futures_simulated: self.total_futures_simulated.load(Ordering::Relaxed),
+            total_preempted: 0,
+            last_latency_ms: 0.0,
+        }
+    }
+}
+
+impl WorldModelRuntime {
+    pub fn load_real(
+        lib_path: &str,
+        plan_path: &str,
+        trt_lib_dir: &str,
+        device_id: i32,
+        on_demand: bool,
+    ) -> Result<Arc<Self>, String> {
+        let trt_dir = if trt_lib_dir.trim().is_empty() {
+            Path::new(DEFAULT_TRT_LIB_DIR)
+        } else {
+            Path::new(trt_lib_dir)
+        };
+        let lib = WorldModelLib::load(lib_path, Some(trt_dir))
+            .map_err(|e| format!("failed to load libawzeal_worldmodel.so: {e}"))?;
+        let engine = WorldModelEngine::load(lib, plan_path, device_id, on_demand)
+            .map_err(|e| format!("failed to load AWWM plan {plan_path}: {e}"))?;
+        Ok(Arc::new(Self::Real(engine)))
+    }
+
+    pub fn mock_default() -> Arc<Self> {
+        Arc::new(Self::Mock(MockWorldModel::new(1024, 32, 8, 20)))
+    }
+
+    pub fn dims(&self) -> WmDims {
+        match self {
+            Self::Real(e) => e.dims(),
+            Self::Mock(m) => m.dims,
+        }
+    }
+
+    pub fn status(&self) -> WmStatus {
+        match self {
+            Self::Real(e) => e.status(),
+            Self::Mock(m) => m.status(),
+        }
+    }
+
+    pub fn unload(&self) {
+        match self {
+            Self::Real(e) => e.unload(),
+            Self::Mock(m) => m.loaded.store(false, Ordering::Relaxed),
+        }
+    }
+
+    pub fn reload(&self) -> Result<(), String> {
+        match self {
+            Self::Real(e) => e.reload().map_err(|err| err.to_string()),
+            Self::Mock(m) => {
+                m.loaded.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn plan_tier(&self) -> &'static str {
+        match self {
+            Self::Real(e) => e.plan_tier(),
+            Self::Mock(_) => "mock",
+        }
+    }
+
+    /// Parse Plane-1 compatible `/v1/worldmodel/rollout` JSON payload and execute rollout.
+    pub fn rollout_from_json(&self, body: &Value) -> Result<Value, (u16, String)> {
+        let t_total = Instant::now();
+        let dims = self.dims();
+        let d = dims.latent_dim;
+        let a = dims.action_dim;
+
+        let req_batch = body
+            .get("batch")
+            .or_else(|| body.get("batch_size"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let req_horizon = body
+            .get("horizon")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+
+        // Infer batch from nested z_init if omitted
+        let inferred_batch = body
+            .get("z_init")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.first().and_then(|x| x.as_array()).is_some() {
+                    Some(arr.len())
+                } else if !arr.is_empty() && arr.len() % d == 0 {
+                    Some(arr.len() / d)
+                } else {
+                    None
+                }
+            });
+
+        let batch = req_batch.or(inferred_batch).unwrap_or(8);
+        let horizon = req_horizon.unwrap_or(4);
+        if batch == 0 || batch > dims.max_batch {
+            return Err((
+                400,
+                format!("batch={batch} outside 1..={}", dims.max_batch),
+            ));
+        }
+        if horizon == 0 || horizon > dims.max_horizon {
+            return Err((
+                400,
+                format!("horizon={horizon} outside 1..={}", dims.max_horizon),
+            ));
+        }
+
+        let gamma = match body.get("gamma") {
+            Some(v) => {
+                let g = v.as_f64().ok_or((400, "gamma must be a number".into()))? as f32;
+                if !g.is_finite() || g <= 0.0 || g > 1.0 {
+                    return Err((400, format!("gamma={g} must be in (0, 1]")));
+                }
+                g
+            }
+            None => dims.gamma,
+        };
+
+        let return_trajectory = body
+            .get("return_trajectory")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let z_init = match body.get("z_init") {
+            Some(Value::Null) | None => vec![0.0f32; batch * d],
+            Some(v) => flatten_f32_array(v, batch * d, "z_init")?,
+        };
+        let actions = match body.get("actions") {
+            Some(Value::Null) | None => vec![0.0f32; batch * horizon * a],
+            Some(v) => flatten_f32_array(v, batch * horizon * a, "actions")?,
+        };
+
+        let out = match self {
+            Self::Real(e) => e
+                .rollout(
+                    &z_init,
+                    &actions,
+                    batch,
+                    horizon,
+                    Some(gamma),
+                    return_trajectory,
+                )
+                .map_err(|err| (500, err.to_string()))?,
+            Self::Mock(m) => m
+                .rollout(&z_init, &actions, batch, horizon, gamma, return_trajectory)
+                .map_err(|err| (400, err))?,
+        };
+
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
+        let round2 = |x: f64| (x * 100.0).round() / 100.0;
+
+        let z_final_2d = reshape_2d(&out.z_final, batch, d);
+        let rewards_2d = reshape_2d(&out.rewards, batch, horizon);
+        let sigmas_2d = reshape_2d(&out.uncertainty_sigma, batch, horizon);
+        let dones_2d = reshape_2d(&out.done_prob, batch, horizon);
+
+        let mut resp = json!({
+            "z_final": z_final_2d,
+            "rewards": rewards_2d,
+            "uncertainty_sigma": sigmas_2d,
+            "done_prob": dones_2d,
+            "cumulative_reward": out.cumulative_reward,
+            "best_future_idx": out.best_future_idx,
+            "latency_ms": round2(total_ms),
+            "plan_tier": self.plan_tier(),
+            "awzeal": {
+                "backend": "awzeal_wm_trt",
+                "runtime": "rust-awzeal-d",
+                "lane": "WM_LANE_P2",
+                "arch": dims.arch_name(),
+                "plan_tier": self.plan_tier(),
+                "batch_size": out.batch_size,
+                "horizon": out.horizon,
+                "gamma": out.gamma,
+                "latent_dim": out.latent_dim,
+                "action_dim": out.action_dim,
+                "latency_ms": round3(out.exec_ms),
+                "per_step_ms": round3(out.per_step_ms),
+                "total_ms": round3(total_ms),
+                "vram_mb": out.vram_mb,
+            }
+        });
+
+        if let Some(traj) = out.z_trajectory {
+            resp["z_trajectory"] = json!(reshape_3d(&traj, batch, horizon, d));
+        }
+
+        Ok(resp)
+    }
+}
+
+fn flatten_f32_array(val: &Value, expected_len: usize, field: &str) -> Result<Vec<f32>, (u16, String)> {
+    let mut out = Vec::with_capacity(expected_len);
+    fn walk(v: &Value, out: &mut Vec<f32>, field: &str) -> Result<(), (u16, String)> {
+        match v {
+            Value::Number(n) => {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| (400, format!("{field}: non-numeric element")))?
+                    as f32;
+                if !f.is_finite() {
+                    return Err((400, format!("{field}: non-finite float")));
+                }
+                out.push(f);
+                Ok(())
+            }
+            Value::Array(arr) => {
+                for elem in arr {
+                    walk(elem, out, field)?;
+                }
+                Ok(())
+            }
+            _ => Err((400, format!("{field}: expected nested numeric array"))),
+        }
+    }
+    walk(val, &mut out, field)?;
+    if out.len() != expected_len {
+        return Err((
+            400,
+            format!("{field}: got {} floats, expected {expected_len}", out.len()),
+        ));
+    }
+    Ok(out)
+}
+
+fn reshape_2d(flat: &[f32], rows: usize, cols: usize) -> Vec<&[f32]> {
+    (0..rows).map(|r| &flat[r * cols..(r + 1) * cols]).collect()
+}
+
+fn reshape_3d(flat: &[f32], d0: usize, d1: usize, d2: usize) -> Vec<Vec<&[f32]>> {
+    (0..d0)
+        .map(|i| {
+            (0..d1)
+                .map(|j| {
+                    let off = (i * d1 + j) * d2;
+                    &flat[off..off + d2]
+                })
+                .collect()
+        })
+        .collect()
+}

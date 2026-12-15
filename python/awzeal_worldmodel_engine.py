@@ -235,6 +235,7 @@ class AwzealWorldModelEngine:
         self._total_preempted = 0
         self._last_latency_ms = 0.0
         self._closed = False
+        self._out_cache: dict[tuple[int, int, bool], tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
         if not self.on_demand:
             with self._lock:
@@ -475,26 +476,42 @@ class AwzealWorldModelEngine:
         eff_gamma = float(gamma) if 0.0 < gamma <= 1.0 else self.gamma
         pflag = preempt_flag if preempt_flag is not None else self._preempt_flag
 
-        out_z_final = np.empty((batch_size, self.latent_dim), dtype=np.float32)
-        out_z_traj = (
-            np.empty((batch_size, eff_horizon, self.latent_dim), dtype=np.float32)
-            if return_trajectory
-            else None
-        )
-        out_rewards = np.empty((batch_size, eff_horizon), dtype=np.float32)
-        out_sigmas = np.empty((batch_size, eff_horizon), dtype=np.float32)
-        out_dones = np.empty((batch_size, eff_horizon), dtype=np.float32)
-        out_cum_reward = np.empty((batch_size,), dtype=np.float32)
-
-        traj_ptr = (
-            out_z_traj.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-            if out_z_traj is not None
-            else ctypes.POINTER(ctypes.c_float)()
-        )
-
         t0 = time.perf_counter()
+        cache_key = (batch_size, eff_horizon, bool(return_trajectory))
         with self._lock:
             self._ensure_loaded_locked()
+            cached = self._out_cache.get(cache_key)
+            if cached is None:
+                if len(self._out_cache) >= 32:
+                    self._out_cache.clear()
+                buf_z_final = np.zeros((batch_size, self.latent_dim), dtype=np.float32)
+                buf_z_traj = (
+                    np.zeros((batch_size, eff_horizon, self.latent_dim), dtype=np.float32)
+                    if return_trajectory
+                    else None
+                )
+                buf_rewards = np.zeros((batch_size, eff_horizon), dtype=np.float32)
+                buf_sigmas = np.zeros((batch_size, eff_horizon), dtype=np.float32)
+                buf_dones = np.zeros((batch_size, eff_horizon), dtype=np.float32)
+                buf_cum_reward = np.zeros((batch_size,), dtype=np.float32)
+                cached = (
+                    buf_z_final,
+                    buf_z_traj,
+                    buf_rewards,
+                    buf_sigmas,
+                    buf_dones,
+                    buf_cum_reward,
+                )
+                self._out_cache[cache_key] = cached
+            else:
+                buf_z_final, buf_z_traj, buf_rewards, buf_sigmas, buf_dones, buf_cum_reward = cached
+
+            traj_ptr = (
+                buf_z_traj.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                if buf_z_traj is not None
+                else ctypes.POINTER(ctypes.c_float)()
+            )
+
             t_exec0 = time.perf_counter()
             rc = self._lib.awzeal_wm_rollout(
                 self._ctx,
@@ -504,12 +521,12 @@ class AwzealWorldModelEngine:
                 eff_horizon,
                 ctypes.c_float(eff_gamma),
                 ctypes.byref(pflag),
-                out_z_final.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                buf_z_final.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 traj_ptr,
-                out_rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                out_sigmas.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                out_dones.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                out_cum_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                buf_rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                buf_sigmas.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                buf_dones.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                buf_cum_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             )
             exec_ms = (time.perf_counter() - t_exec0) * 1000.0
             vram_mb = round(self.vram_bytes() / 1048576.0, 2)
@@ -527,6 +544,13 @@ class AwzealWorldModelEngine:
 
             if self.on_demand and self.release_after_rollout:
                 self._lib.awzeal_wm_unload(self._ctx)
+
+            out_z_final = buf_z_final.copy()
+            out_z_traj = buf_z_traj.copy() if buf_z_traj is not None else None
+            out_rewards = buf_rewards.copy()
+            out_sigmas = buf_sigmas.copy()
+            out_dones = buf_dones.copy()
+            out_cum_reward = buf_cum_reward.copy()
 
         result: dict[str, Any] = {
             "z_final": out_z_final,

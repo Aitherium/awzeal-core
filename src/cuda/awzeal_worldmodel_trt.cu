@@ -147,6 +147,33 @@ struct WmTrtCtx {
     float  *d_dones;        /* [max_batch, max_horizon] */
     float  *d_cum_reward;   /* [max_batch] */
     float  *d_alive;        /* [max_batch] */
+
+    /* Persistent pinned host staging buffers (allocated on load, freed on unload) */
+    float  *h_z_init;       /* [max_batch, latent_dim] */
+    float  *h_actions;      /* [max_batch, max_horizon, action_dim] */
+    float  *h_z_final;      /* [max_batch, latent_dim] */
+    float  *h_z_traj;       /* lazy [max_batch, max_horizon, latent_dim] */
+    float  *h_rewards;      /* [max_batch, max_horizon] */
+    float  *h_sigmas;       /* [max_batch, max_horizon] */
+    float  *h_dones;        /* [max_batch, max_horizon] */
+    float  *h_cum_reward;   /* [max_batch] */
+
+    /* Cached transition input shape & tensor bindings */
+    int     last_batch_size;
+    int     last_in_dim;
+    int     tr_addrs_bound;
+
+    /* Cached CUDA Graphs (keyed by batch, horizon, has_cum, gamma) */
+    struct GraphEntry {
+        cudaGraphExec_t exec;
+        int             batch;
+        int             horizon;
+        int             has_cum;
+        uint32_t        gamma_bits;
+    };
+    GraphEntry graph_cache[8];
+    int        graph_cache_next;
+    int        graph_failed;
 };
 
 /* ============================================================================
@@ -376,6 +403,32 @@ static void wm_free_gpu(WmTrtCtx *ctx) {
     if (ctx->d_cum_reward)  { cudaFree(ctx->d_cum_reward);  ctx->d_cum_reward = nullptr; }
     if (ctx->d_alive)       { cudaFree(ctx->d_alive);       ctx->d_alive = nullptr; }
 
+    if (ctx->h_z_init)      { cudaFreeHost(ctx->h_z_init);      ctx->h_z_init = nullptr; }
+    if (ctx->h_actions)     { cudaFreeHost(ctx->h_actions);     ctx->h_actions = nullptr; }
+    if (ctx->h_z_final)     { cudaFreeHost(ctx->h_z_final);     ctx->h_z_final = nullptr; }
+    if (ctx->h_z_traj)      { cudaFreeHost(ctx->h_z_traj);      ctx->h_z_traj = nullptr; }
+    if (ctx->h_rewards)     { cudaFreeHost(ctx->h_rewards);     ctx->h_rewards = nullptr; }
+    if (ctx->h_sigmas)      { cudaFreeHost(ctx->h_sigmas);      ctx->h_sigmas = nullptr; }
+    if (ctx->h_dones)       { cudaFreeHost(ctx->h_dones);       ctx->h_dones = nullptr; }
+    if (ctx->h_cum_reward)  { cudaFreeHost(ctx->h_cum_reward);  ctx->h_cum_reward = nullptr; }
+
+    for (int gi = 0; gi < 8; gi++) {
+        if (ctx->graph_cache[gi].exec) {
+            cudaGraphExecDestroy(ctx->graph_cache[gi].exec);
+            ctx->graph_cache[gi].exec = nullptr;
+        }
+        ctx->graph_cache[gi].batch = 0;
+        ctx->graph_cache[gi].horizon = 0;
+        ctx->graph_cache[gi].has_cum = 0;
+        ctx->graph_cache[gi].gamma_bits = 0;
+    }
+    ctx->graph_cache_next = 0;
+    ctx->graph_failed = 0;
+
+    ctx->last_batch_size = 0;
+    ctx->last_in_dim = 0;
+    ctx->tr_addrs_bound = 0;
+
     delete ctx->tr_ctx;     ctx->tr_ctx = nullptr;
     delete ctx->tr_engine;  ctx->tr_engine = nullptr;
     delete ctx->enc_ctx;    ctx->enc_ctx = nullptr;
@@ -398,8 +451,12 @@ static int wm_load_gpu(WmTrtCtx *ctx) {
     size_t free_before = 0, total_mem = 0;
     cudaMemGetInfo(&free_before, &total_mem);
 
-    if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
-        return -3;
+    int least_prio = 0, greatest_prio = 0;
+    cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+    if (cudaStreamCreateWithPriority(&ctx->stream, cudaStreamNonBlocking, greatest_prio) != cudaSuccess) {
+        if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
+            return -3;
+        }
     }
 
     ctx->runtime = nvinfer1::createInferRuntime(g_wm_trt_logger);
@@ -495,6 +552,21 @@ static int wm_load_gpu(WmTrtCtx *ctx) {
     size_t est = (ctx->enc_engine ? (size_t)ctx->enc_engine->getDeviceMemorySizeV2() + (size_t)ctx->hdr.encoder_size : 0u)
                + (size_t)ctx->tr_engine->getDeviceMemorySizeV2() + (size_t)ctx->hdr.transition_size;
     ctx->engine_vram_bytes = (delta > ctx->scratch_vram_bytes) ? (delta - ctx->scratch_vram_bytes) : est;
+
+    if (cudaHostAlloc(&ctx->h_z_init, bd_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_actions, bha_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_z_final, bd_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_rewards, bh_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_sigmas, bh_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_dones, bh_f32, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&ctx->h_cum_reward, b_f32, cudaHostAllocDefault) != cudaSuccess) {
+        wm_free_gpu(ctx);
+        return -13;
+    }
+    ctx->last_batch_size = 0;
+    ctx->last_in_dim = 0;
+    ctx->tr_addrs_bound = 0;
+
     ctx->loaded = 1;
     return 0;
 }
@@ -659,7 +731,10 @@ extern "C" int awzeal_wm_rollout(
     if (wm_check_preempt(preempt_flag)) {
         return AWZEAL_WM_ERR_PREEMPTED;
     }
-    if (cudaSetDevice(ctx->device_id) != cudaSuccess) return -4;
+    int cur_dev = -1;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != ctx->device_id) {
+        if (cudaSetDevice(ctx->device_id) != cudaSuccess) return -4;
+    }
 
     float eff_gamma = (gamma > 0.0f && gamma <= 1.0f)
                           ? gamma
@@ -674,30 +749,196 @@ extern "C" int awzeal_wm_rollout(
     size_t bh_bytes  = (size_t)batch_size * (size_t)horizon * sizeof(float);
     size_t bhd_bytes = (size_t)batch_size * (size_t)horizon * (size_t)D * sizeof(float);
 
-    if (cudaMemcpyAsync(ctx->d_z_a, z_init, bd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-        cudaMemcpyAsync(ctx->d_actions, actions, bha_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-        return -5;
+    if (out_z_traj && !ctx->h_z_traj) {
+        size_t max_bhd = (size_t)B_max * (size_t)H_max * (size_t)D * sizeof(float);
+        if (cudaHostAlloc(&ctx->h_z_traj, max_bhd, cudaHostAllocDefault) != cudaSuccess) {
+            return -9;
+        }
+    }
+
+    memcpy(ctx->h_z_init, z_init, bd_bytes);
+    memcpy(ctx->h_actions, actions, bha_bytes);
+
+    int in_dim = D + A;
+    int shape_changed = (ctx->last_batch_size != batch_size || ctx->last_in_dim != in_dim) ? 1 : 0;
+    int has_cum = (out_cum_reward != nullptr) ? 1 : 0;
+    uint32_t gamma_bits = 0;
+    memcpy(&gamma_bits, &eff_gamma, sizeof(uint32_t));
+
+    cudaGraphExec_t cached_exec = nullptr;
+    if (!out_z_traj) {
+        for (int gi = 0; gi < 8; gi++) {
+            if (ctx->graph_cache[gi].exec &&
+                ctx->graph_cache[gi].batch == batch_size &&
+                ctx->graph_cache[gi].horizon == horizon &&
+                ctx->graph_cache[gi].has_cum == has_cum &&
+                ctx->graph_cache[gi].gamma_bits == gamma_bits) {
+                cached_exec = ctx->graph_cache[gi].exec;
+                break;
+            }
+        }
+    }
+
+    if (cached_exec) {
+        if (cudaGraphLaunch(cached_exec, ctx->stream) != cudaSuccess ||
+            cudaStreamSynchronize(ctx->stream) != cudaSuccess ||
+            cudaGetLastError() != cudaSuccess) {
+            return -11;
+        }
+        memcpy(out_z_final, ctx->h_z_final, bd_bytes);
+        memcpy(out_rewards, ctx->h_rewards, bh_bytes);
+        memcpy(out_sigmas, ctx->h_sigmas, bh_bytes);
+        memcpy(out_dones, ctx->h_dones, bh_bytes);
+        if (out_cum_reward) {
+            memcpy(out_cum_reward, ctx->h_cum_reward, (size_t)batch_size * sizeof(float));
+        }
+        if (wm_check_preempt(preempt_flag)) {
+            return AWZEAL_WM_ERR_PREEMPTED;
+        }
+        return 0;
+    }
+
+    if (shape_changed) {
+        nvinfer1::Dims in_dims{2, {(int64_t)batch_size, (int64_t)in_dim}};
+        if (!wm_maybe_set_shape(ctx->tr_engine, ctx->tr_ctx, ctx->tr_in_name, in_dims)) {
+            return -6;
+        }
+        ctx->last_batch_size = batch_size;
+        ctx->last_in_dim = in_dim;
+    }
+
+    if (!ctx->tr_addrs_bound) {
+        void *tr_in_ptr  = ctx->tr_is_fp16     ? (void *)ctx->d_za_f16      : (void *)ctx->d_za;
+        void *tr_out_ptr = ctx->tr_out_is_fp16 ? (void *)ctx->d_raw_out_f16 : (void *)ctx->d_raw_out;
+        ctx->tr_ctx->setTensorAddress(ctx->tr_in_name, tr_in_ptr);
+        ctx->tr_ctx->setTensorAddress(ctx->tr_out_name, tr_out_ptr);
+        ctx->tr_addrs_bound = 1;
     }
 
     int b_blocks = (batch_size + 255) / 256;
-    k_wm_init_rollout<<<b_blocks, 256, 0, ctx->stream>>>(
-        ctx->d_cum_reward, ctx->d_alive, batch_size
-    );
-
-    int in_dim = D + A;
-    nvinfer1::Dims in_dims{2, {(int64_t)batch_size, (int64_t)in_dim}};
-    if (!wm_maybe_set_shape(ctx->tr_engine, ctx->tr_ctx, ctx->tr_in_name, in_dims)) {
-        return -6;
-    }
-
-    void *tr_in_ptr  = ctx->tr_is_fp16     ? (void *)ctx->d_za_f16      : (void *)ctx->d_za;
-    void *tr_out_ptr = ctx->tr_out_is_fp16 ? (void *)ctx->d_raw_out_f16 : (void *)ctx->d_raw_out;
-    ctx->tr_ctx->setTensorAddress(ctx->tr_in_name, tr_in_ptr);
-    ctx->tr_ctx->setTensorAddress(ctx->tr_out_name, tr_out_ptr);
-
     int pack_threads = 256;
     int pack_blocks  = (int)(((size_t)batch_size * (size_t)in_dim + 255u) / 256u);
     int unpack_threads = (D <= 64) ? 64 : ((D <= 128) ? 128 : 256);
+
+    /* If shape was already initialized by a prior uncaptured run and no trajectory requested, capture & launch in 1 graph */
+    if (!shape_changed && !out_z_traj && !ctx->graph_failed) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            bool cap_ok = true;
+            if (cudaMemcpyAsync(ctx->d_z_a, ctx->h_z_init, bd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+                cudaMemcpyAsync(ctx->d_actions, ctx->h_actions, bha_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                cap_ok = false;
+            }
+            if (cap_ok) {
+                k_wm_init_rollout<<<b_blocks, 256, 0, ctx->stream>>>(
+                    ctx->d_cum_reward, ctx->d_alive, batch_size
+                );
+                float *g_cur  = ctx->d_z_a;
+                float *g_next = ctx->d_z_b;
+                float  g_disc = 1.0f;
+                for (int step = 0; step < horizon; step++) {
+                    k_wm_pack_za<<<pack_blocks, pack_threads, 0, ctx->stream>>>(
+                        g_cur,
+                        ctx->d_actions,
+                        ctx->d_za,
+                        ctx->tr_is_fp16 ? ctx->d_za_f16 : nullptr,
+                        batch_size,
+                        horizon,
+                        step,
+                        D,
+                        A
+                    );
+                    if (!ctx->tr_ctx->enqueueV3(ctx->stream)) {
+                        cap_ok = false;
+                        break;
+                    }
+                    k_wm_unpack_step<<<batch_size, unpack_threads, 0, ctx->stream>>>(
+                        ctx->tr_out_is_fp16 ? nullptr : ctx->d_raw_out,
+                        ctx->tr_out_is_fp16 ? ctx->d_raw_out_f16 : nullptr,
+                        g_cur,
+                        g_next,
+                        nullptr,
+                        ctx->d_rewards,
+                        ctx->d_sigmas,
+                        ctx->d_dones,
+                        ctx->d_cum_reward,
+                        ctx->d_alive,
+                        batch_size,
+                        horizon,
+                        step,
+                        D,
+                        residual_z,
+                        g_disc,
+                        sigma_min,
+                        sigma_max,
+                        latent_clip
+                    );
+                    float *tmp = g_cur;
+                    g_cur  = g_next;
+                    g_next = tmp;
+                    g_disc *= eff_gamma;
+                }
+                if (cap_ok) {
+                    if (cudaMemcpyAsync(ctx->h_z_final, g_cur, bd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                        cudaMemcpyAsync(ctx->h_rewards, ctx->d_rewards, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                        cudaMemcpyAsync(ctx->h_sigmas, ctx->d_sigmas, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                        cudaMemcpyAsync(ctx->h_dones, ctx->d_dones, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+                        cap_ok = false;
+                    }
+                    if (cap_ok && out_cum_reward) {
+                        if (cudaMemcpyAsync(ctx->h_cum_reward, ctx->d_cum_reward, (size_t)batch_size * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+                            cap_ok = false;
+                        }
+                    }
+                }
+            }
+            cudaGraphExec_t new_exec = nullptr;
+            if (cudaStreamEndCapture(ctx->stream, &graph) == cudaSuccess && graph != nullptr) {
+                if (cap_ok && cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                    int slot = ctx->graph_cache_next % 8;
+                    ctx->graph_cache_next++;
+                    if (ctx->graph_cache[slot].exec) {
+                        cudaGraphExecDestroy(ctx->graph_cache[slot].exec);
+                    }
+                    ctx->graph_cache[slot].exec = new_exec;
+                    ctx->graph_cache[slot].batch = batch_size;
+                    ctx->graph_cache[slot].horizon = horizon;
+                    ctx->graph_cache[slot].has_cum = has_cum;
+                    ctx->graph_cache[slot].gamma_bits = gamma_bits;
+                    cudaGraphDestroy(graph);
+                    if (cudaGraphLaunch(new_exec, ctx->stream) != cudaSuccess ||
+                        cudaStreamSynchronize(ctx->stream) != cudaSuccess ||
+                        cudaGetLastError() != cudaSuccess) {
+                        return -11;
+                    }
+                    memcpy(out_z_final, ctx->h_z_final, bd_bytes);
+                    memcpy(out_rewards, ctx->h_rewards, bh_bytes);
+                    memcpy(out_sigmas, ctx->h_sigmas, bh_bytes);
+                    memcpy(out_dones, ctx->h_dones, bh_bytes);
+                    if (out_cum_reward) {
+                        memcpy(out_cum_reward, ctx->h_cum_reward, (size_t)batch_size * sizeof(float));
+                    }
+                    if (wm_check_preempt(preempt_flag)) {
+                        return AWZEAL_WM_ERR_PREEMPTED;
+                    }
+                    return 0;
+                }
+                cudaGraphDestroy(graph);
+            }
+            ctx->graph_failed = 1;
+        } else {
+            ctx->graph_failed = 1;
+        }
+    }
+
+    if (cudaMemcpyAsync(ctx->d_z_a, ctx->h_z_init, bd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+        cudaMemcpyAsync(ctx->d_actions, ctx->h_actions, bha_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+        return -5;
+    }
+
+    k_wm_init_rollout<<<b_blocks, 256, 0, ctx->stream>>>(
+        ctx->d_cum_reward, ctx->d_alive, batch_size
+    );
 
     float *d_z_cur  = ctx->d_z_a;
     float *d_z_next = ctx->d_z_b;
@@ -757,20 +998,20 @@ extern "C" int awzeal_wm_rollout(
         discount *= eff_gamma;
     }
 
-    /* D2H async copies */
-    if (cudaMemcpyAsync(out_z_final, d_z_cur, bd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-        cudaMemcpyAsync(out_rewards, ctx->d_rewards, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-        cudaMemcpyAsync(out_sigmas, ctx->d_sigmas, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-        cudaMemcpyAsync(out_dones, ctx->d_dones, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+    /* D2H async copies via pinned host staging */
+    if (cudaMemcpyAsync(ctx->h_z_final, d_z_cur, bd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+        cudaMemcpyAsync(ctx->h_rewards, ctx->d_rewards, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+        cudaMemcpyAsync(ctx->h_sigmas, ctx->d_sigmas, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+        cudaMemcpyAsync(ctx->h_dones, ctx->d_dones, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
         return -8;
     }
     if (out_z_traj) {
-        if (cudaMemcpyAsync(out_z_traj, ctx->d_z_traj, bhd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+        if (cudaMemcpyAsync(ctx->h_z_traj, ctx->d_z_traj, bhd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
             return -9;
         }
     }
     if (out_cum_reward) {
-        if (cudaMemcpyAsync(out_cum_reward, ctx->d_cum_reward, (size_t)batch_size * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+        if (cudaMemcpyAsync(ctx->h_cum_reward, ctx->d_cum_reward, (size_t)batch_size * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
             return -10;
         }
     }
@@ -778,6 +1019,77 @@ extern "C" int awzeal_wm_rollout(
     if (cudaStreamSynchronize(ctx->stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         return -11;
     }
+    memcpy(out_z_final, ctx->h_z_final, bd_bytes);
+    memcpy(out_rewards, ctx->h_rewards, bh_bytes);
+    memcpy(out_sigmas, ctx->h_sigmas, bh_bytes);
+    memcpy(out_dones, ctx->h_dones, bh_bytes);
+    if (out_z_traj) {
+        memcpy(out_z_traj, ctx->h_z_traj, bhd_bytes);
+    }
+    if (out_cum_reward) {
+        memcpy(out_cum_reward, ctx->h_cum_reward, (size_t)batch_size * sizeof(float));
+    }
+
+    /* Pre-capture H=1 graph right after first uncaptured shape run so next H=1 call launches cleanly */
+    if (shape_changed && horizon == 1 && !out_z_traj && !ctx->graph_failed) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            bool cap_ok = true;
+            if (cudaMemcpyAsync(ctx->d_z_a, ctx->h_z_init, bd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+                cudaMemcpyAsync(ctx->d_actions, ctx->h_actions, bha_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                cap_ok = false;
+            }
+            if (cap_ok) {
+                k_wm_init_rollout<<<b_blocks, 256, 0, ctx->stream>>>(ctx->d_cum_reward, ctx->d_alive, batch_size);
+                k_wm_pack_za<<<pack_blocks, pack_threads, 0, ctx->stream>>>(
+                    ctx->d_z_a, ctx->d_actions, ctx->d_za, ctx->tr_is_fp16 ? ctx->d_za_f16 : nullptr,
+                    batch_size, 1, 0, D, A);
+                if (!ctx->tr_ctx->enqueueV3(ctx->stream)) cap_ok = false;
+            }
+            if (cap_ok) {
+                k_wm_unpack_step<<<batch_size, unpack_threads, 0, ctx->stream>>>(
+                    ctx->tr_out_is_fp16 ? nullptr : ctx->d_raw_out,
+                    ctx->tr_out_is_fp16 ? ctx->d_raw_out_f16 : nullptr,
+                    ctx->d_z_a, ctx->d_z_b, nullptr,
+                    ctx->d_rewards, ctx->d_sigmas, ctx->d_dones, ctx->d_cum_reward, ctx->d_alive,
+                    batch_size, 1, 0, D, residual_z, 1.0f, sigma_min, sigma_max, latent_clip);
+                if (cudaMemcpyAsync(ctx->h_z_final, ctx->d_z_b, bd_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                    cudaMemcpyAsync(ctx->h_rewards, ctx->d_rewards, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                    cudaMemcpyAsync(ctx->h_sigmas, ctx->d_sigmas, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+                    cudaMemcpyAsync(ctx->h_dones, ctx->d_dones, bh_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+                    cap_ok = false;
+                }
+                if (cap_ok && out_cum_reward) {
+                    if (cudaMemcpyAsync(ctx->h_cum_reward, ctx->d_cum_reward, (size_t)batch_size * sizeof(float), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess) {
+                        cap_ok = false;
+                    }
+                }
+            }
+            cudaGraphExec_t new_exec = nullptr;
+            if (cudaStreamEndCapture(ctx->stream, &graph) == cudaSuccess && graph != nullptr) {
+                if (cap_ok && cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                    cudaGraphUpload(new_exec, ctx->stream);
+                    cudaGraphLaunch(new_exec, ctx->stream);
+                    cudaStreamSynchronize(ctx->stream);
+                    int slot = ctx->graph_cache_next % 8;
+                    ctx->graph_cache_next++;
+                    ctx->graph_cache[slot].exec = new_exec;
+                    ctx->graph_cache[slot].batch = batch_size;
+                    ctx->graph_cache[slot].horizon = 1;
+                    ctx->graph_cache[slot].has_cum = has_cum;
+                    ctx->graph_cache[slot].gamma_bits = gamma_bits;
+                } else {
+                    ctx->graph_failed = 1;
+                }
+                cudaGraphDestroy(graph);
+            } else {
+                ctx->graph_failed = 1;
+            }
+        } else {
+            ctx->graph_failed = 1;
+        }
+    }
+
     if (wm_check_preempt(preempt_flag)) {
         return AWZEAL_WM_ERR_PREEMPTED;
     }

@@ -227,6 +227,26 @@ pub struct Cli {
     /// NVML poll interval in seconds
     #[arg(long = "nvml-interval-s", hide = true, default_value_t = 3.0)]
     pub nvml_interval_s: f64,
+
+    /// Optional AWWM v1 TensorRT world-model .plan bundle (embedded native Plane 1 world model)
+    #[arg(long = "wm-plan", env = "AWZEAL_WM_PLAN", default_value = "")]
+    pub wm_plan: String,
+
+    /// Path to libawzeal_worldmodel.so shared library
+    #[arg(long = "wm-lib", env = "AWZEAL_WM_LIB", default_value = "/opt/awzeal/out-bonsai/libawzeal_worldmodel.so")]
+    pub wm_lib: String,
+
+    /// Optional directory containing TensorRT shared libraries (libnvinfer.so.10)
+    #[arg(long = "wm-trt-lib-dir", env = "AWZEAL_TRT_LIB_DIR", default_value = "/opt/awzeal/trtlibs/tensorrt_libs")]
+    pub wm_trt_lib_dir: String,
+
+    /// CUDA device index for embedded world model
+    #[arg(long = "wm-device", env = "AWZEAL_WM_DEVICE", default_value_t = 0)]
+    pub wm_device: i32,
+
+    /// Release world-model VRAM immediately after each rollout (0 MiB idle VRAM)
+    #[arg(long = "wm-on-demand", env = "AWZEAL_WM_ON_DEMAND", default_value_t = false)]
+    pub wm_on_demand: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +411,26 @@ mod tests {
         assert_eq!(cli.resolved_kv_quant(), KvQuant::K16v3);
         assert_eq!(cli.n_slots, 6);
         assert_eq!(cli.interactive_slots, 2);
+    }
+
+    #[test]
+    fn cli_accepts_worldmodel_flags() {
+        let cli = Cli::try_parse_from([
+            "awzeal-d",
+            "--mock-engine",
+            "--wm-plan",
+            "/opt/awzeal/out-bonsai/wm-jepa-sm120.plan",
+            "--wm-lib",
+            "/opt/awzeal/out-bonsai/libawzeal_worldmodel.so",
+            "--wm-device",
+            "0",
+            "--wm-on-demand",
+        ])
+        .expect("--wm-* args must parse");
+        assert_eq!(cli.wm_plan, "/opt/awzeal/out-bonsai/wm-jepa-sm120.plan");
+        assert_eq!(cli.wm_lib, "/opt/awzeal/out-bonsai/libawzeal_worldmodel.so");
+        assert_eq!(cli.wm_device, 0);
+        assert!(cli.wm_on_demand);
     }
 
     #[test]
