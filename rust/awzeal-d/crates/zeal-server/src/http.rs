@@ -8,6 +8,10 @@ use crate::backend::{
     MOE_TOPK_DEFAULT, MOE_TOPK_MAX, MOE_TOPK_MIN, MoeRoutingConfig, SamplingParams,
     message_contains_vision_input,
 };
+use crate::ephemeral_recall::{
+    EphemeralRecallSummary, SurprisalSpan, build_prompt_with_ephemeral_recall,
+    extract_surprisal_spans, parse_recall_context,
+};
 use crate::nvml::NvmlReader;
 use crate::priority::parse_request_priority;
 use crate::scheduler::{ContinuousBatchScheduler, DoneStats, StreamEvent, SubmitParams};
@@ -891,9 +895,33 @@ async fn handle_chat_completions(
             );
         }
     };
+    let recall_items = match parse_recall_context(body.get("recall_context")) {
+        Ok(items) => items,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
+    let capture_surprisal = body
+        .get("capture_surprisal")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            headers
+                .get("x-awzeal-capture-surprisal")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_bool_str)
+        })
+        .unwrap_or(false);
+    let surprisal_threshold = body
+        .get("surprisal_threshold_nats")
+        .and_then(Value::as_f64)
+        .map(|f| f as f32);
 
-    // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing)
-    let (prompt_ids, vision_data) = if has_vision {
+    // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing
+    // and Prefix-KV-safe ephemeral recall injection).
+    let (prompt_ids, vision_data, pkv_max_snap_pos, recall_summary) = if has_vision {
         let mut vcfg = crate::vision::VisionConfig::default();
         if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
             vcfg.patch = dims.patch;
@@ -924,7 +952,7 @@ async fn handle_chat_completions(
             state.scheduler.engine_info.max_ctx,
             &vcfg,
         ) {
-            Ok((ids, vd)) => (ids, Some(vd)),
+            Ok((ids, vd)) => (ids, Some(vd), None, EphemeralRecallSummary::default()),
             Err(msg) => {
                 return json_response(
                     StatusCode::BAD_REQUEST,
@@ -933,20 +961,30 @@ async fn handle_chat_completions(
             }
         }
     } else {
-        let prompt_text = match state.scheduler.tokenizer.format_chat_messages(
+        match build_prompt_with_ephemeral_recall(
+            state.scheduler.tokenizer.as_ref(),
             messages,
             enable_thinking,
             tools_opt.as_deref(),
+            &recall_items,
         ) {
-            Ok(p) => p,
+            Ok((ids, cap, sum)) => (ids, None, cap, sum),
             Err(msg) => {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
                 );
             }
-        };
-        (state.scheduler.tokenizer.encode(&prompt_text), None)
+        }
+    };
+    let surprisal_spans: Vec<SurprisalSpan> = if capture_surprisal {
+        extract_surprisal_spans(
+            state.scheduler.tokenizer.as_ref(),
+            messages,
+            surprisal_threshold,
+        )
+    } else {
+        Vec::new()
     };
 
     let cid = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
@@ -974,6 +1012,7 @@ async fn handle_chat_completions(
         moe_routing,
         enable_thinking,
         loop_steer_enabled,
+        pkv_max_snap_pos,
     });
 
     if !stream_flag {
@@ -1055,6 +1094,8 @@ async fn handle_chat_completions(
                     "predicted_per_second": stats.decode_tps,
                 },
                 "awzeal_loop_steer": stats.loop_steer,
+                "awzeal_ephemeral_recall": recall_summary,
+                "awzeal_surprisal_spans": surprisal_spans,
             }),
         );
         if let Ok(hv) = http::HeaderValue::from_str(&stats.loop_steer.steers.to_string()) {
@@ -1074,6 +1115,8 @@ async fn handle_chat_completions(
         model_id: String,
         tool_idx: usize,
         queued_frames: std::collections::VecDeque<Bytes>,
+        recall_summary: EphemeralRecallSummary,
+        surprisal_spans: Vec<SurprisalSpan>,
         done: bool,
     }
 
@@ -1086,6 +1129,8 @@ async fn handle_chat_completions(
         model_id,
         tool_idx: 0,
         queued_frames: std::collections::VecDeque::new(),
+        recall_summary,
+        surprisal_spans,
         done: false,
     };
 
@@ -1149,6 +1194,8 @@ async fn handle_chat_completions(
                             "predicted_per_second": stats.decode_tps,
                         },
                         "awzeal_loop_steer": stats.loop_steer,
+                        "awzeal_ephemeral_recall": st.recall_summary,
+                        "awzeal_surprisal_spans": st.surprisal_spans,
                     });
                     st.queued_frames.push_back(sse_data_frame(&final_chunk));
                     st.queued_frames

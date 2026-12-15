@@ -90,6 +90,7 @@ pub struct SubmitParams {
     pub moe_routing: MoeRoutingConfig,
     pub enable_thinking: bool,
     pub loop_steer_enabled: bool,
+    pub pkv_max_snap_pos: Option<usize>,
 }
 
 pub struct RequestHandle {
@@ -586,10 +587,12 @@ impl ContinuousBatchScheduler {
         if prompt_ids.is_empty() {
             prompt_ids.push(self.engine_info.eos_id);
         }
+        let mut pkv_max_snap_pos = params.pkv_max_snap_pos;
         let max_prompt = max_ctx.saturating_sub(8).max(1);
         if prompt_ids.len() > max_prompt {
             let drop_n = prompt_ids.len() - max_prompt;
             prompt_ids.drain(..drop_n);
+            pkv_max_snap_pos = pkv_max_snap_pos.map(|p| p.saturating_sub(drop_n));
         }
         let max_new = params
             .max_new_tokens
@@ -653,7 +656,10 @@ impl ContinuousBatchScheduler {
                 decode_steps: 0,
                 finish_reason: "length".to_string(),
                 reclaimed: 0,
-                pkv: PrefixKvReqState::default(),
+                pkv: PrefixKvReqState {
+                    max_snap_len: pkv_max_snap_pos,
+                    ..PrefixKvReqState::default()
+                },
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
                 vision: params.vision,

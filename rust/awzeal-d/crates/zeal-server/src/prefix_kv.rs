@@ -81,6 +81,9 @@ pub struct PrefixKvReqState {
     pub snaps: BTreeSet<usize>,
     pub wait_leader: Option<(u64, usize)>, // (leader_seq_no, shared_boundary_pos)
     pub cached_tokens: usize,
+    /// Optional upper bound on snapshot positions (set when `recall_context` is active so
+    /// turn-local ephemeral recall tokens never pollute the shared Prefix-KV radix tree).
+    pub max_snap_len: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -217,7 +220,8 @@ impl PrefixKvPolicy {
         if n <= self.min_tokens {
             return (0, None);
         }
-        let own = Self::last_boundary(n);
+        let snap_cap = state.max_snap_len.unwrap_or(n).min(n);
+        let own = Self::last_boundary(snap_cap);
         if own >= self.min_tokens {
             state.snaps.insert(own);
         }
