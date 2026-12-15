@@ -1232,6 +1232,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     prefill_pos: r.prefill_pos,
                     prompt_ids: &r.prompt_ids,
                     pkv_wait: r.pkv.wait_leader,
+                    max_snap_len: r.pkv.max_snap_len,
                 })
                 .collect();
 
@@ -1256,7 +1257,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
             }
             if let Some((lead_seq, pb)) = add_leader_snap {
                 if let Some(lead) = self.prefilling.iter_mut().find(|r| r.seq_no == lead_seq) {
-                    lead.pkv.snaps.insert(pb);
+                    if !matches!(lead.pkv.max_snap_len, Some(cap) if pb > cap) {
+                        lead.pkv.snaps.insert(pb);
+                    }
                 }
             }
 
@@ -1325,6 +1328,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 prefill_pos: r.prefill_pos,
                 prompt_ids: &r.prompt_ids,
                 pkv_wait: r.pkv.wait_leader,
+                max_snap_len: r.pkv.max_snap_len,
             })
             .collect();
         let boosted_leaders = PrefixKvPolicy::leaders_of_waiting_interactive(&views);
@@ -1992,5 +1996,129 @@ impl<B: InferenceBackend> SchedRunner<B> {
             self.finish_req(r, Some("cancelled"));
         }
         self.publish_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{MockBackend, MockTokenizer};
+    use crate::config::KvQuant;
+
+    fn test_scheduler(prefill_chunk: usize, prefill_delay_ms: u64) -> Arc<ContinuousBatchScheduler> {
+        let backend = MockBackend::new(4, 16384, 512, KvQuant::Tq2, 1, prefill_delay_ms, true);
+        let tok = Arc::new(MockTokenizer::default());
+        let cfg = SchedulerConfig {
+            model_id: "test-pkv".to_string(),
+            extra_aliases: Vec::new(),
+            prefill_chunk,
+            prefill_chunk_busy: prefill_chunk,
+            interactive_slots: 1,
+            bg_prefill_share: 0.5,
+            bg_prefill_share_interactive: 0.2,
+            prefill_aging_tps: 64.0,
+            spec: SpecConfig {
+                enabled: false,
+                drafter: "sam".to_string(),
+                k: 4,
+                min_ngram: 2,
+                max_ngram: 4,
+                max_batch: 1,
+                idioms: false,
+            },
+            pkv: PkvConfig {
+                enabled: true,
+                max_entries: 8,
+                min_tokens: 128,
+            },
+            loop_steer: LoopSteerConfig::default(),
+        };
+        ContinuousBatchScheduler::spawn(backend, tok, cfg)
+    }
+
+    fn make_params(prompt_ids: Vec<i32>, pkv_max_snap_pos: Option<usize>) -> SubmitParams {
+        SubmitParams {
+            prompt_ids,
+            max_new_tokens: 2,
+            sampling: SamplingParams::default(),
+            stop_strs: Vec::new(),
+            priority: PrioritySpec::default(),
+            vision: None,
+            lora_scales: Vec::new(),
+            moe_routing: MoeRoutingConfig::default(),
+            enable_thinking: false,
+            loop_steer_enabled: false,
+            pkv_max_snap_pos,
+        }
+    }
+
+    async fn wait_done(mut handle: RequestHandle) -> DoneStats {
+        while let Some(ev) = handle.rx.recv().await {
+            match ev {
+                StreamEvent::Done(done) => return done,
+                StreamEvent::Error(err) => panic!("unexpected scheduler error: {err}"),
+                StreamEvent::Delta(_) => {}
+            }
+        }
+        panic!("request stream closed before Done");
+    }
+
+    #[tokio::test]
+    async fn scheduler_concurrent_ephemeral_recall_clamps_leader_snap() {
+        // Case 1: 128-token clean conversation prefix + 96 identical ephemeral recall tokens
+        // (lcp_len == 224). Unclamped in-flight dedupe would insert pb = 192 (recall pollution);
+        // clamped dedupe MUST cap snapshots at 128 and NEVER cache recall tokens.
+        let sched = test_scheduler(64, 30);
+
+        let mut lead_prompt: Vec<i32> = (0..128).collect();
+        lead_prompt.extend(10_000..10_096);
+        lead_prompt.extend(20_000..20_026);
+
+        let mut foll_prompt: Vec<i32> = (0..128).collect();
+        foll_prompt.extend(10_000..10_096);
+        foll_prompt.extend(30_000..30_026);
+
+        let h_lead = sched.submit(make_params(lead_prompt.clone(), Some(128)));
+        let h_foll = sched.submit(make_params(foll_prompt.clone(), Some(128)));
+
+        let (done_lead, done_foll) = tokio::join!(wait_done(h_lead), wait_done(h_foll));
+        assert_eq!(done_lead.cached_tokens, 0);
+        assert_eq!(done_foll.cached_tokens, 128);
+        assert_eq!(sched.snapshot().prefix_kv["policy_inserts"], json!(1));
+
+        // Probe sharing the full 224 tokens (clean + recall) MUST hit only 128, NEVER 192.
+        let mut probe_prompt: Vec<i32> = (0..128).collect();
+        probe_prompt.extend(10_000..10_096);
+        probe_prompt.extend(40_000..40_026);
+        let done_probe = wait_done(sched.submit(make_params(probe_prompt, None))).await;
+        assert_eq!(done_probe.cached_tokens, 128);
+        sched.shutdown();
+
+        // Case 2: 96-token clean prefix (< min_tokens 128) + 128 identical recall tokens
+        // (lcp_len == 224). Neither leader nor follower may insert any snapshot into Prefix-KV.
+        let sched2 = test_scheduler(64, 30);
+        let mut short_lead: Vec<i32> = (1000..1096).collect();
+        short_lead.extend(10_000..10_128);
+        short_lead.extend(20_000..20_026);
+
+        let mut short_foll: Vec<i32> = (1000..1096).collect();
+        short_foll.extend(10_000..10_128);
+        short_foll.extend(30_000..30_026);
+
+        let h1 = sched2.submit(make_params(short_lead, Some(96)));
+        let h2 = sched2.submit(make_params(short_foll, Some(96)));
+        let (d1, d2) = tokio::join!(wait_done(h1), wait_done(h2));
+        assert_eq!(d1.cached_tokens, 0);
+        assert_eq!(d2.cached_tokens, 0);
+
+        let mut short_probe: Vec<i32> = (1000..1096).collect();
+        short_probe.extend(10_000..10_128);
+        short_probe.extend(40_000..40_026);
+        let d_probe = wait_done(sched2.submit(make_params(short_probe, Some(96)))).await;
+        assert_eq!(d_probe.cached_tokens, 0);
+        let snap2 = sched2.snapshot();
+        assert_eq!(snap2.prefix_kv["policy_followers"], json!(0));
+        assert_eq!(snap2.prefix_kv["policy_inserts"], json!(0));
+        sched2.shutdown();
     }
 }

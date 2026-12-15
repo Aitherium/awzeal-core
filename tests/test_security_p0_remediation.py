@@ -521,3 +521,166 @@ def test_slots_reject_intra_dir_symlink_and_cleanup_temp_on_error(tmp_path, monk
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _open_fds_under(root: Path) -> dict[int, str] | None:
+    """Return open /proc/self/fd entries pointing inside root, or None if unsupported."""
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        return None
+    prefix = str(root.resolve())
+    found: dict[int, str] = {}
+    for name in os.listdir(fd_dir):
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target == prefix or target.startswith(prefix + os.sep):
+            found[int(name)] = target
+    return found
+
+
+def test_slots_restore_rejects_subdir_and_never_leaks_fd_on_error(tmp_path, monkeypatch):
+    slab_dir = tmp_path / "slabs"
+    world_dir = tmp_path / "world"
+    state_dir = tmp_path / "slot_fd_state"
+    slab_dir.mkdir()
+    world_dir.mkdir()
+
+    monkeypatch.delenv("AWZEAL_API_TOKEN", raising=False)
+    monkeypatch.delenv("AWZEAL_SLOTS_DIR", raising=False)
+    monkeypatch.setenv("AWZEAL_STATE_DIR", str(state_dir))
+
+    slot_dir = state_dir / "slots"
+    slot_dir.mkdir(parents=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(state_dir, 0o700)
+        os.chmod(slot_dir, 0o700)
+
+    subdir = slot_dir / "subdir_slot"
+    subdir.mkdir(mode=0o700)
+    good_file = slot_dir / "slot0.aqkv"
+    good_file.write_bytes(b"KVSTATE_DEMO_123")
+    if os.name != "nt":
+        os.chmod(good_file, 0o600)
+
+    proc_fd_dir = Path("/proc/self/fd")
+    has_proc_fd = proc_fd_dir.is_dir()
+    baseline_fd_count = len(os.listdir(proc_fd_dir)) if has_proc_fd else 0
+
+    eng = _StubEngine(slab_dir, world_dir)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.make_handler(eng))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 1. Restoring a subdirectory inside slot_dir returns HTTP 403 and leaks 0 open fds
+        pre_burst_fds = len(os.listdir(proc_fd_dir)) if has_proc_fd else 0
+        for _ in range(5):
+            st, body, _ = _http_call(
+                base,
+                "/slots/0?action=restore",
+                method="POST",
+                payload={"filename": "subdir_slot"},
+            )
+            assert st == 403
+            assert "non-regular" in str(body.get("error", ""))
+        if has_proc_fd:
+            assert _open_fds_under(slot_dir) == {}
+            assert len(os.listdir(proc_fd_dir)) <= pre_burst_fds
+
+        # 2. If os.fdopen raises, os.close(fd) MUST be called and 0 fds leak
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        def _fail_fdopen(fd: int, *args, **kwargs):
+            opened_fds.append(fd)
+            raise OSError("simulated fdopen failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "close", _spy_close)
+            mp.setattr(os, "fdopen", _fail_fdopen)
+            with pytest.raises((urllib.error.URLError, OSError)):
+                _http_call(
+                    base,
+                    "/slots/0?action=restore",
+                    method="POST",
+                    payload={"filename": "slot0.aqkv"},
+                )
+
+        assert len(opened_fds) == 1
+        assert opened_fds[0] in closed_fds
+        if has_proc_fd:
+            assert _open_fds_under(slot_dir) == {}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5)
+
+    if has_proc_fd:
+        assert _open_fds_under(slot_dir) == {}
+        assert len(os.listdir(proc_fd_dir)) <= baseline_fd_count
+
+
+def test_ontology_resolve_rejects_non_true_require_signature_variants(tmp_path, monkeypatch):
+    slab_dir = tmp_path / "slabs"
+    world_dir = tmp_path / "world"
+    slab_dir.mkdir()
+    world_dir.mkdir()
+    (slab_dir / "acme.ont.bin").write_bytes(b"slab-placeholder")
+
+    monkeypatch.delenv("AWZEAL_API_TOKEN", raising=False)
+    monkeypatch.setenv("AWZEAL_ONTOLOGY_SLAB_DIR", str(slab_dir))
+
+    eng = _StubEngine(slab_dir, world_dir)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.make_handler(eng))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Non-True values (including truthy strings/ints) MUST fail closed with 403
+        for bad_val in ("false", "0", 0, None, False, "", "no", 1, "true"):
+            st, _, _ = _http_call(
+                base,
+                "/v1/ontology/resolve",
+                method="POST",
+                payload={"tenant_id": "acme", "require_signature": bad_val},
+            )
+            assert st == 403, f"Expected 403 for require_signature={bad_val!r}, got {st}"
+        assert eng._embed_engine.calls == []
+
+        # Explicit boolean True succeeds with HTTP 200
+        st_true, body_true, _ = _http_call(
+            base,
+            "/v1/ontology/resolve",
+            method="POST",
+            payload={
+                "tenant_id": "acme",
+                "slab_path": "acme.ont.bin",
+                "require_signature": True,
+            },
+        )
+        assert st_true == 200 and body_true["tenant_id"] == "acme"
+
+        # Omitted require_signature key succeeds with HTTP 200
+        st_omit, body_omit, _ = _http_call(
+            base,
+            "/v1/ontology/resolve",
+            method="POST",
+            payload={"tenant_id": "acme", "slab_path": "acme.ont.bin"},
+        )
+        assert st_omit == 200 and body_omit["tenant_id"] == "acme"
+
+        assert len(eng._embed_engine.calls) == 2
+        for call in eng._embed_engine.calls:
+            assert call["require_signature"] is True
+            assert call["expected_pubkey_hex"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5)
