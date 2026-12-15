@@ -37,7 +37,6 @@ import secrets
 import select
 import socket
 import ssl
-import stat
 import sys
 import threading
 import time
@@ -4494,12 +4493,33 @@ _SLOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 def _is_loopback_host(host: str | None) -> bool:
     """Return True only if host resolves syntactically to a loopback address."""
     h = str(host or "").strip().lower().strip("[]")
-    if not h or h == "localhost":
+    if not h:
+        return False
+    if h == "localhost":
         return True
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def _ensure_private_dir_mode(target_dir: Path) -> None:
+    """Tighten target_dir to 0700 on POSIX; fail closed if group/world-writable and non-sticky."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError as exc:
+        st_mode = os.stat(target_dir).st_mode
+        if (st_mode & 0o022) != 0 and (st_mode & 0o1000) == 0:
+            raise PermissionError(
+                f"Refusing insecure directory permissions ({oct(st_mode & 0o777)}) "
+                f"on {target_dir}: {exc}"
+            ) from exc
+        print(
+            f"[awzeal-serve] WARN: could not chmod 0700 {target_dir}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _default_state_dir() -> Path:
@@ -4513,11 +4533,7 @@ def _default_state_dir() -> Path:
         xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
         base = Path(xdg) / "awzeal"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        try:
-            os.chmod(base, 0o700)
-        except OSError:
-            pass
+    _ensure_private_dir_mode(base)
     return base
 
 
@@ -4554,11 +4570,7 @@ def _resolve_api_token(
     tpath_raw = token_file or os.environ.get("AWZEAL_API_TOKEN_FILE", "").strip()
     tpath = Path(tpath_raw).expanduser() if tpath_raw else (_default_state_dir() / "api.token")
     tpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        try:
-            os.chmod(tpath.parent, 0o700)
-        except OSError:
-            pass
+    _ensure_private_dir_mode(tpath.parent)
     if os.path.lexists(tpath):
         if os.path.islink(tpath):
             raise RuntimeError(f"Refusing symlinked API token file: {tpath}")
@@ -6745,12 +6757,13 @@ def make_handler(
                     return
                 try:
                     slot_dir = _get_slot_dir()
+                    raw_fpath = slot_dir / fname
+                    if raw_fpath.is_symlink():
+                        self._send_json(403, {"error": "refusing symlinked slot file"})
+                        return
                     fpath = _resolve_confined_path(fname, slot_dir)
                 except PermissionError as exc:
                     self._send_json(403, {"error": str(exc)})
-                    return
-                if fpath.is_symlink():
-                    self._send_json(403, {"error": "refusing symlinked slot file"})
                     return
                 if not (engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size")):
                     self._send_json(501, {"error": "cuda state hooks unavailable"})
@@ -6763,33 +6776,72 @@ def make_handler(
                 with engine._lock:
                     sz = int(engine._cuda_lib.awzeal_cuda_state_size())
                     if "action=save" in self.path:
+                        if raw_fpath.is_symlink():
+                            self._send_json(403, {"error": "refusing symlinked slot file"})
+                            return
                         buf = ctypes.create_string_buffer(sz)
                         rc = engine._cuda_lib.awzeal_cuda_dump_state(ctypes.byref(buf), sz)
                         if rc != 0:
                             self._send_json(500, {"error": f"dump failed rc={rc}"})
                             return
                         tmp_path = slot_dir / f".{fname}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        flags = (
+                            os.O_WRONLY
+                            | os.O_CREAT
+                            | os.O_EXCL
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_BINARY", 0)
+                        )
                         fd = os.open(str(tmp_path), flags, 0o600)
                         try:
-                            os.write(fd, buf.raw)
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                        if os.name != "nt":
-                            os.chmod(tmp_path, 0o600)
-                        os.replace(tmp_path, fpath)
+                            try:
+                                os.write(fd, buf.raw)
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                            if os.name != "nt":
+                                os.chmod(tmp_path, 0o600)
+                            os.replace(tmp_path, fpath)
+                        except Exception:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError as cleanup_exc:
+                                print(
+                                    f"[awzeal-serve] WARN: failed to remove temp slot file "
+                                    f"{tmp_path}: {cleanup_exc}",
+                                    file=sys.stderr,
+                                )
+                            raise
                         engine._slot_meta[slot_id] = {"id": slot_id, "state": "saved", "filename": fname, "bytes": sz}
                         self._send_json(200, {"status": "saved", "slot_id": slot_id, "filename": fname, "bytes": sz, "kv_format": "turboquant-ternary-1.58b"})
                         return
                     if "action=restore" in self.path:
-                        if not fpath.exists() or fpath.is_symlink():
+                        if raw_fpath.is_symlink():
+                            self._send_json(403, {"error": "refusing symlinked slot file"})
+                            return
+                        if not fpath.exists():
                             self._send_json(404, {"error": "slot snapshot not found"})
                             return
-                        if os.name != "nt" and (os.stat(fpath).st_mode & 0o077) != 0:
-                            self._send_json(403, {"error": "refusing slot snapshot with insecure permissions"})
-                            return
-                        data = fpath.read_bytes()
+                        rflags = (
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_BINARY", 0)
+                        )
+                        try:
+                            fd = os.open(str(raw_fpath), rflags)
+                        except OSError as exc:
+                            if exc.errno == errno.ELOOP:
+                                self._send_json(403, {"error": "refusing symlinked slot file"})
+                                return
+                            if exc.errno == errno.ENOENT:
+                                self._send_json(404, {"error": "slot snapshot not found"})
+                                return
+                            raise
+                        with os.fdopen(fd, "rb") as rf:
+                            if os.name != "nt" and (os.fstat(rf.fileno()).st_mode & 0o077) != 0:
+                                self._send_json(403, {"error": "refusing slot snapshot with insecure permissions"})
+                                return
+                            data = rf.read()
                         buf = ctypes.create_string_buffer(data, len(data))
                         rc = engine._cuda_lib.awzeal_cuda_load_state(ctypes.byref(buf), len(data))
                         if rc != 0:

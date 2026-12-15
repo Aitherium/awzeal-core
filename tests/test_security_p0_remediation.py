@@ -266,7 +266,7 @@ def test_ontology_resolve_blocks_signature_bypass_pubkey_override_and_path_escap
             assert st == 403, f"Expected 403 for slab_path={bad_path!r}, got {st}"
         assert eng._embed_engine.calls == []
 
-        # 4. valid slab_path inside slab_dir -> 200 with require_signature=True & expected_pubkey_hex=None
+        # 4. valid slab_path inside slab_dir -> 200 (require_signature=True, pubkey=None)
         st, body, _ = _http_call(
             base, "/v1/ontology/resolve", method="POST",
             payload={"tenant_id": "acme", "slab_path": "acme.ont.bin"},
@@ -415,6 +415,109 @@ def test_a2a_rpc_never_emits_wildcard_cors_and_enforces_allowlist(tmp_path, monk
         )
         assert st_ok == 204
         assert hdrs_ok.get("Access-Control-Allow-Origin") == "https://portal.aitherium.com"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_is_loopback_host_fails_closed_on_empty_and_requires_token(tmp_path, monkeypatch):
+    assert srv_mod._is_loopback_host("") is False
+    assert srv_mod._is_loopback_host(None) is False
+    assert srv_mod._is_loopback_host("   ") is False
+    assert srv_mod._is_loopback_host("0.0.0.0") is False
+    assert srv_mod._is_loopback_host("::") is False
+    assert srv_mod._is_loopback_host("127.0.0.1") is True
+    assert srv_mod._is_loopback_host("::1") is True
+    assert srv_mod._is_loopback_host("[::1]") is True
+    assert srv_mod._is_loopback_host("localhost") is True
+
+    state_dir = tmp_path / "empty_host_state"
+    monkeypatch.setenv("AWZEAL_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("AWZEAL_API_TOKEN", raising=False)
+    monkeypatch.delenv("AWZEAL_API_TOKEN_FILE", raising=False)
+
+    tok = srv_mod._resolve_api_token(bind_host="")
+    assert tok is not None and len(tok) >= 32
+    assert (state_dir / "api.token").is_file()
+    assert stat.S_IMODE(os.stat(state_dir / "api.token").st_mode) == 0o600
+
+
+def test_ensure_private_dir_mode_refuses_writable_and_warns_otherwise(
+    tmp_path, monkeypatch, capsys
+):
+    if os.name == "nt":
+        return
+
+    insecure_dir = tmp_path / "world_writable"
+    insecure_dir.mkdir()
+    os.chmod(insecure_dir, 0o777)
+
+    readonly_shared_dir = tmp_path / "root_like_secrets"
+    readonly_shared_dir.mkdir()
+    os.chmod(readonly_shared_dir, 0o755)
+
+    def _deny_chmod(path, mode):
+        raise PermissionError(f"Operation not permitted: {path}")
+
+    monkeypatch.setattr(os, "chmod", _deny_chmod)
+
+    # Non-sticky group/world-writable dir MUST fail closed with PermissionError
+    with pytest.raises(PermissionError, match="Refusing insecure directory permissions"):
+        srv_mod._ensure_private_dir_mode(insecure_dir)
+
+    # Non-group/world-writable dir emits stderr warning instead of silently passing
+    srv_mod._ensure_private_dir_mode(readonly_shared_dir)
+    captured = capsys.readouterr()
+    assert "[awzeal-serve] WARN: could not chmod 0700" in captured.err
+
+
+def test_slots_reject_intra_dir_symlink_and_cleanup_temp_on_error(tmp_path, monkeypatch):
+    slab_dir = tmp_path / "slabs"
+    world_dir = tmp_path / "world"
+    state_dir = tmp_path / "slot_state"
+    slab_dir.mkdir()
+    world_dir.mkdir()
+
+    monkeypatch.delenv("AWZEAL_API_TOKEN", raising=False)
+    monkeypatch.delenv("AWZEAL_SLOTS_DIR", raising=False)
+    monkeypatch.setenv("AWZEAL_STATE_DIR", str(state_dir))
+
+    eng = _StubEngine(slab_dir, world_dir)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod.make_handler(eng))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        slot_dir = state_dir / "slots"
+        slot_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(slot_dir, 0o700)
+        target = slot_dir / "target.aqkv"
+        target.write_bytes(b"SENSITIVE_TARGET")
+        os.chmod(target, 0o600)
+        link = slot_dir / "slot0.aqkv"
+        os.symlink(target, link)
+
+        # Intra-directory symlink MUST be rejected with 403 on both restore and save
+        st_restore, _, _ = _http_call(
+            base, "/slots/0?action=restore", method="POST", payload={}
+        )
+        assert st_restore == 403
+        st_save, _, _ = _http_call(
+            base, "/slots/0?action=save", method="POST", payload={}
+        )
+        assert st_save == 403
+        assert target.read_bytes() == b"SENSITIVE_TARGET"
+
+        # If os.replace raises during save, temp file MUST be unlinked (no leak)
+        link.unlink()
+
+        def _fail_replace(src, dst):
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(os, "replace", _fail_replace)
+        with pytest.raises((urllib.error.URLError, OSError)):
+            _http_call(base, "/slots/0?action=save", method="POST", payload={})
+        assert list(slot_dir.glob("*.tmp")) == []
     finally:
         srv.shutdown()
         srv.server_close()
