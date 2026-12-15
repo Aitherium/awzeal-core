@@ -116,6 +116,7 @@ pub struct PrefillView<'a> {
     pub prefill_pos: usize,
     pub prompt_ids: &'a [i32],
     pub pkv_wait: Option<(u64, usize)>,
+    pub max_snap_len: Option<usize>,
 }
 
 pub fn lcp_len(a: &[i32], b: &[i32]) -> usize {
@@ -145,11 +146,21 @@ impl PrefixKvPolicy {
         }
     }
 
-    fn last_boundary(n: usize) -> usize {
-        if n <= 1 {
+    /// Highest page-aligned snapshot boundary valid for a prompt of length `prompt_len`
+    /// with optional `max_snap_len` upper bound.
+    ///
+    /// Leaves >= 1 prompt token to prefill (`<= prompt_len - 1`) and strictly excludes
+    /// token index `cap` and beyond when `max_snap_len == Some(cap)` because `after_chunk`
+    /// snapshots `prompt_ids[..prefill_pos]`.
+    pub fn max_snap_boundary(prompt_len: usize, max_snap_len: Option<usize>) -> usize {
+        if prompt_len <= 1 {
             return 0;
         }
-        ((n - 1) / PKV_PAGE) * PKV_PAGE
+        let upper = match max_snap_len {
+            Some(cap) => cap.min(prompt_len - 1),
+            None => prompt_len - 1,
+        };
+        (upper / PKV_PAGE) * PKV_PAGE
     }
 
     /// Attempt lookup + restore for a request at its current `prefill_pos`.
@@ -220,8 +231,7 @@ impl PrefixKvPolicy {
         if n <= self.min_tokens {
             return (0, None);
         }
-        let snap_cap = state.max_snap_len.unwrap_or(n).min(n);
-        let own = Self::last_boundary(snap_cap);
+        let own = Self::max_snap_boundary(n, state.max_snap_len);
         if own >= self.min_tokens {
             state.snaps.insert(own);
         }
@@ -231,7 +241,10 @@ impl PrefixKvPolicy {
             return (restored, None);
         }
 
-        // In-flight dedupe: follow a leader with identical lora_key still before the shared page boundary
+        // In-flight dedupe: follow a leader with identical lora_key still before the shared page boundary,
+        // clamped by both follower and leader `max_snap_len` so turn-local ephemeral recall tokens
+        // never pollute the shared Prefix-KV radix tree via leader snapshots.
+        let req_cap = state.max_snap_len.unwrap_or(n - 1).min(n - 1);
         let mut best: Option<(u64, usize)> = None;
         for lead in other_prefilling {
             if lead.seq_no == req_seq
@@ -241,7 +254,13 @@ impl PrefixKvPolicy {
             {
                 continue;
             }
-            let shared = lcp_len(prompt_ids, lead.prompt_ids).min(n - 1);
+            let lead_cap = lead
+                .max_snap_len
+                .unwrap_or(lead.prompt_ids.len())
+                .min(lead.prompt_ids.len());
+            let shared = lcp_len(prompt_ids, lead.prompt_ids)
+                .min(req_cap)
+                .min(lead_cap);
             let pb = (shared / PKV_PAGE) * PKV_PAGE;
             if pb < self.min_tokens || lead.prefill_pos > pb {
                 continue;
@@ -332,6 +351,9 @@ impl PrefixKvPolicy {
             return;
         }
         if state.snaps.remove(&prefill_pos) {
+            if matches!(state.max_snap_len, Some(cap) if prefill_pos > cap) {
+                return;
+            }
             let rc = backend.pkv_insert(slot, &prompt_ids[..prefill_pos], prefill_pos, lora_key);
             if rc >= 0 {
                 self.stats.inserts += 1;
@@ -516,5 +538,275 @@ mod tests {
         let (mut pos_b, mut hist_b, mut st_b) = (0, Vec::new(), PrefixKvReqState::default());
         let (hit_b, _) = pkv.admit(&mut backend, 5, 1, false, k_a1, &prompt, &mut pos_b, &mut hist_b, &mut st_b, &[]);
         assert_eq!(hit_b, 0);
+    }
+
+    #[test]
+    fn pkv_max_snap_boundary_and_after_chunk_enforce_exact_cap() {
+        // Without cap: identical to ((n - 1) / PKV_PAGE) * PKV_PAGE
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(0, None), 0);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(1, None), 0);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(128, None), 64);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(129, None), 128);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(150, None), 128);
+
+        // With cap on prompt_len = 250: captures prompt_ids[..pb] (exclusive of index cap)
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(0)), 0);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(63)), 0);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(64)), 64);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(127)), 64);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(128)), 128);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(129)), 128);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(191)), 128);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(192)), 192);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(250)), 192);
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(250, Some(500)), 192);
+        // Degenerate cap == prompt_len still leaves >= 1 prompt token
+        assert_eq!(PrefixKvPolicy::max_snap_boundary(128, Some(128)), 64);
+
+        // Defense-in-depth: after_chunk refuses to insert past max_snap_len even if snaps contains it
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let mut backend = DummyPkv { stored: Vec::new() };
+        let prompt: Vec<i32> = (0..250).collect();
+        let mut st = PrefixKvReqState {
+            max_snap_len: Some(128),
+            ..PrefixKvReqState::default()
+        };
+        st.snaps.insert(192);
+        pkv.after_chunk(&mut backend, 0, 0, &prompt, 192, &mut st);
+        assert!(backend.stored.is_empty());
+        assert_eq!(pkv.stats.inserts, 0);
+    }
+
+    #[test]
+    fn pkv_concurrent_ephemeral_recall_clamps_leader_snap_to_conversation_prefix() {
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let mut backend = DummyPkv { stored: Vec::new() };
+
+        // Case 1: Shared 128-token conversation prefix + 96 identical ephemeral recall tokens
+        // (lcp_len == 224 >= 192, exceeding max_snap_len == 128 by more than 1 full PKV_PAGE).
+        let mut lead_prompt: Vec<i32> = (0..128).collect();
+        lead_prompt.extend(10_000..10_096); // identical recall block
+        lead_prompt.extend(20_000..20_026); // leader final user turn (total 250)
+
+        let mut foll_prompt: Vec<i32> = (0..128).collect();
+        foll_prompt.extend(10_000..10_096); // identical recall block
+        foll_prompt.extend(30_000..30_026); // follower final user turn (total 250)
+        assert_eq!(lcp_len(&lead_prompt, &foll_prompt), 224);
+
+        let mut lead_pos = 0;
+        let mut lead_hist = Vec::new();
+        let mut lead_st = PrefixKvReqState {
+            max_snap_len: Some(128),
+            ..PrefixKvReqState::default()
+        };
+        let (lead_hit, lead_add) = pkv.admit(
+            &mut backend,
+            1,
+            0,
+            false,
+            0,
+            &lead_prompt,
+            &mut lead_pos,
+            &mut lead_hist,
+            &mut lead_st,
+            &[],
+        );
+        assert_eq!(lead_hit, 0);
+        assert_eq!(lead_add, None);
+        assert_eq!(lead_st.snaps, BTreeSet::from([128]));
+
+        let lead_view = PrefillView {
+            seq_no: 1,
+            slot: Some(0),
+            is_interactive: true,
+            has_vision: false,
+            lora_key: 0,
+            prefill_pos: lead_pos,
+            prompt_ids: &lead_prompt,
+            pkv_wait: lead_st.wait_leader,
+            max_snap_len: lead_st.max_snap_len,
+        };
+
+        let mut foll_pos = 0;
+        let mut foll_hist = Vec::new();
+        let mut foll_st = PrefixKvReqState {
+            max_snap_len: Some(128),
+            ..PrefixKvReqState::default()
+        };
+        let (foll_hit, foll_add) = pkv.admit(
+            &mut backend,
+            2,
+            1,
+            false,
+            0,
+            &foll_prompt,
+            &mut foll_pos,
+            &mut foll_hist,
+            &mut foll_st,
+            &[lead_view],
+        );
+        assert_eq!(foll_hit, 0);
+        // Must clamp leader snap to clean conversation prefix 128, NEVER 192 (recall pollution)!
+        assert_eq!(foll_add, Some((1, 128)));
+        assert_eq!(foll_st.wait_leader, Some((1, 128)));
+        assert_eq!(foll_st.snaps, BTreeSet::from([128]));
+
+        // Simulate leader prefilling to 128 and completing the rest of the prompt
+        lead_st.snaps.insert(128);
+        assert_eq!(pkv.clamp(&lead_st, 0, 250), 128);
+        lead_pos = 128;
+        pkv.after_chunk(&mut backend, 0, 0, &lead_prompt, lead_pos, &mut lead_st);
+        assert_eq!(backend.stored.len(), 1);
+        assert_eq!(backend.stored[0].2, 128);
+        assert_eq!(backend.stored[0].1, lead_prompt[..128]);
+        assert!(
+            backend.stored[0].1.iter().all(|&tok| tok < 10_000),
+            "cached prefix must contain zero ephemeral recall tokens"
+        );
+        // No further snapshot boundary planned in recall region (128..250)
+        assert_eq!(pkv.clamp(&lead_st, 128, 122), 122);
+        pkv.after_chunk(&mut backend, 0, 0, &lead_prompt, 192, &mut lead_st);
+        pkv.after_chunk(&mut backend, 0, 0, &lead_prompt, 250, &mut lead_st);
+        assert_eq!(backend.stored.len(), 1);
+
+        // Follower wakes up once leader hits 128 and restores exactly the clean 128-token prefix
+        let lead_view_done = PrefillView {
+            seq_no: 1,
+            slot: Some(0),
+            is_interactive: true,
+            has_vision: false,
+            lora_key: 0,
+            prefill_pos: 128,
+            prompt_ids: &lead_prompt,
+            pkv_wait: None,
+            max_snap_len: lead_st.max_snap_len,
+        };
+        assert!(pkv.check_runnable(
+            &mut backend,
+            1,
+            0,
+            &foll_prompt,
+            &mut foll_pos,
+            &mut foll_hist,
+            &mut foll_st,
+            &[lead_view_done],
+        ));
+        assert_eq!(foll_pos, 128);
+        assert_eq!(foll_st.cached_tokens, 128);
+
+        // Case 2: Conversation prefix < min_tokens (96 < 128), but shared recall pushes lcp_len
+        // to 224 >= 128. Clamped pb = 64 < 128, so admit MUST return None (zero leader snap).
+        let mut short_lead: Vec<i32> = (1000..1096).collect();
+        short_lead.extend(10_000..10_128);
+        short_lead.extend(20_000..20_026);
+        let mut short_foll: Vec<i32> = (1000..1096).collect();
+        short_foll.extend(10_000..10_128);
+        short_foll.extend(30_000..30_026);
+        assert_eq!(lcp_len(&short_lead, &short_foll), 224);
+
+        let (mut p_sl, mut h_sl) = (0, Vec::new());
+        let mut st_sl = PrefixKvReqState {
+            max_snap_len: Some(96),
+            ..PrefixKvReqState::default()
+        };
+        let (_, add_sl) = pkv.admit(&mut backend, 3, 0, false, 0, &short_lead, &mut p_sl, &mut h_sl, &mut st_sl, &[]);
+        assert_eq!(add_sl, None);
+        assert!(st_sl.snaps.is_empty());
+
+        let short_lead_view = PrefillView {
+            seq_no: 3,
+            slot: Some(0),
+            is_interactive: true,
+            has_vision: false,
+            lora_key: 0,
+            prefill_pos: 0,
+            prompt_ids: &short_lead,
+            pkv_wait: None,
+            max_snap_len: Some(96),
+        };
+        let (mut p_sf, mut h_sf) = (0, Vec::new());
+        let mut st_sf = PrefixKvReqState {
+            max_snap_len: Some(96),
+            ..PrefixKvReqState::default()
+        };
+        let (_, add_sf) = pkv.admit(
+            &mut backend,
+            4,
+            1,
+            false,
+            0,
+            &short_foll,
+            &mut p_sf,
+            &mut h_sf,
+            &mut st_sf,
+            &[short_lead_view],
+        );
+        assert_eq!(add_sf, None);
+        assert_eq!(st_sf.wait_leader, None);
+        assert!(st_sf.snaps.is_empty());
+    }
+
+    #[test]
+    fn pkv_concurrent_asymmetric_max_snap_len_honors_stricter_bound() {
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let mut backend = DummyPkv { stored: Vec::new() };
+
+        // Two 260-token prompts sharing 224 tokens (unclamped pb would be 192).
+        let mut lead_prompt: Vec<i32> = (0..224).collect();
+        lead_prompt.extend(20_000..20_036);
+        let mut foll_prompt: Vec<i32> = (0..224).collect();
+        foll_prompt.extend(30_000..30_036);
+
+        let check = |pkv: &mut PrefixKvPolicy,
+                     backend: &mut DummyPkv,
+                     lead_cap: Option<usize>,
+                     foll_cap: Option<usize>|
+         -> Option<(u64, usize)> {
+            let lead_view = PrefillView {
+                seq_no: 10,
+                slot: Some(0),
+                is_interactive: true,
+                has_vision: false,
+                lora_key: 0,
+                prefill_pos: 0,
+                prompt_ids: &lead_prompt,
+                pkv_wait: None,
+                max_snap_len: lead_cap,
+            };
+            let (mut pos, mut hist) = (0, Vec::new());
+            let mut st = PrefixKvReqState {
+                max_snap_len: foll_cap,
+                ..PrefixKvReqState::default()
+            };
+            let (hit, add_snap) = pkv.admit(
+                backend,
+                11,
+                1,
+                false,
+                0,
+                &foll_prompt,
+                &mut pos,
+                &mut hist,
+                &mut st,
+                &[lead_view],
+            );
+            assert_eq!(hit, 0);
+            add_snap
+        };
+
+        // Baseline: neither capped -> 192
+        assert_eq!(check(&mut pkv, &mut backend, None, None), Some((10, 192)));
+
+        // lead.max_snap_len < follower.max_snap_len -> clamped to leader's cap
+        assert_eq!(check(&mut pkv, &mut backend, Some(128), Some(192)), Some((10, 128)));
+        assert_eq!(check(&mut pkv, &mut backend, Some(128), None), Some((10, 128)));
+        assert_eq!(check(&mut pkv, &mut backend, Some(127), None), None);
+        assert_eq!(check(&mut pkv, &mut backend, Some(0), None), None);
+
+        // follower.max_snap_len < lead.max_snap_len -> clamped to follower's cap
+        assert_eq!(check(&mut pkv, &mut backend, Some(192), Some(128)), Some((10, 128)));
+        assert_eq!(check(&mut pkv, &mut backend, None, Some(128)), Some((10, 128)));
+        assert_eq!(check(&mut pkv, &mut backend, None, Some(127)), None);
+        assert_eq!(check(&mut pkv, &mut backend, None, Some(0)), None);
     }
 }

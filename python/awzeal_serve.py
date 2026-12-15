@@ -37,6 +37,7 @@ import secrets
 import select
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -6577,8 +6578,16 @@ def make_handler(
                     if emb_eng is None:
                         self._send_json(503, {"error": {"message": "ontology slab engine unavailable", "type": "service_unavailable"}})
                         return
-                    if "require_signature" in req and not bool(req.get("require_signature")):
-                        self._send_json(403, {"error": {"message": "caller-supplied require_signature=false is forbidden", "type": "forbidden"}})
+                    if "require_signature" in req and req.get("require_signature") is not True:
+                        self._send_json(
+                            403,
+                            {
+                                "error": {
+                                    "message": "caller-supplied require_signature must be true",
+                                    "type": "forbidden",
+                                }
+                            },
+                        )
                         return
                     if req.get("expected_pubkey_hex") is not None:
                         self._send_json(403, {"error": {"message": "caller-supplied expected_pubkey_hex is forbidden", "type": "forbidden"}})
@@ -6836,11 +6845,29 @@ def make_handler(
                             if exc.errno == errno.ENOENT:
                                 self._send_json(404, {"error": "slot snapshot not found"})
                                 return
-                            raise
-                        with os.fdopen(fd, "rb") as rf:
-                            if os.name != "nt" and (os.fstat(rf.fileno()).st_mode & 0o077) != 0:
-                                self._send_json(403, {"error": "refusing slot snapshot with insecure permissions"})
+                            if exc.errno == errno.EISDIR or (
+                                os.name == "nt" and raw_fpath.is_dir()
+                            ):
+                                self._send_json(403, {"error": "refusing non-regular slot file"})
                                 return
+                            raise
+                        rf = None
+                        err_msg: str | None = None
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                err_msg = "refusing non-regular slot file"
+                            elif os.name != "nt" and (st.st_mode & 0o077) != 0:
+                                err_msg = "refusing slot snapshot with insecure permissions"
+                            else:
+                                rf = os.fdopen(fd, "rb")
+                        finally:
+                            if rf is None:
+                                os.close(fd)
+                        if err_msg is not None:
+                            self._send_json(403, {"error": err_msg})
+                            return
+                        with rf:
                             data = rf.read()
                         buf = ctypes.create_string_buffer(data, len(data))
                         rc = engine._cuda_lib.awzeal_cuda_load_state(ctypes.byref(buf), len(data))
