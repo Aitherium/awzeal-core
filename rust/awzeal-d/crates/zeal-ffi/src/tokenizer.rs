@@ -900,6 +900,8 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -911,6 +913,7 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: Some(serde_json::Value::String(content.into())),
+            reasoning_content: None,
             tool_calls: None,
             images: None,
         }
@@ -1142,10 +1145,29 @@ pub fn format_qwen4_messages(
                 }
                 if !tc_blocks.is_empty() {
                     let joined = tc_blocks.join("\n");
-                    if content.is_empty() {
+                    if content.trim().is_empty() {
                         content = joined;
                     } else {
                         content = format!("{content}\n{joined}").trim().to_string();
+                    }
+                }
+            }
+
+            if let Some(rc) = msg
+                .reasoning_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let trimmed = content.trim_start();
+                let already_has_think = trimmed.len() >= 7
+                    && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"<think>");
+                if !already_has_think {
+                    if content.trim().is_empty() {
+                        content = format!("<think>\n{rc}\n</think>");
+                    } else {
+                        let body = content.trim_start_matches(['\r', '\n']);
+                        content = format!("<think>\n{rc}\n</think>\n{body}");
                     }
                 }
             }
@@ -1535,5 +1557,195 @@ impl StreamingOutputParser {
             }
         }
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_message_serde_reasoning_content_optional() {
+        let m_missing: ChatMessage =
+            serde_json::from_value(json!({"role": "assistant", "content": "hi"})).unwrap();
+        assert_eq!(m_missing.reasoning_content, None);
+        let ser_missing = serde_json::to_value(&m_missing).unwrap();
+        assert!(ser_missing.get("reasoning_content").is_none());
+
+        let m_null: ChatMessage = serde_json::from_value(
+            json!({"role": "assistant", "content": "hi", "reasoning_content": null}),
+        )
+        .unwrap();
+        assert_eq!(m_null.reasoning_content, None);
+
+        let m_some: ChatMessage = serde_json::from_value(
+            json!({"role": "assistant", "content": "ans", "reasoning_content": "plan step 1"}),
+        )
+        .unwrap();
+        assert_eq!(m_some.reasoning_content.as_deref(), Some("plan step 1"));
+    }
+
+    #[test]
+    fn format_qwen4_messages_assistant_reasoning_and_content() {
+        let msgs = vec![
+            ChatMessage::text("user", "What is 2+2?"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(json!("4")),
+                reasoning_content: Some("Add 2 and 2.".into()),
+                tool_calls: None,
+                images: None,
+            },
+            ChatMessage::text("user", "And +1?"),
+        ];
+        let out = format_qwen4_messages(&msgs, true, None, false).unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>user\nWhat is 2+2?<|im_end|>\n\
+             <|im_start|>assistant\n<think>\nAdd 2 and 2.\n</think>\n4<|im_end|>\n\
+             <|im_start|>user\nAnd +1?<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n"
+        );
+    }
+
+    #[test]
+    fn format_qwen4_messages_assistant_reasoning_tool_calls_empty_content() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "sieve_primes",
+                "description": "List primes up to limit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer"}},
+                    "required": ["limit"]
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage::text("user", "Find primes up to 10."),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(json!("")),
+                reasoning_content: Some("Call sieve_primes(10).".into()),
+                tool_calls: Some(vec![json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "sieve_primes",
+                        "arguments": "{\"limit\": 10}"
+                    }
+                })]),
+                images: None,
+            },
+            ChatMessage::text("tool", "{\"primes\": [2, 3, 5, 7]}"),
+        ];
+        let out = format_qwen4_messages(&msgs, true, Some(&tools), false).unwrap();
+        assert!(out.starts_with("<|im_start|>system\nYou are a helpful assistant.\n\n# Tools\n"));
+        assert!(out.contains("<tools>\n"));
+        assert!(out.contains(
+            "<|im_start|>assistant\n<think>\nCall sieve_primes(10).\n</think>\n\
+             <tool_call>\n{\"name\": \"sieve_primes\", \"arguments\": {\"limit\": 10}}\n</tool_call><|im_end|>\n"
+        ));
+        assert!(out.contains(
+            "<|im_start|>user\n<tool_response>\n{\"primes\": [2, 3, 5, 7]}\n</tool_response><|im_end|>\n"
+        ));
+        assert!(out.ends_with("<|im_start|>assistant\n<think>\n"));
+    }
+
+    #[test]
+    fn format_qwen4_messages_assistant_reasoning_content_and_tool_calls() {
+        let msgs = vec![ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!("Running check now.")),
+            reasoning_content: Some("Need to inspect logs.".into()),
+            tool_calls: Some(vec![json!({
+                "type": "function",
+                "function": {"name": "probe", "arguments": {"target": "gpu0"}}
+            })]),
+            images: None,
+        }];
+        let out = format_qwen4_messages(&msgs, false, None, false).unwrap();
+        assert!(out.starts_with(
+            "<|im_start|>assistant\n<think>\nNeed to inspect logs.\n</think>\n\
+             Running check now.\n\
+             <tool_call>\n{\"name\": \"probe\", \"arguments\": {\"target\": \"gpu0\"}}\n</tool_call><|im_end|>\n"
+        ));
+    }
+
+    #[test]
+    fn format_qwen4_messages_assistant_reasoning_only_no_trailing_newline() {
+        let msgs = vec![ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            reasoning_content: Some("  Mid-loop thought  ".into()),
+            tool_calls: None,
+            images: None,
+        }];
+        let out = format_qwen4_messages(&msgs, false, None, false).unwrap();
+        assert!(out.starts_with("<|im_start|>assistant\n<think>\nMid-loop thought\n</think><|im_end|>\n"));
+    }
+
+    #[test]
+    fn format_qwen4_messages_no_double_wrap_existing_think_prefix() {
+        let prewrapped = vec![ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!("  <THINK>\nOrig\n</THINK>\nAns")),
+            reasoning_content: Some("Dup".into()),
+            tool_calls: None,
+            images: None,
+        }];
+        let out_pre = format_qwen4_messages(&prewrapped, false, None, false).unwrap();
+        assert!(out_pre.starts_with("<|im_start|>assistant\n  <THINK>\nOrig\n</THINK>\nAns<|im_end|>\n"));
+
+        let mentions_mid = vec![ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!("Model uses <think> tags.")),
+            reasoning_content: Some("Meta note".into()),
+            tool_calls: None,
+            images: None,
+        }];
+        let out_mid = format_qwen4_messages(&mentions_mid, false, None, false).unwrap();
+        assert!(out_mid.starts_with(
+            "<|im_start|>assistant\n<think>\nMeta note\n</think>\nModel uses <think> tags.<|im_end|>\n"
+        ));
+    }
+
+    #[test]
+    fn format_qwen4_messages_ignores_blank_reasoning_and_non_assistant_reasoning() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(json!("Sys")),
+                reasoning_content: Some("Ignored sys".into()),
+                tool_calls: None,
+                images: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(json!("Q")),
+                reasoning_content: Some("Ignored user".into()),
+                tool_calls: None,
+                images: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(json!("Hi")),
+                reasoning_content: Some("  \n\t ".into()),
+                tool_calls: None,
+                images: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!("ok")),
+                reasoning_content: Some("Ignored tool".into()),
+                tool_calls: None,
+                images: None,
+            },
+        ];
+        let out = format_qwen4_messages(&msgs, false, None, false).unwrap();
+        assert!(!out.contains("Ignored"));
+        assert!(out.contains("<|im_start|>assistant\nHi<|im_end|>\n"));
     }
 }

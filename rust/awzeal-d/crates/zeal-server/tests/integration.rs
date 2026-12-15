@@ -1515,3 +1515,119 @@ async fn loop_steer_structured_json_zero_false_positives_and_catches_verbatim_js
     srv.shutdown().await;
     sched.shutdown();
 }
+
+#[tokio::test]
+async fn reasoning_effort_activates_thinking_unless_explicitly_disabled() {
+    let (addr, sched, srv) = start_mock_server(4, 1, 128, 32, 1, 1).await;
+
+    // 1. chat_template_kwargs.reasoning_effort = "high" (no enable_thinking) -> emits reasoning_content
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Solve this."}],
+            "max_tokens": 128,
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r1: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        r1["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected ctk.reasoning_effort='high' to emit reasoning_content, got {r1}"
+    );
+
+    // 2. Top-level reasoning_effort = "high" -> emits reasoning_content
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Solve this."}],
+            "max_tokens": 128,
+            "reasoning_effort": "high"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r2: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        r2["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected top-level reasoning_effort='high' to emit reasoning_content, got {r2}"
+    );
+
+    // 3. chat_template_kwargs.reasoning_effort = "none" -> omits reasoning_content
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Solve this."}],
+            "max_tokens": 128,
+            "chat_template_kwargs": {"reasoning_effort": "none"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r3: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        r3["choices"][0]["message"].get("reasoning_content").is_none()
+            || r3["choices"][0]["message"]["reasoning_content"].is_null(),
+        "expected reasoning_effort='none' to omit reasoning_content, got {r3}"
+    );
+
+    // 4. Explicit enable_thinking: false overrides reasoning_effort: "high"
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Solve this."}],
+            "max_tokens": 128,
+            "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "high"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r4: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        r4["choices"][0]["message"].get("reasoning_content").is_none()
+            || r4["choices"][0]["message"]["reasoning_content"].is_null(),
+        "expected explicit enable_thinking=false to suppress reasoning_content, got {r4}"
+    );
+
+    // 5. Explicit enable_thinking: true overrides reasoning_effort: "none"
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Solve this."}],
+            "max_tokens": 128,
+            "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "none"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r5: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        r5["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected explicit enable_thinking=true to emit reasoning_content, got {r5}"
+    );
+
+    srv.shutdown().await;
+    sched.shutdown();
+}

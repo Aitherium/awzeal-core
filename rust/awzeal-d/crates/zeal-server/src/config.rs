@@ -105,7 +105,7 @@ pub struct Cli {
     pub lora: Vec<String>,
 
     /// Path to libawzeal_qwen4_v2.so shared library
-    #[arg(long, default_value = "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so")]
+    #[arg(long, env = "AWZEAL_QWEN4_LIB", default_value = "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so")]
     pub lib: String,
 
     /// Primary served model ID
@@ -411,5 +411,45 @@ mod tests {
                 "/models/lora-b.gguf".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn cli_parses_gkd_sidecar_flags_cleanly() {
+        let cli = Cli::try_parse_from([
+            "awzeal-d",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8126",
+            "--gguf",
+            "/tmp/pre_gkd_student.gguf",
+            "--lib",
+            "/tmp/libawzeal_qwen4_v2.so",
+            "--model-id",
+            "aitherzeal-35b",
+            "--max-ctx",
+            "16384",
+            "--n-slots",
+            "2",
+            "--interactive-slots",
+            "1",
+            "--kv-quant",
+            "tq2",
+            "--ple-mode",
+            "mmap",
+            "--disable-nvml",
+        ])
+        .expect("GKD sidecar CLI flags must parse cleanly");
+        assert_eq!(cli.host, "127.0.0.1");
+        assert_eq!(cli.port, 8126);
+        assert_eq!(cli.gguf, "/tmp/pre_gkd_student.gguf");
+        assert_eq!(cli.lib, "/tmp/libawzeal_qwen4_v2.so");
+        assert_eq!(cli.model_id, "aitherzeal-35b");
+        assert_eq!(cli.max_ctx, 16384);
+        assert_eq!(cli.n_slots, 2);
+        assert_eq!(cli.interactive_slots, 1);
+        assert_eq!(cli.resolved_kv_quant(), KvQuant::Tq2);
+        assert_eq!(cli.ple_mode, PleMode::Mmap);
+        assert!(cli.disable_nvml);
     }
 }

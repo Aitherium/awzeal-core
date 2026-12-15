@@ -28,8 +28,8 @@ jobs:
         shell: pwsh
         run: .\tools\build_windows.ps1 -CpuOnly -OutDir build-win
 
-      - name: Run LoRA GGUF, converter & trainer unit tests
-        run: python -m pytest -q tests/test_awzeal_lora_logprobs.py
+      - name: Run LoRA & GKD unit tests
+        run: python -m pytest -q tests/test_awzeal_lora_logprobs.py tests/test_awzeal_gkd_rollout.py
 
       - name: Upload Windows CPU artifacts
         uses: actions/upload-artifact@v4
@@ -77,3 +77,24 @@ jobs:
           path: |
             build-win/libawzeal_qwen4_v2.dll
             build-win/SHA256SUMS.txt
+
+  linux-rust-and-gkd-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run pure-Python GKD & QAT cluster unit tests
+        run: python -m pytest -q tests/test_awzeal_gkd_rollout.py
+
+      - name: Run Rust awzeal-d unit & mock integration tests
+        run: |
+          cargo test --manifest-path rust/awzeal-d/Cargo.toml --workspace --lib
+          cargo test --manifest-path rust/awzeal-d/Cargo.toml -p zeal-server --test integration
+          cargo test --manifest-path rust/awzeal-d/Cargo.toml -p zeal-ffi --test integration_parity --no-run

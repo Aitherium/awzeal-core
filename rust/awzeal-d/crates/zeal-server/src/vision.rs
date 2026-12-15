@@ -331,11 +331,29 @@ pub fn prepare_multimodal_request(
                 }
                 if !blocks.is_empty() {
                     let joined = blocks.join("\n");
-                    txt = if txt.is_empty() {
+                    txt = if txt.trim().is_empty() {
                         joined
                     } else {
-                        format!("{txt}\n{joined}")
+                        format!("{txt}\n{joined}").trim().to_string()
                     };
+                }
+            }
+            if let Some(rc) = msg
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let trimmed = txt.trim_start();
+                let already_has_think = trimmed.len() >= 7
+                    && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"<think>");
+                if !already_has_think {
+                    if txt.trim().is_empty() {
+                        txt = format!("<think>\n{rc}\n</think>");
+                    } else {
+                        let body = txt.trim_start_matches(['\r', '\n']);
+                        txt = format!("<think>\n{rc}\n</think>\n{body}");
+                    }
                 }
             }
             append_text(

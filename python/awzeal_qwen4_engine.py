@@ -734,11 +734,15 @@ def format_qwen4_messages(
     injected_tools = False
     for msg in messages:
         role = str(msg.get("role", "user")).strip() or "user"
-        content = msg.get("content", "")
-        if isinstance(content, list):
+        raw_content = msg.get("content", "")
+        if raw_content is None:
+            content = ""
+        elif isinstance(raw_content, list):
             content = "".join(
-                p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+                p.get("text", "") if isinstance(p, dict) else str(p) for p in raw_content
             )
+        else:
+            content = str(raw_content)
         if role == "tool":
             parts.append(f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n")
             continue
@@ -754,13 +758,21 @@ def format_qwen4_messages(
                         if isinstance(fn_args, str):
                             try:
                                 fn_args = json.loads(fn_args)
-                            except Exception:
-                                pass
+                            except json.JSONDecodeError:
+                                fn_args = str(fn_args)
                         tc_blocks.append(
                             f'<tool_call>\n{json.dumps({"name": fn_name, "arguments": fn_args}, ensure_ascii=False)}\n</tool_call>'
                         )
-                joined = "\n".join(tc_blocks)
-                content = f"{content}\n{joined}".strip() if content else joined
+                if tc_blocks:
+                    joined = "\n".join(tc_blocks)
+                    content = f"{content}\n{joined}".strip() if content.strip() else joined
+            rc = str(msg.get("reasoning_content") or "").strip()
+            if rc and not content.lstrip().lower().startswith("<think>"):
+                if content.strip():
+                    body = content.lstrip("\r\n")
+                    content = f"<think>\n{rc}\n</think>\n{body}"
+                else:
+                    content = f"<think>\n{rc}\n</think>"
         if role == "system" and sys_tool_block and not injected_tools:
             content = f"{content}{sys_tool_block}"
             injected_tools = True
