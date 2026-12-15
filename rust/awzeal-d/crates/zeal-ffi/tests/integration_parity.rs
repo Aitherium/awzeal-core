@@ -612,6 +612,25 @@ fn test_python_parity_encode_decode_chatml_and_ple_on_real_gguf() {
         ChatMessage {
             role: "assistant".into(),
             content: Some(json!("")),
+            reasoning_content: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": "{\"city\": \"Tokyo\"}"
+                }
+            })]),
+            images: None,
+        },
+        ChatMessage::text("tool", "{\"temp_c\": 21}"),
+    ];
+    let msgs_with_reasoning_tools = vec![
+        ChatMessage::text("user", "Weather in Tokyo?"),
+        ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!("")),
+            reasoning_content: Some("Need to call get_weather for Tokyo.".into()),
             tool_calls: Some(vec![json!({
                 "id": "call_1",
                 "type": "function",
@@ -630,11 +649,19 @@ fn test_python_parity_encode_decode_chatml_and_ple_on_real_gguf() {
     let fmt_think = format_qwen4_messages(&msgs_basic, true, None, false).expect("format think");
     let fmt_tools = format_qwen4_messages(&msgs_with_tools, false, Some(&tools_def), false)
         .expect("format tools");
+    let fmt_reasoning_tools = format_qwen4_messages(
+        &msgs_with_reasoning_tools,
+        true,
+        Some(&tools_def),
+        false,
+    )
+    .expect("format reasoning tools");
 
     let mut all_inputs: Vec<String> = test_strings.iter().map(|s| (*s).to_string()).collect();
     all_inputs.push(fmt_no_think.clone());
     all_inputs.push(fmt_think.clone());
     all_inputs.push(fmt_tools.clone());
+    all_inputs.push(fmt_reasoning_tools.clone());
 
     // PLE test sequences including EOS-cut boundaries (248044)
     let ple_seqs: Vec<Vec<i32>> = vec![
@@ -652,6 +679,7 @@ fn test_python_parity_encode_decode_chatml_and_ple_on_real_gguf() {
         "ple_seqs": ple_seqs,
         "msgs_basic": msgs_basic,
         "msgs_with_tools": msgs_with_tools,
+        "msgs_with_reasoning_tools": msgs_with_reasoning_tools,
         "tools_def": tools_def,
     });
 
@@ -742,6 +770,7 @@ out = {
     "fmt_no_think": format_qwen4_messages(req["msgs_basic"], enable_thinking=False),
     "fmt_think": format_qwen4_messages(req["msgs_basic"], enable_thinking=True),
     "fmt_tools": format_qwen4_messages(req["msgs_with_tools"], enable_thinking=False, tools=req["tools_def"]),
+    "fmt_reasoning_tools": format_qwen4_messages(req["msgs_with_reasoning_tools"], enable_thinking=True, tools=req["tools_def"]),
 }
 print(json.dumps(out))
 "#;
@@ -774,6 +803,10 @@ print(json.dumps(out))
     assert_eq!(fmt_no_think, py_res["fmt_no_think"].as_str().unwrap());
     assert_eq!(fmt_think, py_res["fmt_think"].as_str().unwrap());
     assert_eq!(fmt_tools, py_res["fmt_tools"].as_str().unwrap());
+    assert_eq!(
+        fmt_reasoning_tools,
+        py_res["fmt_reasoning_tools"].as_str().unwrap()
+    );
 
     // 2. Exact token-for-token encode(), decode(), and incremental StreamDecoder parity
     let py_encoded = py_res["encoded"].as_array().unwrap();
@@ -944,6 +977,7 @@ fn test_incremental_utf8_split_emoji_and_vision_gate() {
             {"type": "text", "text": "What is in this image?"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         ])),
+        reasoning_content: None,
         tool_calls: None,
         images: None,
     };

@@ -757,6 +757,58 @@ pub fn parse_request_loop_steer(
     Ok(enabled)
 }
 
+fn is_reasoning_effort_enabled(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    !norm.is_empty() && !matches!(norm.as_str(), "none" | "off" | "disabled" | "0" | "false")
+}
+
+/// Resolve whether `<think>` mode is active for a `/v1/chat/completions` JSON request body.
+///
+/// Precedence:
+/// 1. Explicit `chat_template_kwargs.enable_thinking` bool ALWAYS wins (`true` or `false`).
+/// 2. Explicit top-level `enable_thinking` bool wins if `chat_template_kwargs.enable_thinking` is omitted.
+/// 3. Non-empty `chat_template_kwargs.reasoning_effort` string (when non-empty after trim) decides
+///    thinking (`true` unless lowercase value is `"none" | "off" | "disabled" | "0" | "false"`),
+///    overriding any top-level `reasoning_effort`.
+/// 4. Top-level `reasoning_effort` string (same disabled-value set).
+/// 5. Defaults to `false`.
+pub fn resolve_enable_thinking(body: &Value) -> bool {
+    let Some(map) = body.as_object() else {
+        return false;
+    };
+    let ctk = map.get("chat_template_kwargs").and_then(Value::as_object);
+
+    if let Some(explicit) = ctk
+        .and_then(|c| c.get("enable_thinking"))
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    if let Some(explicit) = map.get("enable_thinking").and_then(Value::as_bool) {
+        return explicit;
+    }
+
+    if let Some(effort) = ctk
+        .and_then(|c| c.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_reasoning_effort_enabled(effort);
+    }
+
+    if let Some(effort) = map
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_reasoning_effort_enabled(effort);
+    }
+
+    false
+}
+
 async fn handle_chat_completions(
     req: Request<Incoming>,
     headers: HeaderMap,
@@ -849,12 +901,7 @@ async fn handle_chat_completions(
         _ => Vec::new(),
     };
 
-    let enable_thinking = body
-        .get("chat_template_kwargs")
-        .and_then(Value::as_object)
-        .and_then(|ctk| ctk.get("enable_thinking"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let enable_thinking = resolve_enable_thinking(&body_val);
     let tools_opt = body.get("tools").and_then(Value::as_array).cloned();
     let has_tools = tools_opt.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
@@ -1384,5 +1431,89 @@ mod tests {
         let mut bad_hdr = HeaderMap::new();
         bad_hdr.insert("X-Awzeal-MoE-Eq4", HeaderValue::from_static("maybe"));
         assert!(parse_request_moe_routing(&bad_hdr, &empty_body, def, 256).is_err());
+    }
+
+    #[test]
+    fn resolve_enable_thinking_explicit_flag_always_wins() {
+        assert!(!resolve_enable_thinking(&json!({})));
+        assert!(!resolve_enable_thinking(&json!({"chat_template_kwargs": {}})));
+        assert!(resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": true}
+        })));
+        assert!(!resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": false}
+        })));
+        assert!(!resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "high"}
+        })));
+        assert!(!resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": false},
+            "reasoning_effort": "high"
+        })));
+        assert!(resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "none"}
+        })));
+        assert!(resolve_enable_thinking(&json!({"enable_thinking": true})));
+        assert!(!resolve_enable_thinking(&json!({
+            "enable_thinking": false,
+            "reasoning_effort": "high"
+        })));
+        assert!(!resolve_enable_thinking(&json!({
+            "enable_thinking": true,
+            "chat_template_kwargs": {"enable_thinking": false}
+        })));
+    }
+
+    #[test]
+    fn resolve_enable_thinking_honors_reasoning_effort_when_omitted() {
+        for eff in ["high", "medium", "low", "  HIGH  ", "minimal"] {
+            assert!(
+                resolve_enable_thinking(&json!({
+                    "chat_template_kwargs": {"reasoning_effort": eff}
+                })),
+                "expected ctk.reasoning_effort={eff:?} to enable thinking"
+            );
+            assert!(
+                resolve_enable_thinking(&json!({"reasoning_effort": eff})),
+                "expected top-level reasoning_effort={eff:?} to enable thinking"
+            );
+        }
+        assert!(resolve_enable_thinking(&json!({
+            "chat_template_kwargs": {"enable_thinking": null, "reasoning_effort": "high"}
+        })));
+    }
+
+    #[test]
+    fn resolve_enable_thinking_disabled_and_malformed_values() {
+        for eff in ["", "   ", "none", "NONE", " off ", "disabled", "0", "false", "FALSE"] {
+            assert!(
+                !resolve_enable_thinking(&json!({
+                    "chat_template_kwargs": {"reasoning_effort": eff}
+                })),
+                "expected ctk.reasoning_effort={eff:?} to keep thinking disabled"
+            );
+            assert!(
+                !resolve_enable_thinking(&json!({"reasoning_effort": eff})),
+                "expected top-level reasoning_effort={eff:?} to keep thinking disabled"
+            );
+        }
+        // Explicit ctk.reasoning_effort="none" overrides top-level "high"
+        assert!(!resolve_enable_thinking(&json!({
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": "none"}
+        })));
+        // Empty/null ctk.reasoning_effort falls through to top-level "high"
+        assert!(resolve_enable_thinking(&json!({
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": ""}
+        })));
+        assert!(resolve_enable_thinking(&json!({
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": null}
+        })));
+        // Malformed shapes never panic and default to false
+        assert!(!resolve_enable_thinking(&json!({"chat_template_kwargs": "bad"})));
+        assert!(!resolve_enable_thinking(&json!({"reasoning_effort": 123})));
+        assert!(!resolve_enable_thinking(&Value::Null));
     }
 }

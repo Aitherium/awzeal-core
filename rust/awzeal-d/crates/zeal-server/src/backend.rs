@@ -341,7 +341,7 @@ pub fn format_basic_qwen4_messages(
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("user");
-        let content = match m.get("content") {
+        let mut content = match m.get("content") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(parts)) => parts
                 .iter()
@@ -350,6 +350,26 @@ pub fn format_basic_qwen4_messages(
                 .join("\n"),
             _ => String::new(),
         };
+        if role == "assistant" {
+            if let Some(rc) = m
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let trimmed = content.trim_start();
+                let already_has_think = trimmed.len() >= 7
+                    && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"<think>");
+                if !already_has_think {
+                    if content.trim().is_empty() {
+                        content = format!("<think>\n{rc}\n</think>");
+                    } else {
+                        let body = content.trim_start_matches(['\r', '\n']);
+                        content = format!("<think>\n{rc}\n</think>\n{body}");
+                    }
+                }
+            }
+        }
         out.push_str("<|im_start|>");
         out.push_str(role);
         out.push('\n');
