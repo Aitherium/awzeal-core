@@ -108,7 +108,7 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="Qwen3 0.6B embed Q8_0 GGUF")
     ap.add_argument("--lib", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "libawzeal_embed.so"))
     ap.add_argument("--alias", default="aither-code-embed")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8229)
     a = ap.parse_args()
 
