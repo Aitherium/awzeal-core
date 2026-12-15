@@ -21,15 +21,108 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 GGML_BLOCK = {
-    0: (1, 4),    # F32
-    1: (1, 2),    # F16
-    6: (32, 22),  # Q5_0
-    8: (32, 34),  # Q8_0
-    12: (256, 144),  # Q4_K
-    14: (256, 210),  # Q6_K
-    30: (1, 2),   # BF16
-    143: (128, 28),  # PTQ1_0
+    0: (1, 4),      # F32
+    1: (1, 2),      # F16
+    6: (32, 22),    # Q5_0
+    7: (32, 24),    # Q5_1
+    8: (32, 34),    # Q8_0
+    12: (256, 144), # Q4_K
+    14: (256, 210), # Q6_K
+    20: (32, 18),   # IQ4_NL
+    30: (1, 2),     # BF16
+    142: (128, 34), # PQ2_0
+    143: (128, 28), # PTQ1_0
 }
+
+# Supported per_layer_token_embd.weight dtypes -> exact bytes per 128-dim PLE head row
+PLE_TYPE_ROW_BYTES: Dict[int, int] = {
+    0: 512,   # F32
+    1: 256,   # F16
+    6: 88,    # Q5_0
+    7: 96,    # Q5_1
+    8: 136,   # Q8_0
+    20: 72,   # IQ4_NL
+    30: 256,  # BF16
+}
+
+PLE_TYPE_NAMES: Dict[int, str] = {
+    0: "F32",
+    1: "F16",
+    6: "Q5_0",
+    7: "Q5_1",
+    8: "Q8_0",
+    20: "IQ4_NL",
+    30: "BF16",
+}
+
+
+def resolve_ple_source(
+    main_gguf: str,
+    main_meta: dict,
+    main_tensors: dict,
+    main_data_off: int,
+    ple_file: str = "",
+) -> Tuple[str, int, int, int, int, tuple, bool]:
+    """Resolve `per_layer_token_embd.weight` from either an external sidecar GGUF or main GGUF.
+
+    Merges any missing `qwen4exp.ple.*` metadata keys from the sidecar into `main_meta`.
+    Returns: `(ple_path, ple_type, row_bytes, ple_file_off, ple_nbytes, ple_dims, is_sidecar)`.
+    """
+    resolved_ple = (ple_file or os.environ.get("AWZEAL_PLE_FILE", "")).strip()
+    if resolved_ple:
+        s_meta, s_tensors, s_data_off = parse_gguf(resolved_ple)
+        if "per_layer_token_embd.weight" not in s_tensors:
+            raise RuntimeError(
+                f"External PLE sidecar {resolved_ple!r} does not contain 'per_layer_token_embd.weight'"
+            )
+        for k, v in s_meta.items():
+            if k.startswith("qwen4exp.ple.") and k not in main_meta:
+                main_meta[k] = v
+        dims, ple_type, ple_off, ple_nbytes = s_tensors["per_layer_token_embd.weight"]
+        ple_type = int(ple_type)
+        row_bytes = PLE_TYPE_ROW_BYTES.get(ple_type)
+        if row_bytes is None:
+            raise ValueError(
+                f"Unsupported PLE dtype ggml_type={ple_type} in {resolved_ple!r}; "
+                f"supported: {sorted(PLE_TYPE_ROW_BYTES.keys())}"
+            )
+        return (resolved_ple, ple_type, row_bytes, s_data_off + ple_off, ple_nbytes, tuple(dims), True)
+
+    if "per_layer_token_embd.weight" not in main_tensors:
+        raise RuntimeError(
+            f"Model GGUF {main_gguf!r} has no 'per_layer_token_embd.weight' (body-only GGUF); "
+            "pass --ple-file <sidecar.gguf> or set AWZEAL_PLE_FILE"
+        )
+    dims, ple_type, ple_off, ple_nbytes = main_tensors["per_layer_token_embd.weight"]
+    ple_type = int(ple_type)
+    row_bytes = PLE_TYPE_ROW_BYTES.get(ple_type)
+    if row_bytes is None:
+        raise ValueError(
+            f"Unsupported PLE dtype ggml_type={ple_type} in {main_gguf!r}; "
+            f"supported: {sorted(PLE_TYPE_ROW_BYTES.keys())}"
+        )
+    return (main_gguf, ple_type, row_bytes, main_data_off + ple_off, ple_nbytes, tuple(dims), False)
+
+
+def bind_ple_type(lib: ctypes.CDLL, handle: ctypes.c_void_p, ple_type: int, lib_name: str = "") -> None:
+    """Bind the PLE tensor dtype on the native backend; fail-fast if non-Q5_0 and symbol missing."""
+    ple_type = int(ple_type)
+    if ple_type not in PLE_TYPE_ROW_BYTES:
+        raise ValueError(f"Unsupported PLE dtype ggml_type={ple_type}")
+    if hasattr(lib, "q4_set_ple_type"):
+        lib.q4_set_ple_type.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.q4_set_ple_type.restype = ctypes.c_int
+        rc = int(lib.q4_set_ple_type(handle, ple_type))
+        if rc != 0:
+            raise RuntimeError(
+                f"{lib_name or 'backend'} rejected ple_type={ple_type} "
+                f"({PLE_TYPE_NAMES.get(ple_type, 'UNKNOWN')}) with rc={rc}"
+            )
+    elif ple_type != 6:
+        raise RuntimeError(
+            f"{lib_name or 'backend'} does not export q4_set_ple_type; "
+            f"cannot load non-Q5_0 PLE dtype={ple_type} ({PLE_TYPE_NAMES.get(ple_type, 'UNKNOWN')})"
+        )
 
 
 # =========================== Minimal GPT-2 Byte-Level BPE ===========================
@@ -225,11 +318,21 @@ def parse_gguf(path: str) -> Tuple[dict, dict, int]:
 # =========================== Qwen4 Engine Wrapper ===========================
 
 class AwzealQwen4Engine:
-    def __init__(self, gguf_path: str, lib_path: str = "/opt/awzeal/out-bonsai/libawzeal_qwen4_gguf.so", max_ctx: int = 2048, gpu_exp_layers: int = -1, ple_in_ram: bool = True):
+    def __init__(self, gguf_path: str, lib_path: str = "/opt/awzeal/out-bonsai/libawzeal_qwen4_gguf.so", max_ctx: int = 2048, gpu_exp_layers: int = -1, ple_in_ram: bool = True, ple_file: str = ""):
         t0 = time.perf_counter()
         self.gguf_path = gguf_path
         self.meta, self.tensors, self.data_off = parse_gguf(gguf_path)
         assert self.meta.get("general.architecture") == "qwen4exp"
+
+        (
+            self.ple_path,
+            self.ple_type,
+            self.ple_row_bytes,
+            self.ple_file_off,
+            self.ple_nbytes,
+            self.ple_dims,
+            self.ple_is_sidecar,
+        ) = resolve_ple_source(gguf_path, self.meta, self.tensors, self.data_off, ple_file=ple_file)
 
         self.tok = Qwen4Tokenizer(
             self.meta["tokenizer.ggml.tokens"],
@@ -301,7 +404,10 @@ class AwzealQwen4Engine:
         )
 
         # Keep PLE table strictly 0 B VRAM — preload into DDR5 RAM when ple_in_ram=True (eliminates 9p DrvFS page faults!)
-        _, _, ple_off, ple_nbytes = self.tensors["per_layer_token_embd.weight"]
+        bind_ple_type(self.lib, self.handle, self.ple_type, os.path.basename(lib_path))
+        self._ple_fd = os.open(self.ple_path, os.O_RDONLY) if self.ple_is_sidecar else self._fd
+        self._ple_mm = None
+        ple_nbytes = self.ple_nbytes
         self._ple_buf = None
         if ple_in_ram:
             t_ple0 = time.perf_counter()
@@ -310,16 +416,27 @@ class AwzealQwen4Engine:
             done = 0
             chunk = 64 * 1024 * 1024
             while done < ple_nbytes:
-                blk = os.pread(self._fd, min(chunk, ple_nbytes - done), self.data_off + ple_off + done)
+                blk = os.pread(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
                 if not blk:
                     break
                 mv[done:done + len(blk)] = blk
                 done += len(blk)
             self._ple_buf = buf
             self.ple_ptr = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self._ple_buf)))
-            print(f"[awzeal-qwen4] PLE preloaded into DDR5 RAM ({ple_nbytes/1024**3:.2f} GiB, 0 B VRAM) in {time.perf_counter()-t_ple0:.1f}s", flush=True)
+            src_tag = f"sidecar {os.path.basename(self.ple_path)}" if self.ple_is_sidecar else "embedded"
+            print(
+                f"[awzeal-qwen4] PLE preloaded into DDR5 RAM ({ple_nbytes/1024**3:.2f} GiB, "
+                f"{PLE_TYPE_NAMES.get(self.ple_type, self.ple_type)} {self.ple_row_bytes} B/row, "
+                f"{src_tag}, 0 B VRAM) in {time.perf_counter()-t_ple0:.1f}s",
+                flush=True,
+            )
         else:
-            self.ple_ptr = ctypes.c_void_p(self._base_addr + self.data_off + ple_off)
+            if self.ple_is_sidecar:
+                self._ple_mm = mmap.mmap(self._ple_fd, 0, access=mmap.ACCESS_COPY)
+                ple_base = ctypes.addressof(ctypes.c_char.from_buffer(self._ple_mm))
+                self.ple_ptr = ctypes.c_void_p(ple_base + self.ple_file_off)
+            else:
+                self.ple_ptr = ctypes.c_void_p(self._base_addr + self.ple_file_off)
 
         # Upload globals + 40 layers via sequential os.pread (avoids slow 4KB 9p mmap page faults!)
         gpu_bytes = 0

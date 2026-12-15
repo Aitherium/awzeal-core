@@ -180,7 +180,11 @@ class AwzealPTQ1ExpertParam(nn.Module):
         return w_q.transpose(self.k_axis, -1).contiguous() if transposed else w_q
 
     @torch.no_grad()
-    def export_rotated_ternary_and_scales(self, W: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+    def export_rotated_ternary_and_scales(
+        self,
+        W: torch.Tensor,
+        scale_mode: str = "refit",
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """Return (trits int8 [-1,0,+1], scales float16) in Hadamard-rotated [..., K] layout."""
         transposed = (self.k_axis != -1 and self.k_axis != (W.ndim - 1))
         w = W.detach().float()
@@ -191,11 +195,14 @@ class AwzealPTQ1ExpertParam(nn.Module):
         wg = w_rot.reshape(*w_rot.shape[:-1], w_rot.shape[-1] // g, g)
         s = self.scale.detach().float().abs().clamp(min=1e-5)
         q = torch.clamp(torch.round(wg / s), -1.0, 1.0).to(torch.int8)
-        # Refit closed-form optimal scale per block for minimum reconstruction MSE
-        num = (wg * q.float()).sum(dim=-1)
-        den = (q.float() * q.float()).sum(dim=-1).clamp(min=1.0)
-        s_opt = (num / den).clamp(min=1e-6).to(torch.float16)
-        return q.reshape_as(w_rot).cpu().numpy(), s_opt.cpu().numpy()
+        if str(scale_mode).lower() == "trained":
+            s_out = s.squeeze(-1).clamp(min=1e-6).to(torch.float16)
+        else:
+            # Refit closed-form optimal scale per block for minimum reconstruction MSE
+            num = (wg * q.float()).sum(dim=-1)
+            den = (q.float() * q.float()).sum(dim=-1).clamp(min=1.0)
+            s_out = (num / den).clamp(min=1e-6).to(torch.float16)
+        return q.reshape_as(w_rot).cpu().numpy(), s_out.cpu().numpy()
 
 
 # =========================== Bit-Exact PTQ1_0 Packer (Matches awzeal_quant.py / bonsai.c) ===========================
@@ -508,38 +515,100 @@ def set_quant_mode(hooks: List[AwzealPTQ1ExpertParam], enabled: bool) -> None:
         h.quant_enabled = enabled
 
 
+def attach_router_dropout(model: nn.Module, dropout_p: float) -> int:
+    """Attach training-only dropout hooks to MoE router gates to regularize routing collapse."""
+    if dropout_p <= 0.0:
+        return 0
+    attached = 0
+    for mod_name, mod in model.named_modules():
+        if not isinstance(mod, nn.Linear):
+            continue
+        if (
+            (mod_name.endswith(".mlp.gate") or mod_name.endswith(".router"))
+            and "shared" not in mod_name
+        ):
+            def _hook(m, _inp, out, _p=float(dropout_p)):
+                if m.training and torch.is_tensor(out):
+                    return F.dropout(out, p=_p, training=True)
+                return out
+
+            mod.register_forward_hook(_hook)
+            attached += 1
+    if attached:
+        print(f"[QAT] Attached router_dropout={dropout_p} to {attached} MoE router gates.", flush=True)
+    return attached
+
+
 def chunked_kl_ce_loss(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
     labels: torch.Tensor,
     chunk_tokens: int = 64,
     ce_weight: float = 0.05,
+    kl_mode: str = "symmetric",
+    loss_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, float, float]:
-    """Memory-safe chunked Forward+Reverse KL + small CE loss over 248,320 vocab."""
-    # Shift next-token prediction
+    """Memory-safe chunked Forward/Reverse/Symmetric KL + optional CE over 248,320 vocab."""
     s_flat = student_logits[:, :-1, :].reshape(-1, student_logits.size(-1))
     t_flat = teacher_logits[:, :-1, :].reshape(-1, teacher_logits.size(-1))
     y_flat = labels[:, 1:].reshape(-1)
+    m_flat = (
+        loss_mask[:, 1:].reshape(-1).to(device=s_flat.device, dtype=torch.float32)
+        if loss_mask is not None
+        else None
+    )
     N = s_flat.size(0)
+    denom = (
+        float(m_flat.sum().item())
+        if m_flat is not None
+        else float(N)
+    )
+    if denom <= 0.0:
+        return student_logits.new_zeros((), dtype=torch.float32), 0.0, 0.0
+
+    mode = str(kl_mode or "symmetric").lower()
     total_loss = student_logits.new_zeros((), dtype=torch.float32)
-    kl_fwd_acc = 0.0
+    kl_metric_acc = 0.0
     ce_acc = 0.0
     for i in range(0, N, chunk_tokens):
         sc = s_flat[i:i + chunk_tokens].float()
         tc = t_flat[i:i + chunk_tokens].float()
         yc = y_flat[i:i + chunk_tokens]
-        weight = sc.size(0) / float(N)
+        mc = m_flat[i:i + chunk_tokens] if m_flat is not None else None
+        if mc is not None and float(mc.sum().item()) <= 0.0:
+            continue
+
         log_ps = F.log_softmax(sc, dim=-1)
         log_pt = F.log_softmax(tc, dim=-1)
         ps = log_ps.exp()
         pt = log_pt.exp()
-        kl_fwd = (pt * (log_pt - log_ps)).sum(dim=-1).mean()
-        kl_rev = (ps * (log_ps - log_pt)).sum(dim=-1).mean()
-        ce = F.cross_entropy(sc, yc)
-        total_loss = total_loss + weight * (0.5 * kl_fwd + 0.5 * kl_rev + ce_weight * ce)
-        kl_fwd_acc += weight * float(kl_fwd.detach())
-        ce_acc += weight * float(ce.detach())
-    return total_loss, kl_fwd_acc, ce_acc
+        kl_fwd_tok = (pt * (log_pt - log_ps)).sum(dim=-1)
+        kl_rev_tok = (ps * (log_ps - log_pt)).sum(dim=-1)
+        ce_tok = F.cross_entropy(sc, yc, reduction="none")
+
+        if mode == "reverse":
+            kl_tok = kl_rev_tok
+        elif mode == "forward":
+            kl_tok = kl_fwd_tok
+        else:
+            kl_tok = 0.5 * kl_fwd_tok + 0.5 * kl_rev_tok
+
+        if mc is not None:
+            kl_sum = (kl_tok * mc).sum() / denom
+            ce_sum = (ce_tok * mc).sum() / denom
+            metric_tok = (kl_rev_tok if mode == "reverse" else kl_fwd_tok) * mc
+            kl_metric_acc += float(metric_tok.sum().detach()) / denom
+            ce_acc += float(ce_sum.detach())
+            total_loss = total_loss + kl_sum + ce_weight * ce_sum
+        else:
+            weight = sc.size(0) / denom
+            kl_mean = kl_tok.mean()
+            ce_mean = ce_tok.mean()
+            metric_mean = kl_rev_tok.mean() if mode == "reverse" else kl_fwd_tok.mean()
+            total_loss = total_loss + weight * (kl_mean + ce_weight * ce_mean)
+            kl_metric_acc += weight * float(metric_mean.detach())
+            ce_acc += weight * float(ce_mean.detach())
+    return total_loss, kl_metric_acc, ce_acc
 
 
 # =========================== Sovereign Local Corpus Loader (Zero HF Dependency) ===========================
@@ -702,6 +771,7 @@ def export_experts_safetensors(
     quant_policy: str = "qwen4-mote-ptq1-kl-qat",
     hadamard_block: int = 512,
     prune_experts: int = 0,
+    scale_mode: str = "refit",
 ) -> Path:
     """Export trained Hadamard-rotated PTQ1_0 packed byte blobs + metadata JSON (MoE 3D or dense 2D)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -712,6 +782,7 @@ def export_experts_safetensors(
         "ggml_type": 143,
         "quant_policy": quant_policy,
         "prune_experts": int(prune_experts),
+        "scale_mode": str(scale_mode),
         "tensors": {},
     }
     offset = 0
@@ -724,7 +795,10 @@ def export_experts_safetensors(
                 if not isinstance(hook, AwzealPTQ1ExpertParam):
                     continue
                 orig_w = plist.original
-                trits, scales = hook.export_rotated_ternary_and_scales(orig_w)
+                trits, scales = hook.export_rotated_ternary_and_scales(
+                    orig_w,
+                    scale_mode=scale_mode,
+                )
                 digits = [int(tok) for tok in mod_name.split(".") if tok.isdigit()]
                 layer_id = digits[0] if digits else 0
                 # Case 1: 3D fused MoE experts [E, M, K]
@@ -941,9 +1015,205 @@ def patch_base_gguf_with_ptq1(base_gguf: Path, expert_manifest: Path, out_gguf: 
     return out_gguf
 
 
+# =========================== On-Policy GKD Phase (v2.2) ===========================
+
+def _import_gkd_rollout():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import awzeal_gkd_rollout as gkd_mod
+    return gkd_mod
+
+
+def run_on_policy_gkd_phase(
+    model,
+    tokenizer,
+    hooks: List[AwzealPTQ1ExpertParam],
+    w_params: List[torch.nn.Parameter],
+    s_params: List[torch.nn.Parameter],
+    opt,
+    args,
+    *,
+    device_in,
+    t_start: float,
+    log_path: Path,
+) -> dict:
+    """Run post-QAT on-policy student-rollout reverse-KL GKD (single-turn >=2048 + multi-turn).
+
+    When `--gkd-rollout-backend awzeal_d`, queries `awzeal-d` (`loop_steer=False`, >100 tok/s)
+    and FAILS CLOSED if `/health` is unreachable instead of silently burning eager PyTorch time.
+    """
+    gkd_mod = _import_gkd_rollout()
+    backend = str(args.gkd_rollout_backend).lower()
+    harvest_path = Path(args.gkd_harvest_log) if str(args.gkd_harvest_log or "").strip() else None
+    seq_cap = max(int(args.seq_len), int(args.gkd_rollout_max_tokens))
+
+    transcripts: List[List[dict]] = []
+    rollout_stats: dict = {"backend": backend}
+
+    if backend == "awzeal_d":
+        client = gkd_mod.AwzealDRolloutClient(
+            args.gkd_awzeal_url,
+            args.gkd_awzeal_model,
+            timeout=300,
+        )
+        ok, detail = client.check_health()
+        if not ok:
+            raise RuntimeError(
+                f"--gkd-rollout-backend=awzeal_d health check failed at "
+                f"{args.gkd_awzeal_url}: {detail}. Start awzeal-d or pass "
+                "--gkd-rollout-backend pytorch explicitly."
+            )
+        print(
+            f"[GKD] Collecting fast awzeal-d rollouts from {args.gkd_awzeal_url} "
+            f"(max_tokens={args.gkd_rollout_max_tokens}, multi_turn={args.gkd_multi_turn}, "
+            f"max_turns={args.gkd_max_turns}, loop_steer=False)...",
+            flush=True,
+        )
+        transcripts, rstats = gkd_mod.collect_awzeal_d_rollout_transcripts(
+            client,
+            prompt_suite=args.gkd_prompt_suite,
+            rollout_max_tokens=int(args.gkd_rollout_max_tokens),
+            multi_turn_enabled=bool(args.gkd_multi_turn),
+            max_turns=int(args.gkd_max_turns),
+            harvest_log_path=harvest_path,
+        )
+        rollout_stats.update(rstats)
+    else:
+        single_prompts, _agent_tasks = gkd_mod.select_gkd_prompts(args.gkd_prompt_suite)
+        model.eval()
+        set_quant_mode(hooks, True)
+        with torch.no_grad(), parametrize.cached():
+            for item in single_prompts:
+                if (time.monotonic() - t_start) / 60.0 >= args.max_minutes:
+                    break
+                chat = f"<|im_start|>user\n{item['prompt']}<|im_end|>\n<|im_start|>assistant\n"
+                ids = tokenizer.encode(chat, return_tensors="pt").to(device_in)
+                gen = model.generate(
+                    ids,
+                    max_new_tokens=int(args.gkd_rollout_max_tokens),
+                    do_sample=True,
+                    temperature=0.6,
+                    top_p=0.95,
+                    use_cache=True,
+                )
+                comp = tokenizer.decode(gen[0, ids.shape[1]:], skip_special_tokens=False)
+                transcripts.append(
+                    [
+                        {"role": "user", "content": item["prompt"]},
+                        {"role": "assistant", "content": comp},
+                    ]
+                )
+        rollout_stats["single_turn_rollouts"] = len(transcripts)
+        if harvest_path is not None:
+            harvested = gkd_mod.load_loop_steer_harvest(harvest_path)
+            for rec in harvested:
+                transcripts.append(rec["messages"])
+            rollout_stats["harvest_records"] = len(harvested)
+
+    encoded: List[Tuple[List[int], List[int]]] = []
+    for msgs in transcripts:
+        ids, mask = gkd_mod.tokenize_messages_with_assistant_mask(
+            tokenizer,
+            msgs,
+            max_seq_len=seq_cap,
+        )
+        if len(ids) >= 8 and sum(mask[1:]) > 0:
+            encoded.append((ids, mask))
+
+    if not encoded:
+        raise RuntimeError("[GKD] No valid assistant-masked rollout sequences produced for GKD!")
+
+    # Scale optimizer LR gently for GKD polish so AitherBench stays intact while loops collapse.
+    lr_scale = max(0.05, float(args.gkd_lr_scale))
+    for pg in opt.param_groups:
+        pg["lr"] = float(pg["lr"]) * lr_scale
+
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    steps_done = 0
+    kl_history: List[float] = []
+
+    for g_step in range(1, int(args.gkd_steps) + 1):
+        if (time.monotonic() - t_start) / 60.0 >= args.max_minutes:
+            print(
+                f"[GKD] Reached --max-minutes={args.max_minutes:.1f} at gkd_step={g_step}; stopping cleanly.",
+                flush=True,
+            )
+            break
+
+        step_t0 = time.monotonic()
+        seq_ids, seq_mask = encoded[(g_step - 1) % len(encoded)]
+        inp = torch.tensor([seq_ids], dtype=torch.long, device=device_in)
+        lmask = torch.tensor([seq_mask], dtype=torch.float32, device=device_in)
+
+        with torch.no_grad():
+            set_quant_mode(hooks, False)
+            t_logits = model(inp).logits.detach()
+        set_quant_mode(hooks, True)
+        s_logits = model(inp).logits
+        dev = s_logits.device
+        loss, kl_val, _ = chunked_kl_ce_loss(
+            s_logits,
+            t_logits.to(dev),
+            inp.to(dev),
+            chunk_tokens=64,
+            ce_weight=0.0,
+            kl_mode=args.gkd_kl_mode,
+            loss_mask=lmask.to(dev),
+        )
+        loss.backward()
+        gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        steps_done += 1
+        kl_history.append(kl_val)
+        dt = time.monotonic() - step_t0
+        del t_logits, s_logits, loss
+
+        if g_step <= 5 or g_step % 10 == 0 or g_step == int(args.gkd_steps):
+            print(
+                f"[GKD {g_step:4d}/{args.gkd_steps}] kl_{args.gkd_kl_mode}={kl_val:.5f} "
+                f"seq_toks={len(seq_ids)} asst_toks={int(sum(seq_mask))} "
+                f"gnorm={gnorm:.2f} dt={dt:.2f}s elapsed={(time.monotonic()-t_start)/60:.1f}m",
+                flush=True,
+            )
+            with open(log_path, "a") as lf:
+                lf.write(
+                    json.dumps(
+                        {
+                            "phase": "on_policy_gkd",
+                            "gkd_step": g_step,
+                            "kl_mode": args.gkd_kl_mode,
+                            "gkd_kl": round(kl_val, 6),
+                            "seq_toks": len(seq_ids),
+                            "asst_toks": int(sum(seq_mask)),
+                            "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+                        }
+                    )
+                    + "\n"
+                )
+
+    return {
+        "enabled": True,
+        "backend": backend,
+        "kl_mode": args.gkd_kl_mode,
+        "prompt_suite": args.gkd_prompt_suite,
+        "multi_turn": bool(args.gkd_multi_turn),
+        "max_turns": int(args.gkd_max_turns),
+        "rollout_max_tokens": int(args.gkd_rollout_max_tokens),
+        "rollout_stats": rollout_stats,
+        "sequences_loaded": len(encoded),
+        "steps_completed": steps_done,
+        "kl_first": round(kl_history[0], 6) if kl_history else None,
+        "kl_last": round(kl_history[-1], 6) if kl_history else None,
+    }
+
+
 # =========================== Main QAT Loop ===========================
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="Local snapshot dir (from aitherkvcache / local SSD cache)")
     ap.add_argument("--corpus-jsonl", required=True, help="Local sovereign AitherOS JSONL training corpus")
@@ -967,7 +1237,12 @@ def main() -> int:
     ap.add_argument("--chunked-h2d-mb", type=int, default=16, help="Chunk size in MiB for single-GPU H2D copy (prevents GB10 co-resident copy starvation)")
     ap.add_argument("--no-frozen-teacher", action="store_true", help="Disable frozen BF16 teacher buffer on smaller VRAM boxes")
     ap.add_argument("--dry-inspect", action="store_true", help="Inspect wrapped expert modules and exit")
-    args = ap.parse_args()
+    _import_gkd_rollout().add_gkd_cli_args(ap)
+    return ap
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     # Enforce 100% sovereign offline mode — ZERO HuggingFace Hub HTTP calls or 429 stalls during training!
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1127,8 +1402,16 @@ def main() -> int:
             frozen_teacher=(not args.no_frozen_teacher),
         )
     assert len(hooks) > 0, f"No tensors were wrapped for policy={args.quant_policy}! Inspect model.named_modules()."
+    if args.router_dropout > 0.0:
+        attach_router_dropout(model, args.router_dropout)
     if args.dry_inspect:
-        print(f"[DRY-INSPECT] OK — wrapped {len(hooks)} expert tensors. Sample: {meta_records[:6]}", flush=True)
+        print(
+            f"[DRY-INSPECT] OK — wrapped {len(hooks)} expert tensors "
+            f"(scale_mode={args.scale_mode}, router_dropout={args.router_dropout}, "
+            f"on_policy_gkd={args.on_policy_gkd}, gkd_backend={args.gkd_rollout_backend}). "
+            f"Sample: {meta_records[:6]}",
+            flush=True,
+        )
         return 0
 
     # Find input device
@@ -1242,8 +1525,27 @@ def main() -> int:
                     quant_policy=f"{args.quant_policy}-kl-qat",
                     hadamard_block=args.hadamard_block,
                     prune_experts=args.prune_experts,
+                    scale_mode=args.scale_mode,
                 )
             model.train()
+
+    gkd_summary: dict = {"enabled": False}
+    if args.on_policy_gkd and int(args.gkd_steps) > 0:
+        if (time.monotonic() - t_start) / 60.0 < args.max_minutes:
+            gkd_summary = run_on_policy_gkd_phase(
+                model,
+                tok,
+                hooks,
+                w_params,
+                s_params,
+                opt,
+                args,
+                device_in=device_in,
+                t_start=t_start,
+                log_path=log_path,
+            )
+        else:
+            gkd_summary = {"enabled": True, "skipped": "max_minutes_reached"}
 
     # Final export + GGUF packing
     print("[QAT] Training loop complete — exporting final PTQ1_0 tensors...", flush=True)
@@ -1252,6 +1554,7 @@ def main() -> int:
         quant_policy=f"{args.quant_policy}-kl-qat",
         hadamard_block=args.hadamard_block,
         prune_experts=args.prune_experts,
+        scale_mode=args.scale_mode,
     )
     final_eval = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
     final_smoke = smoke_generate(model, tok, hooks, device_in)
@@ -1279,6 +1582,9 @@ def main() -> int:
         "model": args.model,
         "corpus_jsonl": args.corpus_jsonl,
         "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+        "scale_mode": args.scale_mode,
+        "router_dropout": args.router_dropout,
+        "on_policy_gkd": gkd_summary,
         "step0_eval": m0,
         "final_eval": final_eval,
         "kl_reduction_x": round(m0["val_kl_fwd"] / max(final_eval["val_kl_fwd"], 1e-9), 2),

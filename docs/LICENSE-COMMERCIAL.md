@@ -31,6 +31,12 @@ Terms are agreed case by case. They usually include:
 - optional access to Aitherium's production deployments of the full sovereign distribution (**awnix**, **AitherOS**, **awdk** and **awsh**): production 3-plane kernel boundary, `AitherSecrets` integration, signed-ontology-slab tooling, `AitherKVCache` fleet orchestration and multi-node mesh routing. The techniques behind these, for example D3/D11 and D12, are still described publicly in `DEFENSIVE_PUBLICATION.md`, and the reference code shipped here stays available under this repository's licences;
 - the warranty and indemnification terms that both parties agree.
 
+## AitherZeal-35B Weights, Adapter Redistribution & OEM Runtime Bundling
+
+- **Upstream base model & licence:** `AitherZeal-35B` (`Qwen4-35B-A3B`) builds on the upstream Qwen4-35B-A3B open-weight release (Apache-2.0) and PrismML PTQ1_0 ternary/QAT methodology. LoRA adapters you train on your own datasets (`adapter.gguf`) belong to you — Aitherium asserts **zero** copyright claim over independently trained adapter weights.
+- **Redistributing adapters trained for AitherZeal-35B:** You may freely distribute your own LoRA adapter weights (`adapter.gguf`) for personal, open-source, or commercial end-user products, provided you preserve upstream Apache-2.0 attribution (`NOTICE`) for the base model weights if redistributed alongside them.
+- **Bundling the `awzeal-core` runtime inside a desktop/OEM product:** Under AGPL-3.0-or-later, bundling `awzeal-core` requires offering complete corresponding source for any modifications; for closed-source OEM desktop/appliance distribution (e.g., bundling `libawzeal_qwen4_v2.dll` inside a commercial Windows application), Aitherium issues a written OEM commercial grant via `david@aitherium.com` (royalty-free developer/partner tiers available for ecosystem builders).
+
 ## Contact
 
 **Aitherium** — `david@aitherium.com`

@@ -1,19 +1,49 @@
 # awzeal
 
-**A zero-PyTorch, zero-llama.cpp-runtime C/CUDA inference engine for ternary and hybrid (Gated DeltaNet + attention) language models, with co-resident vision, embeddings, speech and other modality kernels in one CUDA context.**
+**A zero-PyTorch, zero-llama.cpp-runtime C/CUDA/Vulkan/HIP inference engine for ternary and hybrid (Gated DeltaNet + attention) language models, with co-resident vision, embeddings, speech and other modality kernels in one context.**
 
 From `v1.1` onward, `main` is dual-licensed under **`AGPL-3.0-or-later`** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)) **or** a **commercial license from Aitherium** (see [`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)). The tag **`v1.0.0`** stays available under **Apache-2.0** for good, as the permanent defensive-publication baseline. Every technique in the engine is also written up in [`DEFENSIVE_PUBLICATION.md`](DEFENSIVE_PUBLICATION.md), so it stays free for everyone to use and nobody can patent it.
 
 > **Licensing history.** This repository was first published as GPL-3.0 (2026-12-01/02, `fe91713`, `9848b80`). It was then relicensed to Apache-2.0, and the rest of the engine was added (server, scheduler, modality kernels, export tools and tests) and released as **`v1.0.0`** (`f956fdb`). Work after `v1.0.0` on `main` is licensed **`AGPL-3.0-or-later` OR the Aitherium Commercial License**. The Apache-2.0 grant for `v1.0.0` cannot be revoked, and techniques D1–D18 stay public prior art.
+
+## Quickstart — Run AitherZeal-35B in One Command
+
+Stop hand-rolling CUDA, Docker exports, or Python wrappers. One line sets up clean `awnix` WSL2 (Windows), installs minimal CUDA 12.9 compiler/cuBLAS + Rust, compiles only the 3 required artifacts (`libawzeal_qwen4_v2.so`, `libawzeal_ple_cache.so`, `awzeal-d`) for your exact GPU SM arch, parallel-fetches & SHA-256 verifies the matching AitherZeal-35B GGUF onto native ext4, installs `awsh` v4, and proves `/health` + `batch=1` + clean VRAM unload:
+
+```powershell
+# Windows 10/11 (NVIDIA 12 GB+ via clean awnix WSL2 — zero Docker, zero admin):
+irm a30.run/zeal | iex
+```
+
+```bash
+# Linux / WSL2 (NVIDIA 12 GB+):
+curl -fsSL a30.sh/zeal | sh
+```
+
+- **Auto GPU tiering:** selects **`128e`** (`5.49 GiB` GPU weights, fits 12–16 GB cards like RTX 4060 Ti 16GB / 4070 Ti Super / 4080 / 5070 Laptop) when VRAM `< 20 GB`, or **`256e`** (`8.81 GiB` GPU weights) on 24 GB+ GPUs (`RTX 4090` / `5090` / `DGX Spark`).
+- **Overrides:** set `ZEAL_MODEL=128e|256e|v3`, `ZEAL_CUDA_ARCHS=89|120|121`, `ZEAL_PORT=8126`, or `ZEAL_DRY_RUN=1` before running.
+- **Full `awzeal-d` + WSL2 guide:** [`rust/awzeal-d/README.md`](rust/awzeal-d/README.md) · **Playbook source:** [`Aitherium/AitherZero` `awzeal-wsl.psd1`](https://github.com/Aitherium/AitherZero/blob/main/library/playbooks/awzeal-wsl.psd1).
+
+### Verified AitherZeal-35B Weights (All Ready on Public Mirrors)
+
+| Preset | File | GPU Weights | Full GGUF Size | SHA-256 | Public Download |
+|---|---|---|---|---|---|
+| **`128e`** *(12–16 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
+| **`256e`** *(24 GB+ GPUs)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
+| **`v3`** *(24 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
+
+> **Place GGUFs on native Linux ext4** (e.g., `/var/lib/aither/models/aitherzeal-35b/`), never on Windows `/mnt/c` (9p DrvFS stalls SSD-LRU PLE table reads).
 
 ## What's inside
 
 | Path | Contents |
 |---|---|
 | `src/portable/` | `bonsai.c` is the freestanding C core (no libc, caller-supplied arena). It loads GGUF Qwen3 / Qwen3.5 / Ternary-Bonsai models with PTQ1_0, PQ2_0, Q2_0, Q1_0 and Q8_0 weights, and does BPE tokenization, AVX2 (x86-64) and portable scalar (aarch64) matmuls and Gated DeltaNet. |
-| `src/cuda/` | CUDA backends. `awzeal_cuda_hooks.cu` is the single translation unit for `libawzeal_cuda.so` and pulls in `awzeal_gpu_fwd.cu`, `awzeal_batch.cu`, `awzeal_mmproj.cu` and `awzeal_worldmodel.cu`. The rest: `awzeal_qwen4_*.cu` (Qwen4-35B-A3B MoE, paged ternary KV, sparse attention), `awzeal_embed.cu`, `awzeal_whisper.cu`, `awzeal_phoneme.cu`, `awzeal_chatterbox_t3.cu`, and TensorRT-runtime modality engines (`awzeal_{kokoro,sana,acestep,...}.cu`). |
-| `src/cli/` | `awzeal-bench`, a standalone C benchmark and parity CLI. |
+| `src/cuda/` | CUDA + AMD ROCm HIP backends. `awzeal_cuda_hooks.cu` is the single translation unit for `libawzeal_cuda.so` and pulls in `awzeal_gpu_fwd.cu`, `awzeal_batch.cu`, `awzeal_mmproj.cu` and `awzeal_worldmodel.cu`. `awzeal_hip_compat.h` provides the thin ROCm HIP compatibility shim (`make hip`). The rest: `awzeal_qwen4_*.cu` (Qwen4-35B-A3B MoE, paged ternary KV, sparse attention), `awzeal_embed.cu`, `awzeal_whisper.cu`, `awzeal_phoneme.cu`, `awzeal_chatterbox_t3.cu`, and TensorRT-runtime modality engines (`awzeal_{kokoro,sana,acestep,...}.cu`). |
+| `src/vulkan/` | **Zero-SDK pure-C Vulkan 1.1+ compute backend (`libawzeal_vulkan.so`, `make vulkan`)** — dynamically loads `libvulkan.so.1` via `dlopen` (zero Vulkan SDK required to compile), embeds a validated SPIR-V 1.3 compute shader (`shaders/awzeal_matmul.wgsl` → `awzeal_matmul_spv.h`) covering all 5 `bonsai.c` quantization formats (`PTQ1_0`, `PQ2_0`, `Q2_0`, `Q1_0`, `Q8_0`) across AMD, Intel, Apple MoltenVK, NVIDIA, and Mesa `llvmpipe`, with ReBAR/staging weight caching and explicit Vulkan memory barriers for ARM64 unified-memory coherency. |
+| `src/cli/` | `awzeal-bench` and `bz_cli` (standalone C CLI auto-detecting both `libawzeal_cuda.so` and `libawzeal_vulkan.so`). |
 | `src/nitrous/` | A small C helper library for the duplex voice path. |
+| `rust/awzeal-d/` | **Native Rust Plane 1 inference daemon (`awzeal-d` + `zeal-ffi`, `AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial`, 3.45 MiB binary)** — evicts Python from the inference hot path via direct `dlopen` FFI to `libawzeal_qwen4_v2.so` + dedicated OS-thread GPU scheduler (`174.37 tok/s` median / `179.08 tok/s` peak `batch=1` live on RTX 5090, `100%` byte-identical greedy parity across 6/6 trials, `20.5%` faster cold load, `-1.12 GiB` live RSS). Includes drop-in systemd unit (`systemd/awzeal-d.service`) and bare-metal `awnix` Quadlet (`quadlets/aither-awzeal-35b.container`). Live RTX 5090 & 3-Plane receipts: https://awzeal.a30.run/ · Awnixmas Day 3: https://www.openaw.org/nixmas/day/3 |
 | `python/` | OpenAI-compatible servers: `awzeal_serve.py` (Bonsai/Qwen3.5) and `awzeal_qwen4_v2_serve.py` (Qwen4 MoE). Also the control plane (`awzeal_plane.py`: priority lanes, preemption, NVML telemetry, SSE) and the ctypes engine wrappers. |
 | `tools/` | Offline packers and exporters (GGUF packers, TensorRT engine exporters, QAT/quantization tools), `gen_unicode.py` and `bench_b1_http.py`. |
 | `tests/` | Unit and integration tests. GPU tests need the matching weights. |
@@ -25,9 +55,53 @@ No model weights, TensorRT engine plans or NVIDIA SDK files are included. Downlo
 
 Requirements:
 
-- Linux x86-64 or aarch64, `gcc` and `make`.
-- For GPU builds, the CUDA Toolkit ≥ 12.9 (`nvcc`, cuBLAS).
+- Linux x86-64 or aarch64 (or Windows 10/11 via WSL2 `awnix` — install with `irm a30.run/goodbye | iex`, zero Docker), `gcc`, and `make`.
+- For Vulkan GPU builds (`make vulkan`): **zero SDK required** — builds with plain `gcc`, dynamically loads `libvulkan.so.1` at runtime.
+- For NVIDIA CUDA builds: CUDA Toolkit ≥ 12.9 (`nvcc`, `cuda-cudart-devel`, `libcublas-devel` — **never** install a Linux NVIDIA driver inside WSL2; the Windows driver supplies `/usr/lib/wsl/lib/libcuda.so`).
+- For native Rust `awzeal-d`: Rust ≥ 1.80 (`cargo`, `rustc`).
+- For AMD ROCm HIP builds (`make hip`): ROCm `hipcc`.
 - TensorRT 10.x only for the `trt` targets.
+
+### Minimal AitherZeal-35B (`awzeal-d`) Build (Recommended)
+
+> **Important:** `make cuda` does **not** build `libawzeal_ple_cache.so` (it is a pure-C target under `cpu`) and compiles 8 unrelated modality libraries. `awzeal-d` requires `libawzeal_ple_cache.so` beside `--lib` for `--ple-mode ssd-lru`. Build only the 3 required artifacts:
+
+```bash
+# Pick your GPU SM arch: 89 = RTX 40-series (Ada), 120 = RTX 50-series (Blackwell), 121 = DGX Spark (GB10)
+make build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so CUDA_ARCHS=89
+cargo build --release --manifest-path rust/awzeal-d/Cargo.toml -p zeal-server
+
+sudo install -d /opt/awzeal/bin /opt/awzeal/out-bonsai
+sudo install -m 0755 rust/awzeal-d/target/release/awzeal-d /opt/awzeal/bin/awzeal-d
+sudo install -m 0755 build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so /opt/awzeal/out-bonsai/
+```
+
+`awzeal-d` automatically loads `libawzeal_ple_cache.so` from `/opt/awzeal/out-bonsai/` or from the same directory as `--lib`.
+
+### Zero-SDK Vulkan 1.1+ GPU (AMD / Intel / Apple MoltenVK / NVIDIA / Lavapipe)
+
+```bash
+make cpu vulkan
+# -> build/libawzeal_bonsai.so  build/libawzeal_vulkan.so  build/libawzeal_qwen4_vulkan.so  build/bz_cli
+
+# Verify all 5 dense quantization formats (PTQ1_0, PQ2_0, Q2_0, Q1_0, Q8_0):
+gcc -O2 -Isrc tests/test_vulkan_parity.c -Lbuild -lawzeal_vulkan -Wl,-rpath,build -lm -ldl -o build/test_vulkan_parity
+./build/test_vulkan_parity
+
+# Verify AitherZeal-35B / Qwen4-35B-A3B 256-expert MoE (PTQ1_0, PQ2_0, Q8_0 + EMNLP 2026 Eq. 4 top-k router):
+gcc -O3 -Isrc tests/test_vulkan_moe_parity.c -Lbuild -lawzeal_qwen4_vulkan -Wl,-rpath,build -lm -o build/test_vulkan_moe_parity
+./build/test_vulkan_moe_parity
+
+# Run AitherBits-4B-v2 (or any bonsai.c GGUF) on Vulkan — zero CUDA required:
+./build/bz_cli ./build/libawzeal_bonsai.so /path/to/AitherBits-4B-v2-Qwen35-PTQ1_0.gguf \
+  "In one sentence, what is a GPU?" 24 12 ./build/libawzeal_vulkan.so 2048 0
+```
+
+### AMD ROCm HIP (optional)
+
+```bash
+make cpu hip HIP_ARCH=gfx1100   # or gfx1201 / gfx942
+```
 
 ### CPU only (no CUDA)
 
@@ -81,6 +155,34 @@ The servers default to `PREFIX=/opt/awzeal`. Every library and model path can be
 
 ## Run
 
+### Native Rust `awzeal-d` (Recommended — Zero Python)
+
+Serve AitherZeal-35B (`128E` or `256E` — `expert_count` is auto-detected from the GGUF) on `127.0.0.1:8126`:
+
+```bash
+AWZEAL_LOOP_STEER=1 LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
+  /opt/awzeal/bin/awzeal-d \
+    --host 127.0.0.1 --port 8126 \
+    --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf \
+    --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so \
+    --kv-quant tq2 --max-ctx 32768 --n-slots 1 \
+    --ple-mode ssd-lru --ple-cache-mb 512 --disable-nvml
+```
+
+- **Why explicit `--ple-mode ssd-lru --ple-cache-mb 512`:** `PleMode::Auto` picks `ssd-lru` under WSL2's default 16 GB RAM cap, but if `.wslconfig` raises WSL RAM above ~24 GB, `Auto` flips to full-RAM preload (~13 GB PLE). Pinning `ssd-lru` keeps host RAM deterministic.
+- **Clean VRAM unload on WSL2:** Killing `wsl.exe` from Windows does **not** reliably terminate `awzeal-d` inside Linux or release GPU memory. Always send `SIGTERM` explicitly inside the distro:
+  ```powershell
+  wsl.exe -d awnix -- pkill -TERM -x awzeal-d
+  ```
+- **Recommended sampling & dynamic Eq. 4:** send `temperature: 0.2`, `presence_penalty: 1.0`, and add `"moe_top_k": 16, "moe_eq4_rescale": true` on high-effort turns (works dynamically on both 128E and 256E).
+
+```bash
+curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"aitherzeal-35b","messages":[{"role":"user","content":"Hello"}],"temperature":0.2,"presence_penalty":1.0,"max_tokens":64}'
+```
+
+### Legacy Python Servers (Bonsai 2.5 / Qwen4)
+
 Bonsai 2.5 27B (Qwen3.5 hybrid) with vision, OpenAI-compatible on :8098:
 
 ```bash
@@ -109,6 +211,31 @@ curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/
   -d '{"model":"aitherzeal-35b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
+### Native Rust `awzeal-d`: Dynamic EMNLP 2026 Eq. 4 MoE Scaling & `AWZEAL_LOOP_STEER`
+
+`rust/awzeal-d` (`awzeal-core@d8c11aec` + `@40ca3f79`) exposes two zero-CUDA-ABI-break inference controls on `/v1/chat/completions` and `/health`:
+
+1. **Per-Request Dynamic MoE Top-K + EMNLP 2026 Eq. 4 Rescaling (`d8c11aec`):**
+   - Keeps a 4-slot routing-profile CUDA graph cache and routing-isolated Prefix-KV keys so `k=8` fast turns (`138.8–142.7 tok/s`) and `k=16` Eq. 4 high-effort turns (`w_routed = top_k(p) / sum(top_8(p))`, `+4.33 pp` on `v2` / `0.8894` on `v2.1` `AitherBench`) run concurrently on one live server with zero restarts.
+   - Controls: env `AWZEAL_MOE_TOPK=8..16` / `AWZEAL_MOE_EQ4_RESCALE=0|1`, per-request JSON `moe_top_k` / `moe_eq4_rescale`, or HTTP headers `X-Awzeal-MoE-TopK` / `X-Awzeal-MoE-Eq4`.
+
+2. **Controlled Reflection & Loop-Escape Steerer (`AWZEAL_LOOP_STEER`, `40ca3f79`):**
+   - Per-slot `< 1 µs/tok` rolling loop detector catching 4 failure modes: short exact suffix cycles (`period 3..=7` × 3), long exact cycles (`8..=128` × 2), rolling 96-token bigram novelty collapse (`< 0.32`), adjacent 80-token 4-gram overlap (`>= 0.50`), and long-horizon multi-paragraph 5-gram cycles (`129..=1024` tokens).
+   - **Inside `<think>`:** injects a natural reflective pivot ending in `</think>\n` token-by-token through `decode_batch` so the KV cache stays 100% synced, paired with decaying negative logit biases on the looped span tokens.
+   - **Outside `<think>`:** never injects `<think>` prose; activates a decaying 36-step host-sampling escape override (`-8.0` to `-14.0` biases, boosted penalties, `T >= 0.45`, `top_k = 40`), escalating to clean EOS termination only if a slot re-loops `max_steers` (`3`) times.
+   - **Benchmark transparency & harvest:** toggleable per request via JSON `"loop_steer": true|false` or header `X-Awzeal-Loop-Steer: 0|1` (raw-weight benchmarks run cleanly with `loop_steer: false`), reported in `/health` (`loop_steer`), response JSON (`awzeal_loop_steer`), and header `X-Awzeal-Loop-Steers`, with optional JSONL harvesting via `AWZEAL_LOOP_STEER_LOG`.
+   - **Live RTX 5090 receipt (`AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf`, `T=0`, `top_k=1`, `max_tokens=8192`, `batch=1`):** drops the 5-canary greedy loop gate from **`4/5` loops (`80%`)** (`loop_steer=0`) to **`0/5` loops (`0%`, `139.6–141.2 tok/s`)** in locked content mode and **`0/5` loops (`0%`, `138.7–141.1 tok/s`)** in explicit `<think>` mode, while `"loop_steer": false` reproduces the raw `8192`-token baseline identically.
+
+```bash
+AWZEAL_LOOP_STEER=1 AWZEAL_LOOP_STEER_LOG=/var/lib/aither/awzeal-usage/loop_steer_harvest.jsonl \
+  awzeal-d --gguf /models/AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf \
+  --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so --kv-quant tq2 --host 127.0.0.1 --port 8126
+
+curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/json' \
+  -H 'X-Awzeal-MoE-TopK: 16' -H 'X-Awzeal-MoE-Eq4: 1' -H 'X-Awzeal-Loop-Steer: 1' \
+  -d '{"model":"aitherzeal-35b-v2.1","messages":[{"role":"user","content":"Hello"}],"max_tokens":256}'
+```
+
 ## Benchmarks (verified only)
 
 Every number below links to a raw log under [`docs/benchmarks/raw/`](docs/benchmarks/raw/). The method is in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Decode throughput is reported **per box at batch=1**. Aggregate multi-slot throughput appears only next to its batch=1 figure.
@@ -117,6 +244,8 @@ Every number below links to a raw log under [`docs/benchmarks/raw/`](docs/benchm
 |---|---|---|---|---|---|---|
 | RTX 5090 (sm_120, 32 GB GDDR7) | `aitherzeal-35b` | **19.79** (min 18.92, max 20.50; 5 isolated trials) | 19.79 | 0.750 s | 99% util, 29.8 GiB used | [rtx5090-aitherzeal35b-b1-20261205T022515Z.json](docs/benchmarks/raw/throughput/rtx5090-aitherzeal35b-b1-20261205T022515Z.json) |
 | DGX Spark GB10 (sm_121, 128 GB unified) | `AitherBits-4B-Qwen35-PTQ1_0` (`bz_cli` + `libawzeal_cuda.so`, FP16 KV) | **24.34** (128-token run; 3 prompts 24.32-25.13) | — | — | 96% util (co-resident server) | [gb10_cuda_bench.log](docs/benchmarks/raw/gb10-aitherbits-4b/gb10_cuda_bench.log) |
+| DGX Spark GB10 (`NVIDIA GB10`, Vulkan 1.4, **zero CUDA**) | [`AitherBits-4B-v2-Qwen35-PTQ1_0`](https://huggingface.co/Aitherium/AitherBits-4B-v2-PTQ1_0) (`2,571,373,856 B`, `bz_cli` + `libawzeal_vulkan.so` v2) | **6.36** (`batch=1` decode vs `1.21` 12T CPU = **5.26×**; up from `1.74` v1 = **3.66×**; prefill **5.7–6.0 tok/s**) | — | — | 100% exact greedy token parity (byte-identical to CPU; all 5 quant formats verified on GB10 `74–82 µs` + Mesa `llvmpipe`) | [`tests/test_vulkan_parity.c`](tests/test_vulkan_parity.c) |
+| DGX Spark GB10 (`NVIDIA GB10`, Vulkan 1.4, **zero CUDA**) | `AitherZeal-35B` MoE (`E=256, H=2048, I=512, k=8/16 + Q8_0 shared`, `libawzeal_qwen4_vulkan.so` v2) | **5.70 ms / 40L Graph** (`0.143 ms/layer` `PTQ1_0` k=8, **12.8×** faster than v1 & **127×** faster than `llvmpipe`; `10.21 ms / 40L` k=16 Eq. 4; `6.11 ms / 40L` `PQ2_0`) | — | — | `rel_l2 = 1.04e-07` (`max_abs = 4.58e-05` vs exact CPU ref; GPU Q8 quant + 1-submit command-buffer graph; identical on GB10 + `llvmpipe`) | [`tests/test_vulkan_moe_parity.c`](tests/test_vulkan_moe_parity.c) |
 
 _"Isolated" means no other request was active in the same server before or after the trial. The GPU itself was shared with other co-resident services (see the load column), so these figures are a lower bound for a dedicated GPU. No aggregate multi-slot figure is published in this revision._
 

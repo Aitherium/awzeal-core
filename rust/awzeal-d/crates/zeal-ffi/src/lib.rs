@@ -1,0 +1,41 @@
+//! `zeal-ffi` — Zero-Python Plane 1 Rust FFI, mmap GGUF/SafeTensors loader,
+//! Qwen4 BPE tokenizer, PLE n-gram row hasher, and fast host sampler for AitherZeal.
+//!
+//! Plane 1 TCB boundary: strictly inference FFI, weights, tokenization, PLE, and sampling.
+
+pub mod engine;
+pub mod error;
+pub mod ffi;
+pub mod gguf;
+pub mod lora;
+pub mod ple;
+pub mod sampling;
+pub mod tokenizer;
+
+pub use engine::{DFlash2Info, EngineConfig, KvQuant, MmProjInfo, MtpInfo, Qwen4Engine};
+pub use error::{Result, ZealError};
+pub use ffi::{
+    AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheHandle, PleCacheLib,
+    PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta, SpecEngineStats,
+    DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH, Q4_N_LAYERS, Q4_PAGE_SIZE,
+    Q4_PLE_HEADS, Q4_TOPK_DEFAULT, Q4_TOPK_MAX, Q4_VOCAB_SIZE,
+};
+pub use gguf::{
+    ggml_block_size, GgufFile, GgufTensor, GgufValue, MmapRegion, SafeTensorEntry, SafeTensorsFile,
+};
+pub use lora::{load_lora_gguf, lora_target_id, LoraAdapterGguf, LoraAdapterInfo, LoraPair};
+pub use ple::{
+    ple_row_bytes_for_ggml_type, ple_type_name, read_available_ram_gib, read_host_ram_gib,
+    resolve_ple_profile, PleConfig, PleHasher, PleMode, PleProfile, PleTable, PleTableStats,
+    DEFAULT_PLE_ROW_BYTES, GGML_TYPE_Q5_0,
+};
+pub use sampling::{
+    sample_logits_f32, sample_logits_f32_with_scratch, splitmix64_u01, SamplerScratch,
+    SamplingParams, SeedStream, SEED_STEP,
+};
+pub use tokenizer::{
+    extract_reasoning_and_tool_calls, format_qwen4_chat, format_qwen4_messages,
+    message_contains_vision_input, ChatMessage, ExtractedOutput, IncrementalUtf8Decoder,
+    ParsedToolCall, ParsedToolFunction, PreTokenIter, Qwen4Tokenizer, StreamDecoder, StreamEvent,
+    StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
+};

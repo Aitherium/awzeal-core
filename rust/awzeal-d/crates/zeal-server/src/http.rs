@@ -1,0 +1,1388 @@
+//! Async Tokio + Hyper HTTP/1.1 inference server implementing drop-in OpenAI endpoints
+//! plus Plane 1 telemetry (`/v1/plane/status`, `/v1/plane/flux`).
+//!
+//! Zero Tokio locks ever block the GPU scheduler thread; client disconnects immediately
+//! trigger request cancellation via `CancelOnDrop` (both blocking and SSE streaming).
+
+use crate::backend::{
+    MOE_TOPK_DEFAULT, MOE_TOPK_MAX, MOE_TOPK_MIN, MoeRoutingConfig, SamplingParams,
+    message_contains_vision_input,
+};
+use crate::ephemeral_recall::{
+    EphemeralRecallSummary, SurprisalSpan, build_prompt_with_ephemeral_recall,
+    extract_surprisal_spans, parse_recall_context,
+};
+use crate::nvml::NvmlReader;
+use crate::priority::parse_request_priority;
+use crate::scheduler::{ContinuousBatchScheduler, DoneStats, StreamEvent, SubmitParams};
+use crate::stream_parser::{ParsedDelta, StreamDeltaParser, extract_reasoning_and_tool_calls};
+use bytes::Bytes;
+use futures_util::stream;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use hyper::server::conn::http1;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+pub type RespBody = BoxBody<Bytes, Infallible>;
+
+pub struct AppState {
+    pub scheduler: Arc<ContinuousBatchScheduler>,
+    pub nvml: Arc<NvmlReader>,
+}
+
+/// Drops immediately on TCP disconnect / future cancellation -> frees GPU slot on next tick.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response<RespBody> {
+    let raw = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, raw.len())
+        .body(Full::new(Bytes::from(raw)).boxed())
+        .unwrap()
+}
+
+fn parse_query(query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        } else {
+            map.insert(pair.to_string(), String::new());
+        }
+    }
+    map
+}
+
+fn unix_now_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn sse_data_frame(obj: &Value) -> Bytes {
+    let s = serde_json::to_string(obj).unwrap_or_else(|_| "{}".to_string());
+    Bytes::from(format!("data: {s}\n\n"))
+}
+
+pub async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Result<Response<RespBody>, Infallible> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
+    let headers = req.headers().clone();
+
+    let resp = match (method, path.as_str()) {
+        (Method::GET, "/health" | "/healthz") => handle_health(&state),
+        (Method::GET, "/v1/models" | "/models") => handle_models(&state),
+        (Method::GET, "/props") => handle_props(&state),
+        (Method::GET, "/slots") => handle_slots(&state),
+        (Method::GET, "/lora-adapters") => handle_get_lora_adapters(&state),
+        (Method::POST, "/lora-adapters") => handle_post_lora_adapters(req, state).await,
+        (Method::GET, "/v1/usage" | "/usage") => handle_usage(&state, query.as_deref()),
+        (Method::GET, "/v1/scheduler/status" | "/scheduler") => handle_scheduler_status(&state),
+        (Method::GET, "/v1/compute/status") => handle_compute_status(&state),
+        (Method::GET, "/v1/plane/status") => handle_plane_status(&state),
+        (Method::GET, "/v1/plane/flux" | "/v1/flux/events") => {
+            handle_plane_flux(&state, query.as_deref(), &headers)
+        }
+        (Method::GET, "/llm/queue/detail") => handle_queue_detail(&state),
+        (Method::GET, "/llm/backend-health") => handle_backend_health(&state),
+        (Method::POST, "/v1/chat/completions" | "/chat/completions") => {
+            handle_chat_completions(req, headers, state).await
+        }
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": format!("Unknown path: {path}") }),
+        ),
+    };
+    Ok(resp)
+}
+
+fn handle_health(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let info = &sched.engine_info;
+    let snap = sched.snapshot();
+    let gpu = state.nvml.read();
+    let active_slots = snap.slots.iter().filter(|s| s.is_processing).count();
+    let (kv_k, kv_v) = info.kv_quant.kv_format_pair();
+    let gib = (1024u64 * 1024 * 1024) as f64;
+    let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
+
+    let prefill_tps = if snap.stats.prefill_gpu_s > 0.1 && snap.stats.prefill_tokens >= 64 {
+        snap.stats.prefill_tokens as f64 / snap.stats.prefill_gpu_s
+    } else {
+        snap.last_prefill_tps
+    };
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "status": "ok",
+            "engine": info.engine_name,
+            "runtime": "rust-awzeal-d",
+            "model": sched.model_id,
+            "gguf": info.gguf_basename,
+            "mmproj": info.mmproj_basename,
+            "vision": info.vision_ready,
+            "mmproj_vram_mib": ((info.mmproj_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+            "exp_type": info.exp_type,
+            "gpu_exp_layers": info.gpu_exp_layers,
+            "gpu_weights_gib": round3(info.gpu_weights_bytes as f64 / gib),
+            "mtp_ready": info.mtp_ready,
+            "mtp_weights_gib": round3(info.mtp_weights_bytes as f64 / gib),
+            "dflash2_ready": info.dflash2_ready,
+            "dflash2_weights_gib": round3(info.dflash2_weights_bytes as f64 / gib),
+            "dflash2_quant_mode": info.dflash2_quant_mode,
+            "ple_mode": info.ple_mode,
+            "ple_type": info.ple_type,
+            "ple_file": info.ple_file,
+            "ple_table_gib": round3(info.ple_table_bytes as f64 / gib),
+            "ple_ram_gib": round3(info.ple_ram_bytes as f64 / gib),
+            "ple_vram_bytes": 0,
+            "cuda_graph": info.cuda_graph,
+            "max_ctx": info.max_ctx,
+            "n_slots": info.n_slots,
+            "active_slots": active_slots,
+            "kv_quant": info.kv_quant.as_str(),
+            "kv_k_format": kv_k,
+            "kv_v_format": kv_v,
+            "kv_bytes_per_page": info.kv_bytes_per_page,
+            "kv_bytes_per_token": info.kv_bytes_per_page / 64,
+            "kv_pool_gib": round3((snap.kv_pages_total * info.kv_bytes_per_page) as f64 / gib),
+            "kv_gib_at_1m_ctx": round3((16384 * info.kv_bytes_per_page) as f64 / gib),
+            "kv_pages_used": snap.kv_pages_used,
+            "kv_pages_total": snap.kv_pages_total,
+            "kv_tokens_capacity": snap.kv_pages_total * 64,
+            "qsa_sparse_indexer": true,
+            "sampling_features": [
+                "temperature", "top_p", "top_k", "min_p",
+                "repetition_penalty", "presence_penalty", "frequency_penalty", "seed"
+            ],
+            "moe_routing": {
+                "dynamic_per_request": info.moe_routing_supported,
+                "default_top_k": info.default_moe_routing.top_k,
+                "default_eq4_rescale": info.default_moe_routing.eq4_rescale,
+                "default_mode": info.default_moe_routing.mode_label(),
+                "active_top_k": snap.active_moe_routing.top_k,
+                "active_eq4_rescale": snap.active_moe_routing.eq4_rescale,
+                "active_mode": snap.active_moe_routing.mode_label(),
+                "trained_top_k": MOE_TOPK_DEFAULT,
+                "min_top_k": MOE_TOPK_MIN,
+                "max_top_k": MOE_TOPK_MAX.min(info.n_experts.max(1) as i32),
+                "supported_modes": [
+                    { "name": "fast", "moe_top_k": 8, "moe_eq4_rescale": false },
+                    { "name": "eq4_high_effort", "moe_top_k": 16, "moe_eq4_rescale": true },
+                    { "name": "custom", "moe_top_k_range": [MOE_TOPK_MIN, MOE_TOPK_MAX.min(info.n_experts.max(1) as i32)], "moe_eq4_rescale": [false, true] }
+                ],
+                "request_fields": ["moe_top_k", "moe_eq4_rescale"],
+                "request_headers": ["X-Awzeal-MoE-TopK", "X-Awzeal-MoE-Eq4"],
+            },
+            "hadamard_block": info.hadamard_block,
+            "quant_policy": info.quant_policy,
+            "loop_steer": snap.loop_steer,
+            "last_single_tps": snap.last_single_tps,
+            "last_batch_tps": snap.last_batch_tps,
+            "last_batch_size": snap.last_batch_size,
+            "requests_served": snap.stats.requests_served,
+            "uptime_s": sched.uptime_s(),
+            "gpu": gpu,
+            "usage_72h": sched.usage.summary(72.0, snap.last_single_tps, prefill_tps),
+            "scheduler": sched.scheduler_status_json(),
+        }),
+    )
+}
+
+fn handle_models(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let created = sched.started_unix_s as i64;
+    let mut ids = Vec::with_capacity(1 + sched.extra_aliases.len());
+    ids.push(sched.model_id.as_str());
+    for a in &sched.extra_aliases {
+        ids.push(a.as_str());
+    }
+    let data: Vec<Value> = ids
+        .into_iter()
+        .map(|mid| {
+            json!({
+                "id": mid,
+                "object": "model",
+                "created": created,
+                "owned_by": "aitherium-awzeal",
+            })
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "object": "list",
+            "data": data,
+        }),
+    )
+}
+
+fn handle_props(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "model_alias": sched.model_id,
+            "total_slots": sched.engine_info.n_slots,
+            "default_generation_settings": {
+                "n_ctx": sched.engine_info.max_ctx,
+            },
+            "lora_supported": sched.engine_info.lora_supported,
+            "lora_cuda_graph": sched.engine_info.cuda_graph && sched.engine_info.lora_supported,
+            "prefix_kv_cache": if sched.engine_info.pkv_lora_keyed {
+                "lora_keyed"
+            } else {
+                "bypassed_when_lora_active"
+            },
+        }),
+    )
+}
+
+fn handle_get_lora_adapters(state: &AppState) -> Response<RespBody> {
+    let adapters = state.scheduler.list_lora_adapters();
+    json_response(StatusCode::OK, &json!(adapters))
+}
+
+async fn handle_post_lora_adapters(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = if raw.is_empty() {
+        json!([])
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("Invalid JSON: {e}") }),
+                );
+            }
+        }
+    };
+    let Some(arr) = parsed.as_array() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "Expected JSON list of {id, scale} objects" }),
+        );
+    };
+    let mut updates: Vec<(usize, f32)> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(aid_u64) = obj.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let scale = obj
+            .get("scale")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        updates.push((aid_u64 as usize, scale));
+    }
+    match state.scheduler.set_default_lora_scales(&updates) {
+        Ok(updated) => json_response(StatusCode::OK, &json!(updated)),
+        Err(msg) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg })),
+    }
+}
+
+fn handle_slots(state: &AppState) -> Response<RespBody> {
+    let snap = state.scheduler.snapshot();
+    json_response(StatusCode::OK, &json!(snap.slots))
+}
+
+fn handle_usage(state: &AppState, query: Option<&str>) -> Response<RespBody> {
+    let qs = parse_query(query);
+    let hours = qs
+        .get("hours")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(72.0);
+    let snap = state.scheduler.snapshot();
+    let prefill_tps = if snap.stats.prefill_gpu_s > 0.1 && snap.stats.prefill_tokens >= 64 {
+        snap.stats.prefill_tokens as f64 / snap.stats.prefill_gpu_s
+    } else {
+        snap.last_prefill_tps
+    };
+    let summary = state
+        .scheduler
+        .usage
+        .summary(hours, snap.last_single_tps, prefill_tps);
+    json_response(StatusCode::OK, &summary)
+}
+
+fn handle_scheduler_status(state: &AppState) -> Response<RespBody> {
+    let mut obj = match state.scheduler.scheduler_status_json() {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let snap = state.scheduler.snapshot();
+    obj.insert("slots".into(), json!(snap.slots));
+    json_response(StatusCode::OK, &Value::Object(obj))
+}
+
+fn handle_compute_status(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let info = &sched.engine_info;
+    let snap = sched.snapshot();
+    let gpu = state.nvml.read();
+    let perf = sched.perf.snapshot();
+    let active_slots = snap.slots.iter().filter(|s| s.is_processing).count();
+    let active_inter = snap
+        .slots
+        .iter()
+        .filter(|s| s.is_processing && s.is_interactive)
+        .count();
+    let gib = (1024u64 * 1024 * 1024) as f64;
+    let gguf_gb = info
+        .gguf_bytes
+        .map(|b| ((b as f64 / gib) * 1000.0).round() / 1000.0);
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "engine": info.engine_name,
+            "runtime": "rust-awzeal-d",
+            "model": sched.model_id,
+            "gpu": gpu,
+            "gguf": {
+                "filename": info.gguf_basename,
+                "bytes": info.gguf_bytes,
+                "gb": gguf_gb,
+            },
+            "mmproj": {
+                "ready": info.vision_ready,
+                "filename": info.mmproj_basename,
+                "vram_bytes": info.mmproj_vram_bytes,
+            },
+            "slots": {
+                "total": info.n_slots,
+                "active": active_slots,
+                "active_interactive": active_inter,
+                "active_general": active_slots.saturating_sub(active_inter),
+                "free": info.n_slots.saturating_sub(active_slots),
+                "queued": snap.pending_interactive + snap.pending_background,
+            },
+            "perf": perf,
+        }),
+    )
+}
+
+fn handle_plane_status(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let info = &sched.engine_info;
+    let snap = sched.snapshot();
+    let gpu = state.nvml.read();
+    let perf = sched.perf.snapshot();
+    let active_slots = snap.slots.iter().filter(|s| s.is_processing).count();
+    let active_inter = snap
+        .slots
+        .iter()
+        .filter(|s| s.is_processing && s.is_interactive)
+        .count();
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "plane": "plane1-inference",
+            "runtime": "rust-awzeal-d",
+            "engine": info.engine_name,
+            "model": sched.model_id,
+            "uptime_s": sched.uptime_s(),
+            "gpu": gpu,
+            "slots": {
+                "total": info.n_slots,
+                "active": active_slots,
+                "active_interactive": active_inter,
+                "active_general": active_slots.saturating_sub(active_inter),
+                "free": info.n_slots.saturating_sub(active_slots),
+                "queued": snap.pending_interactive + snap.pending_background,
+                "queued_by_priority": snap.queued_by_priority,
+                "detail": snap.slots,
+            },
+            "kv": {
+                "quant": info.kv_quant.as_str(),
+                "pages_used": snap.kv_pages_used,
+                "pages_total": snap.kv_pages_total,
+                "tokens_capacity": snap.kv_pages_total * 64,
+            },
+            "perf": perf,
+            "scheduler": sched.scheduler_status_json(),
+            "flux_subscribers": sched.flux.subscriber_count(),
+        }),
+    )
+}
+
+fn handle_queue_detail(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let snap = sched.snapshot();
+    let inflight: Vec<Value> = snap
+        .slots
+        .iter()
+        .filter(|s| s.is_processing)
+        .map(|s| {
+            json!({
+                "request_id": s.req_id,
+                "slot_id": s.id,
+                "priority": s.priority_label.as_deref().unwrap_or("normal").to_uppercase(),
+                "is_interactive": s.is_interactive,
+                "source": s.source.as_deref().unwrap_or("direct"),
+                "model": sched.model_id,
+                "age_s": s.age_s,
+            })
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "engine": "awzeal-native-plane",
+            "total_slots": sched.engine_info.n_slots,
+            "inflight": inflight,
+            "queued_total": snap.pending_interactive + snap.pending_background,
+            "queued_by_priority": snap.queued_by_priority,
+        }),
+    )
+}
+
+fn handle_backend_health(state: &AppState) -> Response<RespBody> {
+    let sched = &state.scheduler;
+    let snap = sched.snapshot();
+    let perf = sched.perf.snapshot();
+    let active_slots = snap.slots.iter().filter(|s| s.is_processing).count();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "engine": "awzeal-native-plane",
+            "backends": {
+                "local": {
+                    "status": "healthy",
+                    "model": sched.model_id,
+                    "total_slots": sched.engine_info.n_slots,
+                    "active_slots": active_slots,
+                    "free_slots": sched.engine_info.n_slots.saturating_sub(active_slots),
+                    "queued": snap.pending_interactive + snap.pending_background,
+                    "batch1_ttft_ms_p50": perf.batch1.ttft_ms.p50,
+                    "batch1_decode_tps_p50": perf.batch1.decode_tps.p50,
+                }
+            }
+        }),
+    )
+}
+
+fn handle_plane_flux(
+    state: &AppState,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    let qs = parse_query(query);
+    let replay = qs
+        .get("replay")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(64)
+        .min(64);
+    let once = qs
+        .get("once")
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let last_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let (replayed, mut rx) = state.scheduler.flux.subscribe(replay, last_id);
+
+    let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(128);
+    tokio::spawn(async move {
+        let mut last_sent_seq = last_id.unwrap_or(0);
+        for ev in replayed {
+            last_sent_seq = last_sent_seq.max(ev.seq);
+            let frame = Bytes::from(ev.to_sse_frame());
+            if tx.send(Ok(Frame::data(frame))).await.is_err() {
+                return;
+            }
+        }
+        if once {
+            return;
+        }
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if ev.seq <= last_sent_seq {
+                        continue;
+                    }
+                    last_sent_seq = ev.seq;
+                    let frame = Bytes::from(ev.to_sse_frame());
+                    if tx.send(Ok(Frame::data(frame))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {
+                    if tx
+                        .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let body = StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(stream_rx)).boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .header("X-Awzeal-Engine", "awzeal-d-rust")
+        .body(body)
+        .unwrap()
+}
+
+fn parse_f32_field(body: &Map<String, Value>, key: &str, default: f32) -> f32 {
+    body.get(key)
+        .and_then(|v| v.as_f64())
+        .map(|f| f as f32)
+        .unwrap_or(default)
+}
+
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve per-request MoE routing `(moe_top_k, moe_eq4_rescale)` from optional JSON body fields
+/// (`moe_top_k`, `moe_eq4_rescale`) and HTTP headers (`X-Awzeal-MoE-TopK`, `X-Awzeal-MoE-Eq4`).
+/// Explicit JSON body fields take precedence over HTTP headers; omitted fields fall back to
+/// `default_cfg`. Returns an error string (mapped to HTTP 400) on out-of-range or malformed values.
+pub fn parse_request_moe_routing(
+    headers: &HeaderMap,
+    body: &Map<String, Value>,
+    default_cfg: MoeRoutingConfig,
+    n_experts: usize,
+) -> Result<MoeRoutingConfig, String> {
+    let max_k = MOE_TOPK_MAX.min(n_experts.max(1) as i32);
+
+    let mut top_k = default_cfg.top_k;
+    let mut eq4_rescale = default_cfg.eq4_rescale;
+
+    if let Some(hv) = headers.get("x-awzeal-moe-topk") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-MoE-TopK header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            let parsed = s.parse::<i32>().map_err(|_| {
+                format!("Invalid X-Awzeal-MoE-TopK={s:?}; expected integer in {MOE_TOPK_MIN}..={max_k}")
+            })?;
+            top_k = parsed;
+        }
+    }
+
+    if let Some(hv) = headers.get("x-awzeal-moe-eq4") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-MoE-Eq4 header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            eq4_rescale = parse_bool_str(s).ok_or_else(|| {
+                format!("Invalid X-Awzeal-MoE-Eq4={s:?}; expected 0|1|false|true")
+            })?;
+        }
+    }
+
+    if let Some(val) = body.get("moe_top_k") {
+        if !val.is_null() {
+            let parsed = match val {
+                Value::Number(n) => n
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid moe_top_k={val}; expected integer in {MOE_TOPK_MIN}..={max_k}"
+                        )
+                    })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid moe_top_k={val}; expected integer in {MOE_TOPK_MIN}..={max_k}"
+                    ));
+                }
+            };
+            top_k = parsed;
+        }
+    }
+
+    if let Some(val) = body.get("moe_eq4_rescale") {
+        if !val.is_null() {
+            eq4_rescale = match val {
+                Value::Bool(b) => *b,
+                Value::Number(n) => match n.as_i64() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => {
+                        return Err(format!(
+                            "Invalid moe_eq4_rescale={val}; expected boolean (true|false)"
+                        ));
+                    }
+                },
+                Value::String(s) => parse_bool_str(s).ok_or_else(|| {
+                    format!("Invalid moe_eq4_rescale={val}; expected boolean (true|false)")
+                })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid moe_eq4_rescale={val}; expected boolean (true|false)"
+                    ));
+                }
+            };
+        }
+    }
+
+    if top_k < MOE_TOPK_MIN || top_k > max_k {
+        return Err(format!(
+            "moe_top_k={top_k} out of range; expected integer in {MOE_TOPK_MIN}..={max_k}"
+        ));
+    }
+
+    Ok(MoeRoutingConfig { top_k, eq4_rescale })
+}
+
+/// Resolve per-request `loop_steer` toggle from JSON body `"loop_steer"` and HTTP header
+/// `X-Awzeal-Loop-Steer`. Explicit JSON body takes precedence over header; omitted falls back
+/// to server default (`AWZEAL_LOOP_STEER`).
+pub fn parse_request_loop_steer(
+    headers: &HeaderMap,
+    body: &Map<String, Value>,
+    default_enabled: bool,
+) -> Result<bool, String> {
+    let mut enabled = default_enabled;
+    if let Some(hv) = headers.get("x-awzeal-loop-steer") {
+        let s = hv
+            .to_str()
+            .map_err(|_| "Invalid non-UTF-8 X-Awzeal-Loop-Steer header".to_string())?
+            .trim();
+        if !s.is_empty() {
+            enabled = parse_bool_str(s).ok_or_else(|| {
+                format!("Invalid X-Awzeal-Loop-Steer={s:?}; expected 0|1|false|true")
+            })?;
+        }
+    }
+    if let Some(val) = body.get("loop_steer") {
+        if !val.is_null() {
+            enabled = match val {
+                Value::Bool(b) => *b,
+                Value::Number(n) => match n.as_i64() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => {
+                        return Err(format!(
+                            "Invalid loop_steer={val}; expected boolean (true|false)"
+                        ));
+                    }
+                },
+                Value::String(s) => parse_bool_str(s).ok_or_else(|| {
+                    format!("Invalid loop_steer={val}; expected boolean (true|false)")
+                })?,
+                _ => {
+                    return Err(format!(
+                        "Invalid loop_steer={val}; expected boolean (true|false)"
+                    ));
+                }
+            };
+        }
+    }
+    Ok(enabled)
+}
+
+async fn handle_chat_completions(
+    req: Request<Incoming>,
+    headers: HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let raw_bytes = match req.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let body_val: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Invalid JSON: {e}") }),
+            );
+        }
+    };
+    let Some(body) = body_val.as_object() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "JSON body must be an object" }),
+        );
+    };
+
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "messages list is required" }),
+        );
+    };
+    if messages.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "messages list is required" }),
+        );
+    }
+
+    let has_vision = messages.iter().any(message_contains_vision_input);
+    if has_vision && !state.scheduler.engine_info.vision_ready {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": {
+                    "code": "vision_unavailable",
+                    "type": "invalid_request_error",
+                    "message": format!(
+                        "Model '{}' on engine '{}' has no `mmproj` vision projector loaded; refusing to silently strip `image_url` input.",
+                        state.scheduler.model_id,
+                        state.scheduler.engine_info.engine_name,
+                    ),
+                }
+            }),
+        );
+    }
+
+    let max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(512)
+        .max(1) as usize;
+    let temperature = parse_f32_field(body, "temperature", 0.0);
+    let top_p = parse_f32_field(body, "top_p", 1.0);
+    let top_k = body.get("top_k").and_then(Value::as_i64).unwrap_or(0).max(0) as i32;
+    let min_p = parse_f32_field(body, "min_p", 0.0).clamp(0.0, 1.0);
+    let repetition_penalty = parse_f32_field(body, "repetition_penalty", 1.0).max(1e-3);
+    let presence_penalty = parse_f32_field(body, "presence_penalty", 0.0);
+    let frequency_penalty = parse_f32_field(body, "frequency_penalty", 0.0);
+    let seed = body
+        .get("seed")
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x as u64)));
+    let stream_flag = body
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let stop_strs: Vec<String> = match body.get("stop") {
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let enable_thinking = body
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .and_then(|ctk| ctk.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tools_opt = body.get("tools").and_then(Value::as_array).cloned();
+    let has_tools = tools_opt.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+
+    let priority = parse_request_priority(&headers, Some(&body_val));
+    let moe_routing = match parse_request_moe_routing(
+        &headers,
+        body,
+        state.scheduler.engine_info.default_moe_routing,
+        state.scheduler.engine_info.n_experts,
+    ) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
+    let loop_steer_enabled = match parse_request_loop_steer(
+        &headers,
+        body,
+        state.scheduler.loop_steer_cfg.default_enabled,
+    ) {
+        Ok(flag) => flag,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
+    let lora_scales = match state.scheduler.resolve_request_lora(body.get("lora")) {
+        Ok(s) => s,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": msg }),
+            );
+        }
+    };
+    let recall_items = match parse_recall_context(body.get("recall_context")) {
+        Ok(items) => items,
+        Err(msg) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+            );
+        }
+    };
+    let capture_surprisal = body
+        .get("capture_surprisal")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            headers
+                .get("x-awzeal-capture-surprisal")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_bool_str)
+        })
+        .unwrap_or(false);
+    let surprisal_threshold = body
+        .get("surprisal_threshold_nats")
+        .and_then(Value::as_f64)
+        .map(|f| f as f32);
+
+    // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing
+    // and Prefix-KV-safe ephemeral recall injection).
+    let (prompt_ids, vision_data, pkv_max_snap_pos, recall_summary) = if has_vision {
+        let mut vcfg = crate::vision::VisionConfig::default();
+        if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
+            vcfg.patch = dims.patch;
+            vcfg.merge = dims.merge;
+            vcfg.proj_dim = dims.proj_dim;
+            vcfg.mean = dims.mean;
+            vcfg.std = dims.std;
+        }
+        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MAX_PIXELS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 8192 {
+                    vcfg.max_pixels = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MIN_PIXELS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 1024 {
+                    vcfg.min_pixels = n;
+                }
+            }
+        }
+        match crate::vision::prepare_multimodal_request(
+            messages,
+            state.scheduler.tokenizer.as_ref(),
+            enable_thinking,
+            tools_opt.as_deref(),
+            state.scheduler.engine_info.max_ctx,
+            &vcfg,
+        ) {
+            Ok((ids, vd)) => (ids, Some(vd), None, EphemeralRecallSummary::default()),
+            Err(msg) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                );
+            }
+        }
+    } else {
+        match build_prompt_with_ephemeral_recall(
+            state.scheduler.tokenizer.as_ref(),
+            messages,
+            enable_thinking,
+            tools_opt.as_deref(),
+            &recall_items,
+        ) {
+            Ok((ids, cap, sum)) => (ids, None, cap, sum),
+            Err(msg) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                );
+            }
+        }
+    };
+    let surprisal_spans: Vec<SurprisalSpan> = if capture_surprisal {
+        extract_surprisal_spans(
+            state.scheduler.tokenizer.as_ref(),
+            messages,
+            surprisal_threshold,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let cid = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let created = unix_now_i64();
+    let model_id = state.scheduler.model_id.clone();
+
+    let handle = state.scheduler.submit(SubmitParams {
+        prompt_ids,
+        max_new_tokens: max_tokens,
+        sampling: SamplingParams {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
+            frequency_penalty,
+            seed,
+            logit_biases: Vec::new(),
+        },
+        stop_strs,
+        priority,
+        vision: vision_data,
+        lora_scales,
+        moe_routing,
+        enable_thinking,
+        loop_steer_enabled,
+        pkv_max_snap_pos,
+    });
+
+    if !stream_flag {
+        // Blocking completion (auto-cancels if peer drops connection!)
+        let mut guard = CancelOnDrop::new(Arc::clone(&handle.cancelled));
+        let mut rx = handle.rx;
+        let mut err_msg: Option<String> = None;
+        let mut done_stats: Option<DoneStats> = None;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Error(e) => err_msg = Some(e),
+                StreamEvent::Done(st) => {
+                    done_stats = Some(st);
+                    break;
+                }
+            }
+        }
+        guard.disarm();
+
+        if let Some(e) = err_msg {
+            return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({ "error": e }));
+        }
+        let stats = done_stats.unwrap_or(DoneStats {
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_tps: 0.0,
+            ttft_ms: 0.0,
+            finish_reason: "stop".to_string(),
+            text: String::new(),
+            loop_steer: crate::loop_steer::LoopSteerSummary {
+                enabled: loop_steer_enabled,
+                ..Default::default()
+            },
+        });
+
+        let (cleaned, reasoning, parsed_calls) =
+            extract_reasoning_and_tool_calls(&stats.text, has_tools);
+        let mut msg_obj = Map::new();
+        msg_obj.insert("role".into(), json!("assistant"));
+        msg_obj.insert("content".into(), json!(cleaned));
+        if !reasoning.is_empty() {
+            msg_obj.insert("reasoning_content".into(), json!(reasoning));
+        }
+        let mut finish_reason = stats.finish_reason.clone();
+        if !parsed_calls.is_empty() {
+            msg_obj.insert("tool_calls".into(), json!(parsed_calls));
+            finish_reason = "tool_calls".to_string();
+        }
+
+        let mut resp = json_response(
+            StatusCode::OK,
+            &json!({
+                "id": cid,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "message": Value::Object(msg_obj),
+                    "finish_reason": finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": stats.cached_tokens,
+                    },
+                },
+                "timings": {
+                    "cache_n": stats.cached_tokens,
+                    "prompt_ms": stats.prefill_ms,
+                    "predicted_ms": stats.decode_ms,
+                    "predicted_per_second": stats.decode_tps,
+                },
+                "awzeal_loop_steer": stats.loop_steer,
+                "awzeal_ephemeral_recall": recall_summary,
+                "awzeal_surprisal_spans": surprisal_spans,
+            }),
+        );
+        if let Ok(hv) = http::HeaderValue::from_str(&stats.loop_steer.steers.to_string()) {
+            resp.headers_mut().insert("x-awzeal-loop-steers", hv);
+        }
+        return resp;
+    }
+
+    // Streaming SSE response: `CancelOnDrop` lives inside the response body stream so Hyper
+    // dropping the stream on client TCP close immediately cancels the GPU slot!
+    struct SseState {
+        rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+        guard: CancelOnDrop,
+        parser: StreamDeltaParser,
+        cid: String,
+        created: i64,
+        model_id: String,
+        tool_idx: usize,
+        queued_frames: std::collections::VecDeque<Bytes>,
+        recall_summary: EphemeralRecallSummary,
+        surprisal_spans: Vec<SurprisalSpan>,
+        done: bool,
+    }
+
+    let sse_state = SseState {
+        rx: handle.rx,
+        guard: CancelOnDrop::new(Arc::clone(&handle.cancelled)),
+        parser: StreamDeltaParser::new(has_tools, enable_thinking),
+        cid,
+        created,
+        model_id,
+        tool_idx: 0,
+        queued_frames: std::collections::VecDeque::new(),
+        recall_summary,
+        surprisal_spans,
+        done: false,
+    };
+
+    let event_stream = stream::unfold(sse_state, |mut st| async move {
+        loop {
+            if let Some(frame) = st.queued_frames.pop_front() {
+                return Some((Ok::<Frame<Bytes>, Infallible>(Frame::data(frame)), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.rx.recv().await {
+                Some(StreamEvent::Delta(raw_piece)) => {
+                    for ev in st.parser.feed(&raw_piece) {
+                        enqueue_parsed_delta(&mut st.queued_frames, &st.cid, st.created, &st.model_id, &mut st.tool_idx, ev);
+                    }
+                }
+                Some(StreamEvent::Error(err)) => {
+                    st.guard.disarm();
+                    st.done = true;
+                    let chunk = json!({
+                        "error": { "message": err, "type": "server_error" }
+                    });
+                    st.queued_frames.push_back(sse_data_frame(&chunk));
+                    st.queued_frames
+                        .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+                Some(StreamEvent::Done(stats)) => {
+                    st.guard.disarm();
+                    st.done = true;
+                    for ev in st.parser.finalize() {
+                        enqueue_parsed_delta(&mut st.queued_frames, &st.cid, st.created, &st.model_id, &mut st.tool_idx, ev);
+                    }
+                    let finish_reason = if st.parser.emitted_tool_calls > 0 {
+                        "tool_calls".to_string()
+                    } else {
+                        stats.finish_reason.clone()
+                    };
+                    let final_chunk = json!({
+                        "id": st.cid,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.completion_tokens,
+                            "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": stats.cached_tokens,
+                            },
+                        },
+                        "timings": {
+                            "cache_n": stats.cached_tokens,
+                            "prompt_ms": stats.prefill_ms,
+                            "predicted_ms": stats.decode_ms,
+                            "predicted_per_second": stats.decode_tps,
+                        },
+                        "awzeal_loop_steer": stats.loop_steer,
+                        "awzeal_ephemeral_recall": st.recall_summary,
+                        "awzeal_surprisal_spans": st.surprisal_spans,
+                    });
+                    st.queued_frames.push_back(sse_data_frame(&final_chunk));
+                    st.queued_frames
+                        .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+                None => {
+                    st.guard.disarm();
+                    return None;
+                }
+            }
+        }
+    });
+
+    let body = StreamBody::new(event_stream).boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .unwrap()
+}
+
+fn enqueue_parsed_delta(
+    queue: &mut std::collections::VecDeque<Bytes>,
+    cid: &str,
+    created: i64,
+    model_id: &str,
+    tool_idx: &mut usize,
+    ev: ParsedDelta,
+) {
+    let delta = match ev {
+        ParsedDelta::Reasoning(r) => json!({ "reasoning_content": r }),
+        ParsedDelta::Content(c) => json!({ "content": c }),
+        ParsedDelta::ToolCall(tc) => {
+            let idx = *tool_idx;
+            *tool_idx += 1;
+            json!({
+                "tool_calls": [{
+                    "index": idx,
+                    "id": tc.id,
+                    "type": tc.kind,
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    }
+                }]
+            })
+        }
+    };
+    let chunk = json!({
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": Value::Null,
+        }],
+    });
+    queue.push_back(sse_data_frame(&chunk));
+}
+
+pub struct ServerHandle {
+    pub local_addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.await;
+        }
+    }
+}
+
+/// Bind and serve HTTP/1.1 until `shutdown` fires. Returns actual bound `SocketAddr` (supports port 0).
+pub async fn spawn_http_server(
+    bind_addr: &str,
+    state: Arc<AppState>,
+) -> std::io::Result<ServerHandle> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    break;
+                }
+                accept_res = listener.accept() => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "accept error");
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req| {
+                            let st_inner = Arc::clone(&st);
+                            async move { handle_request(req, st_inner).await }
+                        });
+                        if let Err(err) = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await
+                        {
+                            tracing::debug!(error = %err, "connection closed");
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ServerHandle {
+        local_addr,
+        shutdown_tx: Some(shutdown_tx),
+        join: Some(join),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn parse_moe_routing_defaults_headers_json_and_validation() {
+        let def = MoeRoutingConfig {
+            top_k: 8,
+            eq4_rescale: false,
+        };
+        let empty_hdrs = HeaderMap::new();
+        let empty_body = Map::new();
+
+        // 1. Omitted -> engine defaults
+        assert_eq!(
+            parse_request_moe_routing(&empty_hdrs, &empty_body, def, 256).unwrap(),
+            def
+        );
+
+        // 2. Headers only
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("X-Awzeal-MoE-TopK", HeaderValue::from_static("16"));
+        hdrs.insert("X-Awzeal-MoE-Eq4", HeaderValue::from_static("1"));
+        assert_eq!(
+            parse_request_moe_routing(&hdrs, &empty_body, def, 256).unwrap(),
+            MoeRoutingConfig {
+                top_k: 16,
+                eq4_rescale: true
+            }
+        );
+
+        // 3. JSON body overrides headers
+        let body: Map<String, Value> = serde_json::from_value(json!({
+            "moe_top_k": 8,
+            "moe_eq4_rescale": false
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_request_moe_routing(&hdrs, &body, def, 256).unwrap(),
+            MoeRoutingConfig {
+                top_k: 8,
+                eq4_rescale: false
+            }
+        );
+
+        // 4. Bounds & malformed rejections
+        let bad_hi: Map<String, Value> = serde_json::from_value(json!({"moe_top_k": 17})).unwrap();
+        assert!(parse_request_moe_routing(&empty_hdrs, &bad_hi, def, 256).is_err());
+
+        let bad_lo: Map<String, Value> = serde_json::from_value(json!({"moe_top_k": 0})).unwrap();
+        assert!(parse_request_moe_routing(&empty_hdrs, &bad_lo, def, 256).is_err());
+
+        let mut bad_hdr = HeaderMap::new();
+        bad_hdr.insert("X-Awzeal-MoE-Eq4", HeaderValue::from_static("maybe"));
+        assert!(parse_request_moe_routing(&bad_hdr, &empty_body, def, 256).is_err());
+    }
+}
