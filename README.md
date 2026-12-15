@@ -6,6 +6,34 @@ From `v1.1` onward, `main` is dual-licensed under **`AGPL-3.0-or-later`** (see [
 
 > **Licensing history.** This repository was first published as GPL-3.0 (2026-12-01/02, `fe91713`, `9848b80`). It was then relicensed to Apache-2.0, and the rest of the engine was added (server, scheduler, modality kernels, export tools and tests) and released as **`v1.0.0`** (`f956fdb`). Work after `v1.0.0` on `main` is licensed **`AGPL-3.0-or-later` OR the Aitherium Commercial License**. The Apache-2.0 grant for `v1.0.0` cannot be revoked, and techniques D1–D18 stay public prior art.
 
+## Quickstart — Run AitherZeal-35B in One Command
+
+Stop hand-rolling CUDA, Docker exports, or Python wrappers. One line sets up clean `awnix` WSL2 (Windows), installs minimal CUDA 12.9 compiler/cuBLAS + Rust, compiles only the 3 required artifacts (`libawzeal_qwen4_v2.so`, `libawzeal_ple_cache.so`, `awzeal-d`) for your exact GPU SM arch, parallel-fetches & SHA-256 verifies the matching AitherZeal-35B GGUF onto native ext4, installs `awsh` v4, and proves `/health` + `batch=1` + clean VRAM unload:
+
+```powershell
+# Windows 10/11 (NVIDIA 12 GB+ via clean awnix WSL2 — zero Docker, zero admin):
+irm a30.run/zeal | iex
+```
+
+```bash
+# Linux / WSL2 (NVIDIA 12 GB+):
+curl -fsSL a30.sh/zeal | sh
+```
+
+- **Auto GPU tiering:** selects **`128e`** (`5.49 GiB` GPU weights, fits 12–16 GB cards like RTX 4060 Ti 16GB / 4070 Ti Super / 4080 / 5070 Laptop) when VRAM `< 20 GB`, or **`256e`** (`8.81 GiB` GPU weights) on 24 GB+ GPUs (`RTX 4090` / `5090` / `DGX Spark`).
+- **Overrides:** set `ZEAL_MODEL=128e|256e|v3`, `ZEAL_CUDA_ARCHS=89|120|121`, `ZEAL_PORT=8126`, or `ZEAL_DRY_RUN=1` before running.
+- **Full `awzeal-d` + WSL2 guide:** [`rust/awzeal-d/README.md`](rust/awzeal-d/README.md) · **Playbook source:** [`Aitherium/AitherZero` `awzeal-wsl.psd1`](https://github.com/Aitherium/AitherZero/blob/main/library/playbooks/awzeal-wsl.psd1).
+
+### Verified AitherZeal-35B Weights (All Ready on Public Mirrors)
+
+| Preset | File | GPU Weights | Full GGUF Size | SHA-256 | Public Download |
+|---|---|---|---|---|---|
+| **`128e`** *(12–16 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
+| **`256e`** *(24 GB+ GPUs)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
+| **`v3`** *(24 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
+
+> **Place GGUFs on native Linux ext4** (e.g., `/var/lib/aither/models/aitherzeal-35b/`), never on Windows `/mnt/c` (9p DrvFS stalls SSD-LRU PLE table reads).
+
 ## What's inside
 
 | Path | Contents |
@@ -27,11 +55,28 @@ No model weights, TensorRT engine plans or NVIDIA SDK files are included. Downlo
 
 Requirements:
 
-- Linux x86-64 or aarch64, `gcc` and `make`.
+- Linux x86-64 or aarch64 (or Windows 10/11 via WSL2 `awnix` — install with `irm a30.run/goodbye | iex`, zero Docker), `gcc`, and `make`.
 - For Vulkan GPU builds (`make vulkan`): **zero SDK required** — builds with plain `gcc`, dynamically loads `libvulkan.so.1` at runtime.
-- For NVIDIA CUDA builds (`make cuda`): CUDA Toolkit ≥ 12.9 (`nvcc`, cuBLAS).
+- For NVIDIA CUDA builds: CUDA Toolkit ≥ 12.9 (`nvcc`, `cuda-cudart-devel`, `libcublas-devel` — **never** install a Linux NVIDIA driver inside WSL2; the Windows driver supplies `/usr/lib/wsl/lib/libcuda.so`).
+- For native Rust `awzeal-d`: Rust ≥ 1.80 (`cargo`, `rustc`).
 - For AMD ROCm HIP builds (`make hip`): ROCm `hipcc`.
 - TensorRT 10.x only for the `trt` targets.
+
+### Minimal AitherZeal-35B (`awzeal-d`) Build (Recommended)
+
+> **Important:** `make cuda` does **not** build `libawzeal_ple_cache.so` (it is a pure-C target under `cpu`) and compiles 8 unrelated modality libraries. `awzeal-d` requires `libawzeal_ple_cache.so` beside `--lib` for `--ple-mode ssd-lru`. Build only the 3 required artifacts:
+
+```bash
+# Pick your GPU SM arch: 89 = RTX 40-series (Ada), 120 = RTX 50-series (Blackwell), 121 = DGX Spark (GB10)
+make build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so CUDA_ARCHS=89
+cargo build --release --manifest-path rust/awzeal-d/Cargo.toml -p zeal-server
+
+sudo install -d /opt/awzeal/bin /opt/awzeal/out-bonsai
+sudo install -m 0755 rust/awzeal-d/target/release/awzeal-d /opt/awzeal/bin/awzeal-d
+sudo install -m 0755 build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so /opt/awzeal/out-bonsai/
+```
+
+`awzeal-d` automatically loads `libawzeal_ple_cache.so` from `/opt/awzeal/out-bonsai/` or from the same directory as `--lib`.
 
 ### Zero-SDK Vulkan 1.1+ GPU (AMD / Intel / Apple MoltenVK / NVIDIA / Lavapipe)
 
@@ -109,6 +154,34 @@ sudo make install PREFIX=/opt/awzeal   # libs -> /opt/awzeal/out-bonsai, python 
 The servers default to `PREFIX=/opt/awzeal`. Every library and model path can be overridden by a CLI flag or an environment variable.
 
 ## Run
+
+### Native Rust `awzeal-d` (Recommended — Zero Python)
+
+Serve AitherZeal-35B (`128E` or `256E` — `expert_count` is auto-detected from the GGUF) on `127.0.0.1:8126`:
+
+```bash
+AWZEAL_LOOP_STEER=1 LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
+  /opt/awzeal/bin/awzeal-d \
+    --host 127.0.0.1 --port 8126 \
+    --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf \
+    --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so \
+    --kv-quant tq2 --max-ctx 32768 --n-slots 1 \
+    --ple-mode ssd-lru --ple-cache-mb 512 --disable-nvml
+```
+
+- **Why explicit `--ple-mode ssd-lru --ple-cache-mb 512`:** `PleMode::Auto` picks `ssd-lru` under WSL2's default 16 GB RAM cap, but if `.wslconfig` raises WSL RAM above ~24 GB, `Auto` flips to full-RAM preload (~13 GB PLE). Pinning `ssd-lru` keeps host RAM deterministic.
+- **Clean VRAM unload on WSL2:** Killing `wsl.exe` from Windows does **not** reliably terminate `awzeal-d` inside Linux or release GPU memory. Always send `SIGTERM` explicitly inside the distro:
+  ```powershell
+  wsl.exe -d awnix -- pkill -TERM -x awzeal-d
+  ```
+- **Recommended sampling & dynamic Eq. 4:** send `temperature: 0.2`, `presence_penalty: 1.0`, and add `"moe_top_k": 16, "moe_eq4_rescale": true` on high-effort turns (works dynamically on both 128E and 256E).
+
+```bash
+curl -s http://127.0.0.1:8126/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"aitherzeal-35b","messages":[{"role":"user","content":"Hello"}],"temperature":0.2,"presence_penalty":1.0,"max_tokens":64}'
+```
+
+### Legacy Python Servers (Bonsai 2.5 / Qwen4)
 
 Bonsai 2.5 27B (Qwen3.5 hybrid) with vision, OpenAI-compatible on :8098:
 
