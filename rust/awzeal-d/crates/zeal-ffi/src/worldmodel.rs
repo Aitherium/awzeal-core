@@ -24,17 +24,30 @@ pub const DEFAULT_TRT_LIB_DIR: &str = "/opt/awzeal/trtlibs/tensorrt_libs";
 /// Return code emitted by `awzeal_wm_rollout` when preempted by the P0 interactive lane.
 pub const AWZEAL_WM_ERR_PREEMPTED: i32 = -100;
 
-/// Architecture IDs stored in the `"AWWM"` v1 128-byte header (`arch_flags & 0xff`).
+/// Architecture IDs stored in the `"AWWM"` v1/v2 128-byte header (`arch_flags & 0xff`).
 pub const AWWM_ARCH_GENERIC: i32 = 0;
 pub const AWWM_ARCH_JEPA: i32 = 1;
 pub const AWWM_ARCH_DREAMER: i32 = 2;
 pub const AWWM_ARCH_RSSM: i32 = 3;
+pub const AWWM_ARCH_HJEPA: i32 = 4;
+pub const AWWM_ARCH_LVJEPA: i32 = 5;
+pub const AWWM_ARCH_SLOT_CJEPA: i32 = 6;
+
+/// Feature flags stored in the `"AWWM"` v1/v2 header `flags` word.
+pub const AWWM_FLAG_FP16: u32 = 1 << 0;
+pub const AWWM_FLAG_RESIDUAL_Z: u32 = 1 << 1;
+pub const AWWM_FLAG_HIERARCHICAL: u32 = 1 << 2;
+pub const AWWM_FLAG_STOCHASTIC: u32 = 1 << 3;
+pub const AWWM_FLAG_SLOT_FACTORED: u32 = 1 << 4;
 
 pub fn wm_arch_name(arch_flags: i32) -> &'static str {
     match arch_flags & 0xff {
         AWWM_ARCH_JEPA => "jepa",
         AWWM_ARCH_DREAMER => "dreamer",
         AWWM_ARCH_RSSM => "rssm",
+        AWWM_ARCH_HJEPA => "hjepa",
+        AWWM_ARCH_LVJEPA => "lvjepa",
+        AWWM_ARCH_SLOT_CJEPA => "slot_cjepa",
         _ => "generic",
     }
 }

@@ -298,10 +298,86 @@ impl WorldModelRuntime {
             None => dims.gamma,
         };
 
-        let return_trajectory = body
-            .get("return_trajectory")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let return_trajectory = match body.get("return_trajectory") {
+            Some(Value::Null) | None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| (400, "return_trajectory must be a boolean".to_string()))?,
+        };
+
+        // World Models v2 controls (backward-compatible defaults for v1 callers)
+        let risk_mode = match body.get("risk_mode") {
+            Some(Value::Null) | None => "mean",
+            Some(v) => match v.as_str() {
+                Some("mean") => "mean",
+                Some("cvar") => "cvar",
+                Some("minimax") => "minimax",
+                _ => {
+                    return Err((
+                        400,
+                        "risk_mode must be one of 'mean', 'cvar', or 'minimax'".to_string(),
+                    ))
+                }
+            },
+        };
+        let cvar_alpha = match body.get("cvar_alpha") {
+            Some(Value::Null) | None => 0.25f32,
+            Some(v) => {
+                let alpha = v
+                    .as_f64()
+                    .ok_or_else(|| (400, "cvar_alpha must be a number".to_string()))?
+                    as f32;
+                if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+                    return Err((400, format!("cvar_alpha={alpha} must be in (0, 1]")));
+                }
+                alpha
+            }
+        };
+        let num_modes = match body.get("num_modes") {
+            Some(Value::Null) | None => 1usize,
+            Some(v) => {
+                let k = v
+                    .as_u64()
+                    .ok_or_else(|| (400, "num_modes must be a positive integer".to_string()))?
+                    as usize;
+                if k == 0 || batch % k != 0 {
+                    return Err((
+                        400,
+                        format!("num_modes={k} must be >= 1 and divide batch={batch}"),
+                    ));
+                }
+                k
+            }
+        };
+        let macro_stride = match body.get("macro_stride") {
+            Some(Value::Null) | None => 1usize,
+            Some(v) => {
+                let s = v
+                    .as_u64()
+                    .ok_or_else(|| (400, "macro_stride must be a positive integer".to_string()))?
+                    as usize;
+                if s == 0 {
+                    return Err((400, "macro_stride must be >= 1".to_string()));
+                }
+                s
+            }
+        };
+        let num_slots = match body.get("num_slots") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| (400, "num_slots must be a positive integer".to_string()))?
+                    as usize;
+                if n == 0 || d % n != 0 {
+                    return Err((
+                        400,
+                        format!("num_slots={n} must be >= 1 and divide latent_dim={d}"),
+                    ));
+                }
+                Some(n)
+            }
+        };
 
         let z_init = match body.get("z_init") {
             Some(Value::Null) | None => vec![0.0f32; batch * d],
@@ -337,6 +413,9 @@ impl WorldModelRuntime {
         let sigmas_2d = reshape_2d(&out.uncertainty_sigma, batch, horizon);
         let dones_2d = reshape_2d(&out.done_prob, batch, horizon);
 
+        let (risk_scores, risk_best_idx) =
+            aggregate_risk_scores(&out.cumulative_reward, num_modes, risk_mode, cvar_alpha);
+
         let mut resp = json!({
             "z_final": z_final_2d,
             "rewards": rewards_2d,
@@ -354,6 +433,12 @@ impl WorldModelRuntime {
                 "plan_tier": self.plan_tier(),
                 "batch_size": out.batch_size,
                 "horizon": out.horizon,
+                "effective_horizon": out.horizon * macro_stride,
+                "macro_stride": macro_stride,
+                "num_modes": num_modes,
+                "risk_mode": risk_mode,
+                "cvar_alpha": cvar_alpha,
+                "num_slots": num_slots,
                 "gamma": out.gamma,
                 "latent_dim": out.latent_dim,
                 "action_dim": out.action_dim,
@@ -364,12 +449,52 @@ impl WorldModelRuntime {
             }
         });
 
+        if num_modes > 1 || risk_mode != "mean" {
+            resp["risk_adjusted_return"] = json!(risk_scores);
+            resp["risk_best_candidate_idx"] = json!(risk_best_idx);
+        }
+
         if let Some(traj) = out.z_trajectory {
             resp["z_trajectory"] = json!(reshape_3d(&traj, batch, horizon, d));
         }
 
         Ok(resp)
     }
+}
+
+/// Group `B` rollout returns into `B / K` candidates of `K` stochastic branches
+/// and score each candidate by `"mean"`, `"cvar"` (bottom-alpha tail), or `"minimax"`.
+fn aggregate_risk_scores(
+    cum_rewards: &[f32],
+    num_modes: usize,
+    risk_mode: &str,
+    cvar_alpha: f32,
+) -> (Vec<f32>, usize) {
+    let k = num_modes.max(1);
+    let n_candidates = cum_rewards.len() / k;
+    let mut scores = Vec::with_capacity(n_candidates);
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+
+    for c in 0..n_candidates {
+        let slice = &cum_rewards[c * k..(c + 1) * k];
+        let val = match risk_mode {
+            "minimax" => slice.iter().copied().fold(f32::INFINITY, f32::min),
+            "cvar" => {
+                let mut sorted = slice.to_vec();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let tail_n = ((k as f32 * cvar_alpha).ceil() as usize).clamp(1, k);
+                sorted[..tail_n].iter().copied().sum::<f32>() / tail_n as f32
+            }
+            _ => slice.iter().copied().sum::<f32>() / k as f32,
+        };
+        if val > best_val {
+            best_val = val;
+            best_idx = c;
+        }
+        scores.push(val);
+    }
+    (scores, best_idx)
 }
 
 fn flatten_f32_array(val: &Value, expected_len: usize, field: &str) -> Result<Vec<f32>, (u16, String)> {
@@ -450,5 +575,60 @@ mod tests {
             .expect("valid batch/horizon should succeed");
         assert_eq!(ok["awzeal"]["batch_size"], 2);
         assert_eq!(ok["awzeal"]["horizon"], 3);
+    }
+
+    #[test]
+    fn v2_risk_cvar_minimax_macro_stride_and_slots() {
+        let engine = WorldModelRuntime::mock_default();
+        // Reject invalid v2 parameters & non-bool return_trajectory
+        for bad in [
+            json!({"batch": 4, "horizon": 2, "return_trajectory": "yes"}),
+            json!({"batch": 4, "horizon": 2, "risk_mode": "yolo"}),
+            json!({"batch": 4, "horizon": 2, "cvar_alpha": 0.0}),
+            json!({"batch": 4, "horizon": 2, "cvar_alpha": 1.5}),
+            json!({"batch": 5, "horizon": 2, "num_modes": 2}),
+            json!({"batch": 4, "horizon": 2, "macro_stride": 0}),
+            json!({"batch": 4, "horizon": 2, "num_slots": 7}),
+        ] {
+            let err = engine.rollout_from_json(&bad).expect_err(&format!("expected 400 for {bad}"));
+            assert_eq!(err.0, 400, "expected HTTP 400 for {bad}, got {err:?}");
+        }
+
+        // Valid v2 rollout combining macro_stride, num_modes, cvar, and num_slots (32 / 8 = 4)
+        let ok = engine
+            .rollout_from_json(&json!({
+                "batch": 8,
+                "horizon": 4,
+                "macro_stride": 10,
+                "num_modes": 4,
+                "risk_mode": "cvar",
+                "cvar_alpha": 0.25,
+                "num_slots": 8
+            }))
+            .expect("valid v2 rollout should succeed");
+        assert_eq!(ok["awzeal"]["effective_horizon"], 40);
+        assert_eq!(ok["awzeal"]["num_modes"], 4);
+        assert_eq!(ok["awzeal"]["risk_mode"], "cvar");
+        assert_eq!(ok["awzeal"]["num_slots"], 8);
+        assert_eq!(ok["risk_adjusted_return"].as_array().unwrap().len(), 2);
+
+        // Exact CVaR vs mean selection on a risky candidate [+10, -50, +10, +10] vs safe [+2, +2, +2, +2]
+        let returns = vec![10.0, -50.0, 10.0, 10.0, 2.0, 2.0, 2.0, 2.0];
+        let (_mean_scores, mean_best) = aggregate_risk_scores(&returns, 4, "mean", 0.25);
+        let (cvar_scores, cvar_best) = aggregate_risk_scores(&returns, 4, "cvar", 0.25);
+        let (mini_scores, mini_best) = aggregate_risk_scores(&returns, 4, "minimax", 0.25);
+        assert_eq!(mean_best, 1); // safe mean (+2) vs risky mean (-5)
+        assert_eq!(cvar_best, 1);
+        assert_eq!(mini_best, 1);
+        assert!((cvar_scores[0] - (-50.0)).abs() < 1e-5);
+        assert!((cvar_scores[1] - 2.0).abs() < 1e-5);
+        assert!((mini_scores[0] - (-50.0)).abs() < 1e-5);
+
+        // Risky positive-mean trap: [+10, +10, +10, -15] (mean=+3.75) vs safe [+2, +2, +2, +2] (mean=+2.0)
+        let trap = vec![10.0, 10.0, 10.0, -15.0, 2.0, 2.0, 2.0, 2.0];
+        let (_, trap_mean_best) = aggregate_risk_scores(&trap, 4, "mean", 0.25);
+        let (_, trap_cvar_best) = aggregate_risk_scores(&trap, 4, "cvar", 0.25);
+        assert_eq!(trap_mean_best, 0); // mean takes the risky trap
+        assert_eq!(trap_cvar_best, 1); // CVaR avoids the tail catastrophe
     }
 }

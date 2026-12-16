@@ -59,15 +59,22 @@
 
 #define AWWM_MAGIC 0x4D575741u /* "AWWM" little-endian */
 #define AWWM_VERSION 1u
+#define AWWM_VERSION_V2 2u
 #define AWZEAL_WM_ERR_PREEMPTED (-100)
 
-#define AWWM_ARCH_GENERIC 0u
-#define AWWM_ARCH_JEPA    1u
-#define AWWM_ARCH_DREAMER 2u
-#define AWWM_ARCH_RSSM    3u
+#define AWWM_ARCH_GENERIC    0u
+#define AWWM_ARCH_JEPA       1u
+#define AWWM_ARCH_DREAMER    2u
+#define AWWM_ARCH_RSSM       3u
+#define AWWM_ARCH_HJEPA      4u
+#define AWWM_ARCH_LVJEPA     5u
+#define AWWM_ARCH_SLOT_CJEPA 6u
 
-#define AWWM_FLAG_FP16       (1u << 0)
-#define AWWM_FLAG_RESIDUAL_Z (1u << 1)
+#define AWWM_FLAG_FP16          (1u << 0)
+#define AWWM_FLAG_RESIDUAL_Z    (1u << 1)
+#define AWWM_FLAG_HIERARCHICAL  (1u << 2)
+#define AWWM_FLAG_STOCHASTIC    (1u << 3)
+#define AWWM_FLAG_SLOT_FACTORED (1u << 4)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -105,10 +112,19 @@ struct AwwmHeaderV1 {
     float    sigma_min;         /* default 1e-4f */
     float    sigma_max;         /* default 10.0f */
     float    latent_clip;       /* default 10.0f (<=0 disables) */
-    uint8_t  reserved[48];
+    /* AWWM v2 extension fields (occupying the exact 48 reserved bytes of v1) */
+    uint64_t macro_transition_offset; /* Engine 2: optional H-JEPA macro transition */
+    uint64_t macro_transition_size;
+    uint32_t macro_stride;            /* k primitive steps per macro jump */
+    uint32_t num_options;             /* SimVQ macro option codebook size */
+    uint32_t num_modes;               /* LV-JEPA stochastic modes K */
+    uint32_t num_slots;               /* Object-Slot C-JEPA slot count N */
+    uint32_t slot_dim;                /* Per-slot latent dim (N * slot_dim == D) */
+    float    cvar_alpha;              /* Default CVaR tail quantile (<=0 = mean) */
+    uint8_t  reserved_v2[8];
 };
 
-static_assert(sizeof(AwwmHeaderV1) == 128, "AwwmHeaderV1 must be 128 bytes");
+static_assert(sizeof(AwwmHeaderV1) == 128, "AwwmHeaderV1/V2 must be 128 bytes");
 
 struct WmTrtCtx {
     int          fd;
@@ -596,10 +612,13 @@ extern "C" void *awzeal_wm_load(const char *plan_path, int device_id) {
 
     AwwmHeaderV1 hdr;
     memcpy(&hdr, base, sizeof(AwwmHeaderV1));
-    if (hdr.magic != AWWM_MAGIC || hdr.version != AWWM_VERSION ||
+    if (hdr.magic != AWWM_MAGIC ||
+        (hdr.version != AWWM_VERSION && hdr.version != AWWM_VERSION_V2) ||
         hdr.transition_size == 0 ||
         hdr.transition_offset + hdr.transition_size > fsz ||
         (hdr.encoder_size > 0 && hdr.encoder_offset + hdr.encoder_size > fsz) ||
+        (hdr.version >= AWWM_VERSION_V2 && hdr.macro_transition_size > 0 &&
+         hdr.macro_transition_offset + hdr.macro_transition_size > fsz) ||
         hdr.max_batch == 0 || hdr.latent_dim == 0 ||
         hdr.action_dim == 0 || hdr.max_horizon == 0) {
         munmap(base, fsz);
