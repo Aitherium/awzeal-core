@@ -49,16 +49,38 @@ jobs:
         run: |
           ./build/test_arm64_ptq1_parity 1 1 4 10
 
-      - name: Probe MoltenVK dlopen & GPU device visibility (non-fatal on paravirtualized GHA VM)
+      - name: Probe MoltenVK dlopen, Apple Metal GPU device & live PTQ1_0 MoE SPIR-V dispatch
         run: |
           python3 - <<'PY'
           import ctypes, os
           for lib in ("build/libawzeal_vulkan.dylib", "build/libawzeal_qwen4_vulkan.dylib"):
-              h = ctypes.CDLL(os.path.abspath(lib))
+              ctypes.CDLL(os.path.abspath(lib))
               print(f"dlopen OK: {lib}")
           vk_moe = ctypes.CDLL(os.path.abspath("build/libawzeal_qwen4_vulkan.dylib"))
+          vk_moe.awzeal_vk_moe_device_name.restype = ctypes.c_char_p
           rc = vk_moe.awzeal_vk_moe_init()
-          print(f"awzeal_vk_moe_init() rc={rc} (0=hardware Metal/MoltenVK ready; <0 expected on paravirtualized GHA VM without Metal GPU passthrough)")
+          dev = (vk_moe.awzeal_vk_moe_device_name() or b"unknown").decode("utf-8", "ignore")
+          print(f"awzeal_vk_moe_init() rc={rc} device='{dev}'")
+          if rc == 0:
+              # Execute a live PTQ1_0 (143) SPIR-V MoE forward dispatch on MoltenVK -> Apple Metal GPU!
+              B, H, inter, n_exp, top_k = 1, 128, 128, 4, 2
+              x = (ctypes.c_float * (B * H))(*([0.25] * (B * H)))
+              topk_ids = (ctypes.c_int32 * (B * top_k))(0, 2)
+              topk_w = (ctypes.c_float * (B * top_k))(0.6, 0.4)
+              # Valid PTQ1_0 blocks (28 B per 128 weights; f16 scale = 0x3800 = 0.5 at bytes 26..27)
+              blk = bytes([0xAA] * 26) + bytes([0x00, 0x38])
+              w_gate = ctypes.create_string_buffer(blk * (n_exp * inter * (H // 128)))
+              w_up   = ctypes.create_string_buffer(blk * (n_exp * inter * (H // 128)))
+              w_down = ctypes.create_string_buffer(blk * (n_exp * H * (inter // 128)))
+              y_out = (ctypes.c_float * (B * H))()
+              frc = vk_moe.awzeal_vk_moe_forward(
+                  x, B, H, inter, n_exp, top_k, 143,
+                  topk_ids, topk_w, w_gate, w_up, w_down, y_out, 0
+              )
+              vals = [y_out[i] for i in range(4)]
+              print(f"LIVE MoltenVK PTQ1_0 MoE SPIR-V forward rc={frc} sample_y={vals}")
+              assert frc == 0, f"MoltenVK PTQ1_0 dispatch failed: {frc}"
+              vk_moe.awzeal_vk_moe_shutdown()
           PY
 
       - name: Build & test Rust awzeal-d (aarch64-apple-darwin)
