@@ -1,6 +1,7 @@
 # awzeal — zero-PyTorch C/CUDA inference engine (AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial)
 #
 #   make cpu                          portable C core + bench CLI + nitrous (no CUDA needed)
+#   make macos-arm64                  macOS Apple Silicon NEON SDOT + MoltenVK .dylib + CLIs
 #   make cuda CUDA_ARCHS="120"        cuBLAS-only GPU libraries for RTX 5090 / RTX PRO 6000 (sm_120)
 #   make cuda CUDA_ARCHS="121"        ... for NVIDIA GB10 / DGX Spark (sm_121, aarch64)
 #   make cuda CUDA_ARCHS="89 120 121" fat binary (Ada + Blackwell + GB10)
@@ -18,11 +19,34 @@ TRT_INC   ?= /usr/include/x86_64-linux-gnu
 TRT_LIB   ?= /usr/lib/x86_64-linux-gnu
 TRT_LDLIB ?= -lnvinfer        # pip wheel (tensorrt_cu12_libs) ships only libnvinfer.so.10: use -l:libnvinfer.so.10
 
+UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_M),x86_64)
   CPU_ISA ?= -mavx2 -mfma -mf16c
+else ifeq ($(UNAME_S),Darwin)
+  CPU_ISA ?= -mcpu=apple-m1
 else
   CPU_ISA ?= -mcpu=native
+endif
+
+ifeq ($(UNAME_S),Darwin)
+  SHLIB_EXT      := dylib
+  RPATH_ORIGIN   := -Wl,-rpath,@loader_path
+  LIBOMP_PREFIX  ?= $(shell brew --prefix libomp 2>/dev/null || echo /opt/homebrew/opt/libomp)
+  ifneq ($(wildcard $(LIBOMP_PREFIX)/include/omp.h),)
+    OMP_CFLAGS   ?= -Xpreprocessor -fopenmp -I$(LIBOMP_PREFIX)/include
+    OMP_LDFLAGS  ?= -L$(LIBOMP_PREFIX)/lib -lomp -Wl,-rpath,$(LIBOMP_PREFIX)/lib
+  else
+    OMP_CFLAGS   ?=
+    OMP_LDFLAGS  ?=
+  endif
+  SHLIB_CMD      = -dynamiclib -Wl,-install_name,@rpath/$(notdir $@)
+else
+  SHLIB_EXT      := so
+  RPATH_ORIGIN   := -Wl,-rpath,'$$ORIGIN'
+  OMP_CFLAGS     ?= -fopenmp
+  OMP_LDFLAGS    ?= -fopenmp
+  SHLIB_CMD      = -shared
 endif
 
 CFLAGS_CORE := -O3 -fPIC $(CPU_ISA) -Wall -Wno-unused-function -Isrc
@@ -36,16 +60,18 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu arm64-cpu cuda vulkan vulkan-moe hip trt install clean check-tree
+.PHONY: all cpu arm64-cpu macos-arm64 cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.so $(BUILD)/libawzeal_ple_cache.so $(BUILD)/libawzeal_deepseek_v4_arm64.so $(BUILD)/test_arm64_ptq1_parity
+cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
-arm64-cpu: $(BUILD)/libawzeal_bonsai.so $(BUILD)/libawzeal_deepseek_v4_arm64.so $(BUILD)/test_arm64_ptq1_parity
+arm64-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
-vulkan: $(BUILD)/libawzeal_vulkan.so $(BUILD)/libawzeal_qwen4_vulkan.so
+macos-arm64: cpu vulkan
 
-vulkan-moe: $(BUILD)/libawzeal_qwen4_vulkan.so
+vulkan: $(BUILD)/libawzeal_vulkan.$(SHLIB_EXT) $(BUILD)/libawzeal_qwen4_vulkan.$(SHLIB_EXT)
+
+vulkan-moe: $(BUILD)/libawzeal_qwen4_vulkan.$(SHLIB_EXT)
 
 hip: $(BUILD)/libawzeal_hip.so
 
@@ -56,37 +82,37 @@ trt: $(foreach l,$(TRT_LIBS),$(BUILD)/libawzeal_$(l).so)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/libawzeal_bonsai.so: src/portable/bonsai.c src/portable/bonsai.h src/portable/unicode_flags.h | $(BUILD)
-	$(CC) $(CFLAGS_CORE) -shared -o $@ src/portable/bonsai.c -lm
+$(BUILD)/libawzeal_bonsai.$(SHLIB_EXT): src/portable/bonsai.c src/portable/bonsai.h src/portable/unicode_flags.h | $(BUILD)
+	$(CC) $(CFLAGS_CORE) $(SHLIB_CMD) -o $@ src/portable/bonsai.c -lm
 
-$(BUILD)/awzeal-bench: src/cli/awzeal_bench.c $(BUILD)/libawzeal_bonsai.so | $(BUILD)
-	$(CC) $(CFLAGS_CLI) -o $@ src/cli/awzeal_bench.c -L$(BUILD) -lawzeal_bonsai -Wl,-rpath,'$$ORIGIN' -ldl -lm -lpthread
+$(BUILD)/awzeal-bench: src/cli/awzeal_bench.c $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -o $@ src/cli/awzeal_bench.c -L$(BUILD) -lawzeal_bonsai $(RPATH_ORIGIN) -ldl -lm -lpthread
 
-# bz_cli: greedy smoke test + batch=1 timing; dlopens libawzeal_bonsai.so (+ optional libawzeal_cuda.so)
+# bz_cli: greedy smoke test + batch=1 timing; dlopens libawzeal_bonsai.{so,dylib} (+ optional GPU backend)
 #   build/bz_cli build/libawzeal_bonsai.so model.gguf "prompt" [n_gen] [threads] [cuda.so|-] [ctx] [think]
 $(BUILD)/bz_cli: src/cli/bz_cli.c | $(BUILD)
 	$(CC) $(CFLAGS_CLI) -o $@ $< -ldl -lpthread -lm
 
-$(BUILD)/libawzeal_nitrous.so: src/nitrous/awzeal_nitrous.c | $(BUILD)
-	$(CC) -O3 -fPIC -shared -Wall -o $@ $< -lm
+$(BUILD)/libawzeal_nitrous.$(SHLIB_EXT): src/nitrous/awzeal_nitrous.c | $(BUILD)
+	$(CC) -O3 -fPIC $(SHLIB_CMD) -Wall -o $@ $< -lm
 
-$(BUILD)/libawzeal_ple_cache.so: src/ple/awzeal_ple_cache.c | $(BUILD)
-	$(CC) -O3 -pthread -shared -fPIC -Wall -Wextra -o $@ src/ple/awzeal_ple_cache.c -lm
+$(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT): src/ple/awzeal_ple_cache.c | $(BUILD)
+	$(CC) -O3 -pthread $(SHLIB_CMD) -fPIC -Wall -Wextra -o $@ src/ple/awzeal_ple_cache.c -lm
 
-# Native ARM64 NEON SDOT + 4-row-tiled + fused-barrier MoE CPU engine (Graviton 5 / Spark / aarch64)
-$(BUILD)/libawzeal_deepseek_v4_arm64.so: src/cpu/awzeal_dsv4_arm64.c src/cpu/awzeal_dsv4_arm64.h | $(BUILD)
-	$(CC) $(CFLAGS_CORE) -fopenmp -shared -o $@ src/cpu/awzeal_dsv4_arm64.c -lm
+# Native ARM64 NEON SDOT + 4-row-tiled + fused-barrier MoE CPU engine (Graviton 5 / Spark / Apple Silicon)
+$(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT): src/cpu/awzeal_dsv4_arm64.c src/cpu/awzeal_dsv4_arm64.h | $(BUILD)
+	$(CC) $(CFLAGS_CORE) $(OMP_CFLAGS) $(SHLIB_CMD) -o $@ src/cpu/awzeal_dsv4_arm64.c $(OMP_LDFLAGS) -lm
 
-$(BUILD)/test_arm64_ptq1_parity: tests/test_arm64_ptq1_parity.c $(BUILD)/libawzeal_deepseek_v4_arm64.so | $(BUILD)
-	$(CC) $(CFLAGS_CLI) -fopenmp -o $@ tests/test_arm64_ptq1_parity.c -L$(BUILD) -lawzeal_deepseek_v4_arm64 -Wl,-rpath,'$$ORIGIN' -lm
+$(BUILD)/test_arm64_ptq1_parity: tests/test_arm64_ptq1_parity.c $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_CLI) $(OMP_CFLAGS) -o $@ tests/test_arm64_ptq1_parity.c -L$(BUILD) -lawzeal_deepseek_v4_arm64 $(RPATH_ORIGIN) $(OMP_LDFLAGS) -lm
 
-# Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan.so.1 at runtime; AMD/Intel/Apple/NVIDIA)
-$(BUILD)/libawzeal_vulkan.so: src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
-	$(CC) -O3 -fPIC -shared -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_vulkan_hooks.c -ldl -lm
+# Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan/libMoltenVK at runtime; AMD/Intel/Apple/NVIDIA)
+$(BUILD)/libawzeal_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
+	$(CC) -O3 -fPIC $(SHLIB_CMD) -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_vulkan_hooks.c -ldl -lm
 
 # Zero-SDK Vulkan 1.1+ MoE Compute backend for AitherZeal-35B / Qwen4-35B-A3B (PTQ1_0 / PQ2_0 / Q8_0 + Eq. 4 router)
-$(BUILD)/libawzeal_qwen4_vulkan.so: src/vulkan/awzeal_qwen4_vulkan.c src/vulkan/awzeal_qwen4_vulkan.h src/vulkan/vk_min.h src/vulkan/awzeal_moe_spv.h | $(BUILD)
-	$(CC) -O3 -fPIC -shared -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_qwen4_vulkan.c -ldl -lm
+$(BUILD)/libawzeal_qwen4_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_qwen4_vulkan.c src/vulkan/awzeal_qwen4_vulkan.h src/vulkan/vk_min.h src/vulkan/awzeal_moe_spv.h | $(BUILD)
+	$(CC) -O3 -fPIC $(SHLIB_CMD) -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_qwen4_vulkan.c -ldl -lm
 
 # Thin AMD ROCm HIP build (requires hipcc + hipblas on AMD Linux)
 HIPCC ?= hipcc
@@ -119,7 +145,7 @@ install:
 
 # Fails if the tree contains binaries, weights or engine plans.
 check-tree:
-	@! git ls-files 2>/dev/null | grep -E '\.(so|plan|bin|BIN|gguf|safetensors|onnx|kv|asmbin|bak)$$' || \
+	@! git ls-files 2>/dev/null | grep -E '\.(so|dylib|plan|bin|BIN|gguf|safetensors|onnx|kv|asmbin|bak)$$' || \
 	  (echo "binary/weight file tracked"; exit 1)
 
 clean:

@@ -62,6 +62,10 @@ int main(int argc, char **argv) {
     SYM(h, fn_desc, bz_fill_model_desc);
     p_worker = bz_worker;
 
+#ifndef MAP_POPULATE
+#define MAP_POPULATE 0
+#endif
+
     int fd = open(argv[2], O_RDONLY);
     if (fd < 0) { perror("open model"); return 2; }
     struct stat st; fstat(fd, &st);

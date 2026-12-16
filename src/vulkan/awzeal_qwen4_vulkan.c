@@ -429,7 +429,19 @@ int awzeal_vk_moe_init(void) {
     if (g_vk.ready) return 0;
     memset(&g_vk, 0, sizeof(g_vk));
 
-    static const char *libs[] = { "libvulkan.so.1", "libvulkan.so", "libMoltenVK.dylib", NULL };
+    static const char *libs[] = {
+#if defined(__APPLE__)
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+#endif
+        "libvulkan.so.1",
+        "libvulkan.so",
+        "libMoltenVK.dylib",
+        NULL
+    };
     for (int i = 0; libs[i] && !g_vk.so; i++) {
         g_vk.so = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
     }
