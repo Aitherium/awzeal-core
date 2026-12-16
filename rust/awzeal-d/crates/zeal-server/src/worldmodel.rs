@@ -239,15 +239,24 @@ impl WorldModelRuntime {
         let d = dims.latent_dim;
         let a = dims.action_dim;
 
-        let req_batch = body
-            .get("batch")
-            .or_else(|| body.get("batch_size"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
-        let req_horizon = body
-            .get("horizon")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
+        let req_batch = match body.get("batch").or_else(|| body.get("batch_size")) {
+            Some(v) if !v.is_null() => {
+                let u = v
+                    .as_u64()
+                    .ok_or_else(|| (400, "batch must be a positive integer".to_string()))?;
+                Some(u as usize)
+            }
+            _ => None,
+        };
+        let req_horizon = match body.get("horizon") {
+            Some(v) if !v.is_null() => {
+                let u = v
+                    .as_u64()
+                    .ok_or_else(|| (400, "horizon must be a positive integer".to_string()))?;
+                Some(u as usize)
+            }
+            _ => None,
+        };
 
         // Infer batch from nested z_init if omitted
         let inferred_batch = body
@@ -412,4 +421,34 @@ fn reshape_3d(flat: &[f32], d0: usize, d1: usize, d2: usize) -> Vec<Vec<&[f32]>>
                 .collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_non_integer_or_negative_batch_and_horizon() {
+        let engine = WorldModelRuntime::mock_default();
+        for bad in [
+            json!({"batch": -1, "horizon": 4}),
+            json!({"batch": 1.5, "horizon": 4}),
+            json!({"batch": "8", "horizon": 4}),
+            json!({"batch_size": -2, "horizon": 4}),
+            json!({"batch": 4, "horizon": -1}),
+            json!({"batch": 4, "horizon": 2.5}),
+            json!({"batch": 4, "horizon": "4"}),
+            json!({"batch": 0, "horizon": 4}),
+            json!({"batch": 4, "horizon": 0}),
+        ] {
+            let err = engine.rollout_from_json(&bad).expect_err(&format!("expected 400 for {bad}"));
+            assert_eq!(err.0, 400, "expected HTTP 400 for {bad}, got {err:?}");
+        }
+        let ok = engine
+            .rollout_from_json(&json!({"batch": 2, "horizon": 3}))
+            .expect("valid batch/horizon should succeed");
+        assert_eq!(ok["awzeal"]["batch_size"], 2);
+        assert_eq!(ok["awzeal"]["horizon"], 3);
+    }
 }
