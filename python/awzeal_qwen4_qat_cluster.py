@@ -2485,6 +2485,8 @@ def run_on_policy_gkd_phase(
             del t_logits, s_logits, loss
 
         gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+        if getattr(opt, "_awzeal_paged", False):
+            torch.cuda.empty_cache()
         opt.step()
         opt.zero_grad(set_to_none=True)
 
@@ -2542,6 +2544,33 @@ def run_on_policy_gkd_phase(
 
 # =========================== Main QAT Loop ===========================
 
+def resolve_low_vram_offload_policy(
+    n_gpus: int,
+    gpu_vram_gib: Sequence[float],
+    *,
+    no_frozen_teacher: bool = False,
+    explicit_cpu_teacher: bool = False,
+    explicit_paged_adamw: bool = False,
+) -> tuple[bool, bool]:
+    """Return ``(use_cpu_frozen_teacher, use_paged_adamw)`` for multi-GPU QAT clusters.
+
+    On 4×48 GiB nodes (e.g. A6000 / L40S), each GPU holds ~19 GiB BF16 weights + ~16.5 GiB
+    BF16 grads; GPU-resident frozen teacher (+16.5 GiB) or GPU-resident AdamW8bit (+16.5 GiB)
+    would exceed 48 GiB. Automatically enabling pinned CPU frozen teacher + ``PagedAdamW8bit``
+    keeps peak VRAM around ~38–41 GiB/GPU without altering 80 GiB H100/A100 behavior.
+    """
+    low_vram_multi = (
+        int(n_gpus) >= 2
+        and bool(gpu_vram_gib)
+        and min(float(v) for v in gpu_vram_gib) < 64.0
+    )
+    use_cpu_teacher = (not bool(no_frozen_teacher)) and (
+        bool(explicit_cpu_teacher) or low_vram_multi
+    )
+    use_paged_adamw = bool(explicit_paged_adamw) or low_vram_multi
+    return use_cpu_teacher, use_paged_adamw
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -2580,6 +2609,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--chunked-h2d-mb", type=int, default=16, help="Chunk size in MiB for single-GPU H2D copy (prevents GB10 co-resident copy starvation)")
     ap.add_argument("--frozen-teacher", action="store_true", help="Keep frozen BF16 teacher weights (default ON unless --no-frozen-teacher)")
     ap.add_argument("--no-frozen-teacher", action="store_true", help="Disable frozen BF16 teacher buffer on smaller VRAM boxes")
+    ap.add_argument("--paged-adamw", action="store_true", help="Use bitsandbytes PagedAdamW8bit (auto-enabled on multi-GPU boxes with <64 GiB/GPU)")
     ap.add_argument("--dry-inspect", action="store_true", help="Inspect wrapped expert modules and exit")
     _import_gkd_rollout().add_gkd_cli_args(ap)
     return ap
@@ -2609,10 +2639,29 @@ def main() -> int:
     log_path = work / "qat_metrics.jsonl"
 
     n_gpus = torch.cuda.device_count()
+    gpu_vram_gib = [
+        torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
+        for i in range(n_gpus)
+    ]
+    eff_cpu_teacher, use_paged_adamw = resolve_low_vram_offload_policy(
+        n_gpus,
+        gpu_vram_gib,
+        no_frozen_teacher=bool(args.no_frozen_teacher),
+        explicit_cpu_teacher=bool(args.cpu_frozen_teacher),
+        explicit_paged_adamw=bool(getattr(args, "paged_adamw", False)),
+    )
+    if eff_cpu_teacher and not args.cpu_frozen_teacher:
+        print(
+            f"[QAT] Auto-enabling cpu_frozen_teacher + PagedAdamW8bit for {n_gpus}×"
+            f"{min(gpu_vram_gib):.1f} GiB GPUs (<64 GiB/GPU).",
+            flush=True,
+        )
+        args.cpu_frozen_teacher = True
     print(
         f"[QAT] Starting OFFLINE sovereign Qwen4-35B-A3B KL Ternary QAT on {n_gpus} GPUs "
-        f"(micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, "
-        f"cpu_frozen_teacher={args.cpu_frozen_teacher}, kl_mode={qat_kl_mode})",
+        f"(vram_gib={[round(v, 1) for v in gpu_vram_gib]}, micro_batch={args.micro_batch}, "
+        f"grad_accum={args.grad_accum}, cpu_frozen_teacher={args.cpu_frozen_teacher}, "
+        f"paged_adamw={use_paged_adamw}, kl_mode={qat_kl_mode})",
         flush=True,
     )
     if str(args.teacher_lora_release or "").strip():
@@ -2813,17 +2862,27 @@ def main() -> int:
 
     try:
         import bitsandbytes as bnb
-        opt = bnb.optim.AdamW8bit(
-            [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
-            weight_decay=0.0,
-        )
-        print(f"[QAT] Using bitsandbytes AdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
+        if use_paged_adamw and hasattr(bnb.optim, "PagedAdamW8bit"):
+            opt = bnb.optim.PagedAdamW8bit(
+                [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
+                weight_decay=0.0,
+            )
+            opt._awzeal_paged = True
+            print(f"[QAT] Using bitsandbytes PagedAdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
+        else:
+            opt = bnb.optim.AdamW8bit(
+                [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
+                weight_decay=0.0,
+            )
+            opt._awzeal_paged = False
+            print(f"[QAT] Using bitsandbytes AdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
     except (ImportError, OSError, RuntimeError, AttributeError) as exc:
         print(f"[QAT] AdamW8bit unavailable ({exc}), falling back to AdamW", flush=True)
         opt = torch.optim.AdamW(
             [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
             weight_decay=0.0,
         )
+        opt._awzeal_paged = False
 
     warmup = min(40, max(5, args.steps // 12))
 
@@ -2886,6 +2945,8 @@ def main() -> int:
             del t_logits, s_logits, loss
 
         gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+        if getattr(opt, "_awzeal_paged", False):
+            torch.cuda.empty_cache()
         opt.step()
         sched.step()
         opt.zero_grad(set_to_none=True)

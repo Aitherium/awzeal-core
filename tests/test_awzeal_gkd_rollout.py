@@ -1721,3 +1721,21 @@ def test_non_final_length_turn_with_malformed_empty_tool_calls_closes_think_unma
     assert "</think>" not in masked
     assert "Cut off mid-thought before any valid tool call" in masked
     assert "Done.<|im_end|>" in masked
+
+
+def test_resolve_low_vram_offload_policy_auto_enables_on_48gb_clusters() -> None:
+    # 4x 48 GiB (A6000 / L40S): automatically enables CPU teacher + PagedAdamW8bit
+    assert cluster.resolve_low_vram_offload_policy(4, [48.0, 48.0, 48.0, 48.0]) == (True, True)
+    # Respects explicit --no-frozen-teacher while keeping PagedAdamW8bit
+    assert cluster.resolve_low_vram_offload_policy(
+        4, [48.0, 48.0, 48.0, 48.0], no_frozen_teacher=True
+    ) == (False, True)
+    # 4x 80 GiB (H100 / A100-80GB): stays GPU-resident by default
+    assert cluster.resolve_low_vram_offload_policy(4, [79.6, 79.6, 79.6, 79.6]) == (False, False)
+    # Explicit overrides honored on 80 GiB nodes
+    assert cluster.resolve_low_vram_offload_policy(
+        4, [79.6, 79.6, 79.6, 79.6], explicit_cpu_teacher=True, explicit_paged_adamw=True
+    ) == (True, True)
+    # Single-GPU nodes (e.g. 1x 32GB or 1x 121GB GB10) do not trigger multi-GPU auto-offload
+    assert cluster.resolve_low_vram_offload_policy(1, [48.0]) == (False, False)
+
