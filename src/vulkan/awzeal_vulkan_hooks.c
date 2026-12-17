@@ -569,8 +569,21 @@ static int vk_matmul_subset(
 
 static int init_vulkan_context(AwzealVkCtx *c) {
     memset(c, 0, sizeof(*c));
-    c->so = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!c->so) c->so = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    static const char *libs[] = {
+#if defined(__APPLE__)
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+#endif
+        "libvulkan.so.1",
+        "libvulkan.so",
+        NULL
+    };
+    for (int i = 0; libs[i] && !c->so; i++) {
+        c->so = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
+    }
     if (!c->so) return -1;
 
     c->get_proc = (PFN_vkGetInstanceProcAddr)dlsym(c->so, "vkGetInstanceProcAddr");

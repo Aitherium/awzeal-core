@@ -815,6 +815,7 @@ impl GgufFile {
         self.file.read_exact_at(buf, file_off)?;
         // Drop page-cache pages immediately after read so 63+ GiB models on unified-memory
         // hosts (DGX Spark GB10) do not double-allocate page cache + cudaMalloc VRAM.
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::posix_fadvise(
                 self.file.as_raw_fd(),

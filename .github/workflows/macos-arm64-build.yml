@@ -1,0 +1,109 @@
+name: Build & Verify macOS ARM64 (Apple Silicon NEON SDOT + MoltenVK)
+
+on:
+  push:
+    branches:
+      - main
+      - feat/macos-arm64-ci
+    paths:
+      - "Makefile"
+      - "src/portable/**"
+      - "src/cli/**"
+      - "src/cpu/**"
+      - "src/nitrous/**"
+      - "src/ple/**"
+      - "src/vulkan/**"
+      - "tests/test_arm64_ptq1_parity.c"
+      - "rust/awzeal-d/**"
+      - ".github/workflows/macos-arm64-build.yml"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect Apple Silicon runner hardware & Metal/Vulkan visibility
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          clang --version
+          system_profiler SPDisplaysDataType || true
+
+      - name: Install libomp and molten-vk via Homebrew
+        run: |
+          brew install libomp molten-vk
+          ls -la "$(brew --prefix libomp)/lib" "$(brew --prefix molten-vk)/lib"
+
+      - name: Build macOS ARM64 NEON SDOT + MoltenVK libraries and CLIs
+        run: |
+          make macos-arm64 CC=clang
+          ls -lh build/
+          file build/libawzeal_*.dylib build/awzeal-bench build/bz_cli build/test_arm64_ptq1_parity
+
+      - name: Run live ARM64 NEON SDOT PTQ1_0 parity & throughput test on Apple Silicon
+        run: |
+          ./build/test_arm64_ptq1_parity 1 1 4 10
+
+      - name: Probe MoltenVK dlopen, Apple Metal GPU device & live PTQ1_0 MoE SPIR-V dispatch
+        run: |
+          python3 - <<'PY'
+          import ctypes, os
+          for lib in ("build/libawzeal_vulkan.dylib", "build/libawzeal_qwen4_vulkan.dylib"):
+              ctypes.CDLL(os.path.abspath(lib))
+              print(f"dlopen OK: {lib}")
+          vk_moe = ctypes.CDLL(os.path.abspath("build/libawzeal_qwen4_vulkan.dylib"))
+          vk_moe.awzeal_vk_moe_device_name.restype = ctypes.c_char_p
+          rc = vk_moe.awzeal_vk_moe_init()
+          dev = (vk_moe.awzeal_vk_moe_device_name() or b"unknown").decode("utf-8", "ignore")
+          print(f"awzeal_vk_moe_init() rc={rc} device='{dev}'")
+          if rc == 0:
+              # Execute a live PTQ1_0 (143) SPIR-V MoE forward dispatch on MoltenVK -> Apple Metal GPU!
+              B, H, inter, n_exp, top_k = 1, 128, 128, 4, 2
+              x = (ctypes.c_float * (B * H))(*([0.25] * (B * H)))
+              topk_ids = (ctypes.c_int32 * (B * top_k))(0, 2)
+              topk_w = (ctypes.c_float * (B * top_k))(0.6, 0.4)
+              # Valid PTQ1_0 blocks (28 B per 128 weights; f16 scale = 0x3800 = 0.5 at bytes 26..27)
+              blk = bytes([0xAA] * 26) + bytes([0x00, 0x38])
+              w_gate = ctypes.create_string_buffer(blk * (n_exp * inter * (H // 128)))
+              w_up   = ctypes.create_string_buffer(blk * (n_exp * inter * (H // 128)))
+              w_down = ctypes.create_string_buffer(blk * (n_exp * H * (inter // 128)))
+              y_out = (ctypes.c_float * (B * H))()
+              frc = vk_moe.awzeal_vk_moe_forward(
+                  x, B, H, inter, n_exp, top_k, 143,
+                  topk_ids, topk_w, w_gate, w_up, w_down, y_out, 0
+              )
+              vals = [y_out[i] for i in range(4)]
+              print(f"LIVE MoltenVK PTQ1_0 MoE SPIR-V forward rc={frc} sample_y={vals}")
+              assert frc == 0, f"MoltenVK PTQ1_0 dispatch failed: {frc}"
+              vk_moe.awzeal_vk_moe_shutdown()
+          PY
+
+      - name: Build & test Rust awzeal-d (aarch64-apple-darwin)
+        run: |
+          rustc --version
+          cargo --version
+          cargo test --manifest-path rust/awzeal-d/Cargo.toml --lib
+          cargo build --release --manifest-path rust/awzeal-d/Cargo.toml -p zeal-server
+          ls -lh rust/awzeal-d/target/release/awzeal-d
+          file rust/awzeal-d/target/release/awzeal-d
+          ./rust/awzeal-d/target/release/awzeal-d --help | head -n 20
+
+      - name: Package macOS ARM64 artifact tarball
+        run: |
+          mkdir -p dist/awzeal-macos-arm64
+          cp build/*.dylib build/awzeal-bench build/bz_cli build/test_arm64_ptq1_parity dist/awzeal-macos-arm64/
+          cp rust/awzeal-d/target/release/awzeal-d dist/awzeal-macos-arm64/
+          (cd dist && shasum -a 256 awzeal-macos-arm64/* > awzeal-macos-arm64/SHA256SUMS.txt && tar -czf awzeal-macos-arm64.tar.gz awzeal-macos-arm64)
+          cat dist/awzeal-macos-arm64/SHA256SUMS.txt
+
+      - name: Upload macOS ARM64 binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: awzeal-macos-arm64
+          path: dist/awzeal-macos-arm64.tar.gz
+          retention-days: 14

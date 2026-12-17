@@ -384,6 +384,8 @@ AwzealPleCache *ple_cache_create(
 
 #ifdef POSIX_FADV_RANDOM
     (void)posix_fadvise(c->fd, (off_t)ple_file_off, (off_t)ple_nbytes, POSIX_FADV_RANDOM);
+#elif defined(F_RDAHEAD)
+    (void)fcntl(c->fd, F_RDAHEAD, 0);
 #endif
     return c;
 }
