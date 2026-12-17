@@ -1724,8 +1724,9 @@ def test_non_final_length_turn_with_malformed_empty_tool_calls_closes_think_unma
 
 
 def test_resolve_low_vram_offload_policy_auto_enables_on_48gb_clusters() -> None:
-    # 4x 48 GiB (A6000 / L40S): automatically enables CPU teacher + PagedAdamW8bit
+    # 4x 48 GiB (A6000 / L40S) or 2x 80 GiB (2x H100, 160 GiB total): auto-enables CPU teacher + PagedAdamW8bit
     assert cluster.resolve_low_vram_offload_policy(4, [48.0, 48.0, 48.0, 48.0]) == (True, True)
+    assert cluster.resolve_low_vram_offload_policy(2, [79.6, 79.6]) == (True, True)
     # Respects explicit --no-frozen-teacher while keeping PagedAdamW8bit
     assert cluster.resolve_low_vram_offload_policy(
         4, [48.0, 48.0, 48.0, 48.0], no_frozen_teacher=True

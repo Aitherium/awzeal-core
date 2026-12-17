@@ -2562,7 +2562,10 @@ def resolve_low_vram_offload_policy(
     low_vram_multi = (
         int(n_gpus) >= 2
         and bool(gpu_vram_gib)
-        and min(float(v) for v in gpu_vram_gib) < 64.0
+        and (
+            min(float(v) for v in gpu_vram_gib) < 64.0
+            or sum(float(v) for v in gpu_vram_gib) < 220.0
+        )
     )
     use_cpu_teacher = (not bool(no_frozen_teacher)) and (
         bool(explicit_cpu_teacher) or low_vram_multi
