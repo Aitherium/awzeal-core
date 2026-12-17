@@ -1739,4 +1739,7 @@ def test_resolve_low_vram_offload_policy_auto_enables_on_48gb_clusters() -> None
     ) == (True, True)
     # Single-GPU nodes (e.g. 1x 32GB or 1x 121GB GB10) do not trigger multi-GPU auto-offload
     assert cluster.resolve_low_vram_offload_policy(1, [48.0]) == (False, False)
+    # Balanced sharding for 4x40GB clusters keeps max layers/GPU at 10
+    assert cluster.compute_layer_shard_counts(40, 4, balanced=True) == [10, 10, 10, 10]
+    assert cluster.compute_layer_shard_counts(40, 4, balanced=False) == [11, 11, 10, 8]
 

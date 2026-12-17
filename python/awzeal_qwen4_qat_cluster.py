@@ -1439,14 +1439,35 @@ def assert_single_process_env(environ: Mapping[str, str] | None = None) -> None:
         )
 
 
-def compute_layer_shard_counts(n_layers: int, n_gpus: int) -> list[int]:
-    """Compute per-GPU decoder layer counts keeping the last GPU lighter for lm_head + sidecar."""
+def compute_layer_shard_counts(
+    n_layers: int,
+    n_gpus: int,
+    *,
+    balanced: bool = False,
+) -> list[int]:
+    """Compute per-GPU decoder layer counts keeping the last GPU lighter for lm_head + sidecar.
+
+    When ``balanced=True`` (used automatically on 4×40 GiB clusters so no GPU gets 11 layers),
+    layers are split as evenly as possible across GPUs.
+    """
     if n_layers < 0 or n_gpus < 1:
         raise ValueError(f"Invalid shard args: n_layers={n_layers}, n_gpus={n_gpus}")
     if n_gpus == 1:
         return [n_layers]
     if n_layers == 0:
         return [0] * n_gpus
+    if balanced:
+        base, rem = divmod(n_layers, n_gpus)
+        # Put any extra layers on interior GPUs (avoiding GPU 0 embed and last GPU lm_head)
+        counts = [base] * n_gpus
+        order = sorted(
+            range(n_gpus),
+            key=lambda i: (1 if 0 < i < n_gpus - 1 else (0 if i == 0 else -1), -i),
+            reverse=True,
+        )
+        for i in order[:rem]:
+            counts[i] += 1
+        return counts
     if n_gpus == 4 and n_layers == 40:
         return [11, 11, 10, 8]
     if n_layers <= n_gpus:
@@ -1503,6 +1524,7 @@ def build_device_map_from_meta(
     n_gpus: int,
     *,
     pin_cpu_modules: bool = True,
+    balanced: bool = False,
 ) -> dict[str, int | str]:
     """Build an overlap-free `device_map` from a meta-initialized model tree.
 
@@ -1544,7 +1566,7 @@ def build_device_map_from_meta(
         key=lambda item: int(item[0]) if item[0].isdigit() else 0,
     )
     n_layers = len(layer_children)
-    shard_counts = compute_layer_shard_counts(n_layers, n_gpus)
+    shard_counts = compute_layer_shard_counts(n_layers, n_gpus, balanced=balanced)
     layer_to_gpu: dict[int, int] = {}
     cursor = 0
     for gpu_id, count in enumerate(shard_counts):
@@ -2752,7 +2774,13 @@ def main() -> int:
             flush=True,
         )
     else:
-        dmap = build_device_map_from_meta(meta_model, max(1, n_gpus), pin_cpu_modules=True)
+        use_balanced_shards = bool(gpu_vram_gib) and min(gpu_vram_gib) < 45.0
+        dmap = build_device_map_from_meta(
+            meta_model,
+            max(1, n_gpus),
+            pin_cpu_modules=True,
+            balanced=use_balanced_shards,
+        )
         del meta_model
         cpu_entries = [k for k, v in dmap.items() if v == "cpu"]
         print(
