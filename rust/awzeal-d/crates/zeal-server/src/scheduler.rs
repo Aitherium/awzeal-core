@@ -968,6 +968,10 @@ impl<B: InferenceBackend> SchedRunner<B> {
             text: std::mem::take(&mut req.emitted),
             loop_steer: loop_steer_summary,
         };
+        // Publish the updated scheduler & PrefixKV snapshot BEFORE emitting Done so callers
+        // that query `/health` or `snapshot()` right after a single-tick completion never read
+        // stale counters from the previous tick.
+        self.publish_snapshot();
         req.send_event(StreamEvent::Done(done));
     }
 
