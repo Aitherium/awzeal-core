@@ -1,4 +1,6 @@
-/* awzeal_ple_cache.c — Bounded-RAM Set-Associative SSD/LRU (QD=8 Parallel pread) + MADV_RANDOM PLE Cache.
+/* awzeal_ple_cache.c — Bounded-RAM 4-Way Set-Associative LRU PLE Cache backed by
+ * Zero-liburing Raw-Syscall io_uring + O_DIRECT 4 KiB Bounce Reader (+ pread Fallback)
+ * + MADV_RANDOM mmap helper + C sampler.
  *
  * Qwen4-35B-A3B carries a 20B-parameter n-gram Per-Layer Embedding (PLE) table
  * (`per_layer_token_embd.weight`: 13.11 GiB in Q5_0, 88 bytes per head row, 16 heads/token = 1,408 B/tok).
@@ -12,9 +14,9 @@
  * This zero-dependency pure-C library solves both with ZERO changes to libawzeal_qwen4_v2.so:
  *   1. Fixed-RAM 4-way set-associative clock/LRU hot-row cache storing raw 88-byte Q5_0 rows
  *      (e.g. 256-512 MiB holds 2.1M-4.2M hot n-gram rows with lazy page allocation).
- *   2. Persistent 8-thread `pthread` parallel `pread()` pool (QD=8 NVMe overlap) for cold
- *      misses across all 16 PLE heads of a decode token or 128-token prefill chunk, combined
- *      with `POSIX_FADV_RANDOM` + periodic `POSIX_FADV_DONTNEED` to prevent OS page-cache bloat.
+ *   2. Raw-syscall Linux `io_uring` + `O_DIRECT` 4 KiB-aligned bounce-slot batch reader
+ *      (QD=64, zero `liburing` dependency, zero OS page-cache pollution, in-batch duplicate
+ *      row dedup) with automatic transparent fallback to `pread()` on unsupported kernels/FS.
  *   3. Remaps raw GGUF PLE row IDs into cache slot indices `[0 .. total_slots - 1]` so
  *      `libawzeal_qwen4_v2.so`'s existing `gather_ple_batch(cache_data_ptr, remapped_ids, ...)`
  *      reads the exact same 88 bytes with 100.000% bit-exact parity.
@@ -26,8 +28,12 @@
  * Build:
  *   gcc -O3 -pthread -shared -fPIC -Wall -Wextra -o libawzeal_ple_cache.so awzeal_ple_cache.c -lm
  */
-#define _GNU_SOURCE
-#define _FILE_OFFSET_BITS 64
+#ifndef _GNU_SOURCE
+#  define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
+#  define _FILE_OFFSET_BITS 64
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -41,6 +47,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef AWZEAL_PLE_EXTERNAL_IOURING_TU
+#  define AWZEAL_IOURING_EMBEDDED 1
+#  include "awzeal_iouring_reader.c"
+#else
+#  include "awzeal_iouring_reader.h"
+#endif
+
 #define PLE_WAYS          4u
 #define PLE_OVERFLOW_CAP  16384u  /* 16,384 x 88 B = 1.375 MiB; > 8x max 128-tok prefill chunk */
 #define PLE_EMPTY_TAG     UINT32_MAX
@@ -49,9 +62,8 @@
 typedef struct {
     uint64_t file_off;
     uint8_t *dst;
+    uint32_t cache_slot; /* main-cache slot index for error rollback, or UINT32_MAX if overflow */
 } PleMissJob;
-
-typedef struct AwzealPleCache AwzealPleCache;
 
 typedef struct {
     AwzealPleCache *cache;
@@ -86,7 +98,13 @@ struct AwzealPleCache {
     uint64_t *last_seq;      /* [cache_slots] last access call_seq (LRU + batch pin guard) */
     uint64_t  ram_bytes;
 
-    /* Persistent QD=8 parallel pread worker pool */
+    /* Zero-liburing raw io_uring + O_DIRECT cold-miss engine (with pread fallback) */
+    AwzealIoUringReader *io_reader;
+    AwzealIoReq         *io_reqs;
+    int32_t             *tmp_slots;
+    uint32_t             tmp_slots_cap;
+
+    /* Fallback persistent QD=8 parallel pread worker pool (if io_reader unavailable) */
     pthread_t       workers[PLE_IO_THREADS];
     PleWorkerArg    worker_args[PLE_IO_THREADS];
     int             pool_started;
@@ -108,6 +126,7 @@ struct AwzealPleCache {
     uint64_t  evictions;
     uint64_t  fadvise_drops;
     uint64_t  pread_errors;
+    uint64_t  batch_dedup_saved;
 };
 
 static inline uint32_t mix_u32(uint32_t x) {
@@ -214,6 +233,24 @@ static void start_io_pool(AwzealPleCache *c) {
 static int run_miss_jobs(AwzealPleCache *c) {
     uint32_t n = c->miss_jobs_n;
     if (n == 0) return 0;
+
+    /* Primary cold-miss engine: raw-syscall io_uring + O_DIRECT 4 KiB bounce slots
+     * (QD=64, zero OS page-cache pollution, automatic pread() fallback). */
+    if (c->io_reader && c->io_reqs) {
+        const uint32_t rb = c->row_bytes;
+        for (uint32_t i = 0; i < n; i++) {
+            c->io_reqs[i].file_off  = c->miss_jobs[i].file_off;
+            c->io_reqs[i].length    = rb;
+            c->io_reqs[i]._reserved = 0u;
+            c->io_reqs[i].dst       = c->miss_jobs[i].dst;
+        }
+        if (awzeal_iouring_read_batch(c->io_reader, c->io_reqs, n) != 0) {
+            c->pread_errors++;
+            return -2;
+        }
+        return 0;
+    }
+
     if (n == 1) {
         if (pread_full(c->fd, c->miss_jobs[0].dst, c->row_bytes, c->miss_jobs[0].file_off) != 0) {
             c->pread_errors++;
@@ -292,7 +329,7 @@ static int run_miss_jobs(AwzealPleCache *c) {
     return 0;
 }
 
-AwzealPleCache *ple_cache_create(
+AwzealPleCache *ple_cache_create_ex(
     int fd,
     int dup_fd,
     uint64_t ple_file_off,
@@ -300,7 +337,9 @@ AwzealPleCache *ple_cache_create(
     uint32_t row_bytes,
     uint64_t cache_bytes,
     uint32_t pin_window,
-    uint64_t dontneed_every
+    uint64_t dontneed_every,
+    uint32_t queue_depth,
+    uint32_t io_flags
 ) {
     if (fd < 0 || row_bytes == 0 || ple_nbytes < row_bytes) return NULL;
 
@@ -323,7 +362,8 @@ AwzealPleCache *ple_cache_create(
     c->overflow_cap   = PLE_OVERFLOW_CAP;
     c->pin_window     = pin_window > 0 ? pin_window : 32u;
     c->dontneed_every = dontneed_every;
-    c->call_seq       = c->pin_window + 1u;
+    /* call_seq advances by +2 per remap so (seq | 1) uniquely tags in-batch cold misses. */
+    c->call_seq       = ((uint64_t)c->pin_window + 1u) * 2u;
     {
         long ps = sysconf(_SC_PAGESIZE);
         c->page_sz = (ps > 0) ? (uint64_t)ps : 4096u;
@@ -362,11 +402,13 @@ AwzealPleCache *ple_cache_create(
     c->last_seq = (uint64_t *)calloc(c->cache_slots, sizeof(uint64_t));
     c->miss_jobs_cap = 2048u;
     c->miss_jobs     = (PleMissJob *)malloc((size_t)c->miss_jobs_cap * sizeof(PleMissJob));
-    if (!c->tags || !c->last_seq || !c->miss_jobs) {
+    c->io_reqs       = (AwzealIoReq *)malloc((size_t)c->miss_jobs_cap * sizeof(AwzealIoReq));
+    if (!c->tags || !c->last_seq || !c->miss_jobs || !c->io_reqs) {
         free(c->data);
         free(c->tags);
         free(c->last_seq);
         free(c->miss_jobs);
+        free(c->io_reqs);
         if (c->owns_fd) close(c->fd);
         free(c);
         return NULL;
@@ -374,20 +416,47 @@ AwzealPleCache *ple_cache_create(
     memset(c->tags, 0xFF, tags_bytes);
     c->ram_bytes = (uint64_t)data_bytes + (uint64_t)tags_bytes + (uint64_t)seq_bytes;
 
+    /* Attach raw-syscall io_uring + O_DIRECT bounce-slot reader beneath LRU cache. */
+    c->io_reader = awzeal_iouring_reader_create_from_fd(
+        c->fd,
+        queue_depth ? queue_depth : AWZEAL_IOURING_DEFAULT_QD,
+        row_bytes,
+        io_flags
+    );
+
     pthread_mutex_init(&c->pool_mu, NULL);
     pthread_cond_init(&c->pool_go, NULL);
     pthread_cond_init(&c->pool_done, NULL);
     c->pool_started = 0;
-    if (!c->use_willneed) {
+    if (!c->io_reader && !c->use_willneed) {
         start_io_pool(c);
     }
 
+    if (!c->io_reader || !awzeal_iouring_is_odirect(c->io_reader)) {
 #ifdef POSIX_FADV_RANDOM
-    (void)posix_fadvise(c->fd, (off_t)ple_file_off, (off_t)ple_nbytes, POSIX_FADV_RANDOM);
+        (void)posix_fadvise(c->fd, (off_t)ple_file_off, (off_t)ple_nbytes, POSIX_FADV_RANDOM);
 #elif defined(F_RDAHEAD)
-    (void)fcntl(c->fd, F_RDAHEAD, 0);
+        (void)fcntl(c->fd, F_RDAHEAD, 0);
 #endif
+    }
     return c;
+}
+
+AwzealPleCache *ple_cache_create(
+    int fd,
+    int dup_fd,
+    uint64_t ple_file_off,
+    uint64_t ple_nbytes,
+    uint32_t row_bytes,
+    uint64_t cache_bytes,
+    uint32_t pin_window,
+    uint64_t dontneed_every
+) {
+    return ple_cache_create_ex(
+        fd, dup_fd, ple_file_off, ple_nbytes, row_bytes,
+        cache_bytes, pin_window, dontneed_every,
+        AWZEAL_IOURING_DEFAULT_QD, AWZEAL_IOURING_FLAG_NONE
+    );
 }
 
 void ple_cache_destroy(AwzealPleCache *c) {
@@ -404,11 +473,14 @@ void ple_cache_destroy(AwzealPleCache *c) {
     pthread_mutex_destroy(&c->pool_mu);
     pthread_cond_destroy(&c->pool_go);
     pthread_cond_destroy(&c->pool_done);
+    awzeal_iouring_reader_destroy(c->io_reader);
     if (c->owns_fd && c->fd >= 0) close(c->fd);
     free(c->data);
     free(c->tags);
     free(c->last_seq);
     free(c->miss_jobs);
+    free(c->io_reqs);
+    free(c->tmp_slots);
     free(c);
 }
 
@@ -421,16 +493,23 @@ uint32_t ple_cache_total_slots(AwzealPleCache *c) {
 }
 
 int ple_cache_remap(AwzealPleCache *c, const int32_t *raw_ids, int n, int32_t *out_slots) {
-    if (!c || !raw_ids || !out_slots || n < 0) return -1;
+    if (!c || n < 0 || (n > 0 && (!raw_ids || !out_slots))) return -1;
+    if (n == 0) return 0;
     if ((uint32_t)n > c->miss_jobs_cap) {
         PleMissJob *nj = (PleMissJob *)realloc(c->miss_jobs, (size_t)n * sizeof(PleMissJob));
         if (!nj) return -1;
         c->miss_jobs = nj;
+        AwzealIoReq *nr = (AwzealIoReq *)realloc(c->io_reqs, (size_t)n * sizeof(AwzealIoReq));
+        if (!nr) return -1;
+        c->io_reqs = nr;
         c->miss_jobs_cap = (uint32_t)n;
     }
 
-    uint64_t seq = ++c->call_seq;
-    uint64_t min_pinned_seq = (seq > c->pin_window) ? (seq - c->pin_window) : 0u;
+    c->call_seq += 2u;
+    uint64_t seq            = c->call_seq;
+    uint64_t miss_tag_seq   = seq | 1ULL;
+    uint64_t pin_span       = (uint64_t)c->pin_window * 2u;
+    uint64_t min_pinned_seq = (seq > pin_span) ? (seq - pin_span) : 0u;
     uint32_t rb = c->row_bytes;
     c->miss_jobs_n = 0;
 
@@ -461,7 +540,12 @@ int ple_cache_remap(AwzealPleCache *c, const int32_t *raw_ids, int n, int32_t *o
         }
 
         if (found >= 0) {
-            c->last_seq[found] = seq;
+            if (c->last_seq[found] == miss_tag_seq) {
+                /* Duplicate cold row ID within this batch coalesced onto the pending miss slot. */
+                c->batch_dedup_saved++;
+            } else {
+                c->last_seq[found] = seq;
+            }
             c->hits++;
             out_slots[i] = (int32_t)found;
             continue;
@@ -471,32 +555,86 @@ int ple_cache_remap(AwzealPleCache *c, const int32_t *raw_ids, int n, int32_t *o
         c->misses++;
         c->misses_since_drop++;
         uint32_t dst_slot;
+        uint32_t rollback_slot;
         if (victim >= 0) {
             dst_slot = (uint32_t)victim;
+            rollback_slot = dst_slot;
             if (c->tags[dst_slot] != PLE_EMPTY_TAG) c->evictions++;
             c->tags[dst_slot] = rid;
-            c->last_seq[dst_slot] = seq;
+            c->last_seq[dst_slot] = miss_tag_seq;
         } else {
             dst_slot = c->cache_slots + (c->overflow_cursor++ % c->overflow_cap);
+            rollback_slot = UINT32_MAX;
             c->overflows++;
         }
 
         PleMissJob *job = &c->miss_jobs[c->miss_jobs_n++];
-        job->file_off = c->ple_file_off + (uint64_t)rid * (uint64_t)rb;
-        job->dst      = c->data + (size_t)dst_slot * (size_t)rb;
-        out_slots[i]  = (int32_t)dst_slot;
+        job->file_off   = c->ple_file_off + (uint64_t)rid * (uint64_t)rb;
+        job->dst        = c->data + (size_t)dst_slot * (size_t)rb;
+        job->cache_slot = rollback_slot;
+        out_slots[i]    = (int32_t)dst_slot;
     }
 
     int rc = run_miss_jobs(c);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        /* Roll back newly reserved cache tags so failed reads never poison RAM cache. */
+        for (uint32_t j = 0; j < c->miss_jobs_n; j++) {
+            uint32_t s = c->miss_jobs[j].cache_slot;
+            if (s != UINT32_MAX && s < c->cache_slots) {
+                c->tags[s] = PLE_EMPTY_TAG;
+                c->last_seq[s] = 0u;
+            }
+        }
+        return rc;
+    }
 
 #ifdef POSIX_FADV_DONTNEED
-    if (c->dontneed_every > 0 && c->misses_since_drop >= c->dontneed_every) {
+    /* Only drop OS page cache when running in buffered fallback; O_DIRECT already bypasses it. */
+    if ((!c->io_reader || !awzeal_iouring_is_odirect(c->io_reader)) &&
+        c->dontneed_every > 0 && c->misses_since_drop >= c->dontneed_every) {
         (void)posix_fadvise(c->fd, (off_t)c->ple_file_off, (off_t)c->ple_nbytes, POSIX_FADV_DONTNEED);
         c->misses_since_drop = 0;
         c->fadvise_drops++;
     }
 #endif
+    return 0;
+}
+
+int awzeal_ple_cache_get_batch(
+    AwzealPleCache *c,
+    const int32_t  *raw_ids,
+    int             n,
+    void           *out_rows,
+    uint32_t        out_stride,
+    int32_t        *out_slots
+) {
+    if (!c || n < 0 || (n > 0 && !raw_ids)) return -1;
+    if (n == 0) return 0;
+    if (out_stride != 0 && out_stride < c->row_bytes) return -1;
+
+    int32_t *slots = out_slots;
+    if (!slots) {
+        if ((uint32_t)n > c->tmp_slots_cap) {
+            int32_t *ns = (int32_t *)realloc(c->tmp_slots, (size_t)n * sizeof(int32_t));
+            if (!ns) return -1;
+            c->tmp_slots     = ns;
+            c->tmp_slots_cap = (uint32_t)n;
+        }
+        slots = c->tmp_slots;
+    }
+
+    int rc = ple_cache_remap(c, raw_ids, n, slots);
+    if (rc != 0) return rc;
+
+    if (out_rows) {
+        const uint32_t rb     = c->row_bytes;
+        const uint32_t stride = out_stride ? out_stride : rb;
+        uint8_t *dst_base     = (uint8_t *)out_rows;
+        for (int i = 0; i < n; i++) {
+            const uint8_t *src = c->data + (size_t)slots[i] * (size_t)rb;
+            memcpy(dst_base + (size_t)i * (size_t)stride, src, rb);
+        }
+    }
     return 0;
 }
 
@@ -518,6 +656,30 @@ void ple_cache_stats(
     if (fadvise_drops)  *fadvise_drops  = c->fadvise_drops;
     if (ram_bytes)      *ram_bytes      = c->ram_bytes;
     if (capacity_slots) *capacity_slots = c->cache_slots;
+}
+
+void awzeal_ple_cache_io_stats(AwzealPleCache *c, AwzealPleCacheIoStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!c) return;
+
+    AwzealIoUringStats rs;
+    awzeal_iouring_reader_stats(c->io_reader, &rs);
+
+    out->lru_hits        = c->hits;
+    out->lru_misses      = c->misses;
+    out->iouring_reads   = rs.iouring_reads;
+    out->pread_reads     = rs.pread_reads;
+    out->dedup_saved     = c->batch_dedup_saved + rs.dedup_saved;
+    out->overflows       = c->overflows;
+    out->evictions       = c->evictions;
+    out->fadvise_drops   = c->fadvise_drops;
+    out->ram_bytes       = c->ram_bytes;
+    out->bytes_disk_read = rs.bytes_disk_read;
+    out->odirect_active  = rs.odirect_active;
+    out->iouring_active  = rs.iouring_active;
+    out->capacity_slots  = c->cache_slots;
+    out->queue_depth     = rs.queue_depth;
 }
 
 /* ── Clean MAP_SHARED + MADV_RANDOM mmap helper (for --ple-mode mmap) ─────── */

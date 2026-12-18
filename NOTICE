@@ -64,6 +64,24 @@ NVIDIA SDK headers/libraries are distributed in this repository.
      tools/pack_whisper_gguf.py implement the Whisper encoder/decoder architecture,
      log-mel front end and tokenizer conventions.
 
+5. FreeToken  (Apache-2.0)
+   Copyright 2026 FreeToken Authors (arXiv:2608.16157)
+   https://github.com/FlashML-org/FreeToken
+   * Clean-room architectural and algorithmic adaptations (no upstream source
+     code or runtime dependencies vendored) pursuant to Apache License 2.0
+     Section 4:
+     - src/cuda/awzeal_gpu_sync.cuh and src/cpu/awzeal_cpu_moe.{h,c} adapt
+       the q* bandwidth-adaptive hybrid CPU-GPU MoE split (defaulting to
+       unbiased stochastic rounding), zero-SDK dlopen("libcuda.so.1")
+       cuStreamWriteValue64/cuStreamWaitValue64 doorbell with conditional
+       zero-CPU-wake publish/combine kernels, WSL LockedFetch staging,
+       overlapped H2D/CPU benchbw calibration, and physical-core / cgroup v2
+       quota-capped worker pool sizing.
+     - Double-buffered Hit-D2D prefill streaming, decode-time semantic anchor
+       checkpointing, and raw-syscall io_uring + O_DIRECT bounce-slot row
+       streaming in sibling awzeal-core modules likewise adapt concepts from
+       FreeToken under the same Apache-2.0 attribution.
+
 ------------------------------------------------------------------------------
 Model architectures re-implemented (no upstream source code or weights included;
 users obtain weights from the upstream publishers under their own licenses):

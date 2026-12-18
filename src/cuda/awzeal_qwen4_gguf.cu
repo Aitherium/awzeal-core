@@ -20,6 +20,8 @@
 #include <math.h>
 #include <float.h>
 
+#include "awzeal_prefill_stream.cuh"
+
 #define GGML_F32     0
 #define GGML_Q5_0    6
 #define GGML_Q8_0    8
@@ -1189,6 +1191,17 @@ struct Q4Engine {
     int graph_prefill_ready;
     cudaGraph_t graph_prefill;
     cudaGraphExec_t graph_prefill_exec;
+
+    /* Overlapped double-buffered prefill streaming + Hit-D2D (spilled layers only; 0 B in resident mode) */
+    int                       prefill_stream_enabled;
+    int                       prefill_src_uva;
+    AwzealPrefillDoubleBuffer prefill_db;
+    AwzealHitD2DSplit         prefill_hit_split;
+    void                     *prefill_cache_banks[3];       /* optional GPU cache [gate, up, down] for Hit-D2D */
+    const int32_t            *prefill_slot_maps[Q4_N_LAYERS]; /* optional per-layer [Q4_N_EXP] cache slot maps */
+    int32_t                   prefill_stable_slot_floor;
+    int32_t                  *d_topk_idx_dst_scratch;       /* [Q4_TOPK] optional Hit-D2D gather scratch */
+    int32_t                  *d_topk_idx_src_scratch;       /* [Q4_TOPK] optional Hit-D2D gather scratch */
 };
 
 static void *gpu_upload(const void *host_ptr, size_t nbytes) {
@@ -1349,9 +1362,57 @@ int q4_load_layer_tensor(void *handle, int il, const char *suffix, const void *h
     return 0;
 }
 
+static inline void q4_layer_exp_bytes(const Q4Layer *L, size_t *eg_bytes, size_t *ed_bytes) {
+    *eg_bytes = (L->ffn_gate_exps_t == GGML_PTQ1_0)
+        ? (size_t)Q4_MOE_INTER * (Q4_E >> 7) * sizeof(block_ptq1_0)
+        : (size_t)Q4_MOE_INTER * (Q4_E >> 8) * sizeof(block_q4_K);
+    *ed_bytes = (L->ffn_down_exps_t == GGML_PTQ1_0)
+        ? (size_t)Q4_E * (Q4_MOE_INTER >> 7) * sizeof(block_ptq1_0)
+        : (size_t)Q4_E * (Q4_MOE_INTER >> 8) * ((L->ffn_down_exps_t == GGML_Q6_K) ? sizeof(block_q6_K) : sizeof(block_q4_K));
+}
+
+static inline int q4_next_spilled_layer(const Q4Engine *e, int after_il) {
+    for (int il = after_il + 1; il < Q4_N_LAYERS; ++il) {
+        if (!e->L[il].exp_on_gpu && e->L[il].ffn_gate_exps && e->L[il].ffn_up_exps && e->L[il].ffn_down_exps) {
+            return il;
+        }
+    }
+    return -1;
+}
+
+static inline void q4_prefetch_spilled_layer(Q4Engine *e, int il, int step) {
+    const Q4Layer *L = &e->L[il];
+    size_t eg_bytes = 0, ed_bytes = 0;
+    q4_layer_exp_bytes(L, &eg_bytes, &ed_bytes);
+    const void *host_ptrs[3] = { L->ffn_gate_exps, L->ffn_up_exps, L->ffn_down_exps };
+    const size_t feat_b[3]   = { eg_bytes, eg_bytes, ed_bytes };
+    const size_t tot_b[3]    = { (size_t)Q4_N_EXP * eg_bytes, (size_t)Q4_N_EXP * eg_bytes, (size_t)Q4_N_EXP * ed_bytes };
+    const int use_hit = (e->prefill_hit_split.initialized &&
+                         e->prefill_cache_banks[0] && e->prefill_cache_banks[1] && e->prefill_cache_banks[2] &&
+                         e->prefill_slot_maps[il] != nullptr);
+    const void *cache_ptrs[3] = { e->prefill_cache_banks[0], e->prefill_cache_banks[1], e->prefill_cache_banks[2] };
+    (void)awzeal_prefill_db_prefetch_layer(
+        &e->prefill_db, il, step, host_ptrs, feat_b, tot_b, e->prefill_src_uva,
+        use_hit ? &e->prefill_hit_split : nullptr,
+        use_hit ? cache_ptrs : nullptr,
+        use_hit ? e->prefill_slot_maps[il] : nullptr,
+        e->prefill_stable_slot_floor
+    );
+}
+
 static void run_forward_ops(Q4Engine *e, int compute_logits) {
     cudaStream_t st = e->stream;
     const float inv_hc = 1.0f / (float)Q4_HC;
+
+    const int use_prefill_stream = (e->prefill_stream_enabled && e->prefill_db.initialized && !compute_logits);
+    int spilled_step = 0;
+    if (use_prefill_stream) {
+        int first_spilled = q4_next_spilled_layer(e, -1);
+        if (first_spilled >= 0) {
+            awzeal_prefill_db_begin(&e->prefill_db, st);
+            q4_prefetch_spilled_layer(e, first_spilled, 0);
+        }
+    }
 
     /* 1. Token embedding -> res_hc[4, 2048] */
     k_embed_q4k_to_hc<<<Q4_E >> 8, 256, 0, st>>>(
@@ -1444,28 +1505,103 @@ static void run_forward_ops(Q4Engine *e, int compute_logits) {
             k_moe_down_accum_mixed<<<Q4_E / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
                 L->ffn_down_exps, L->ffn_down_exps_t, down_act, e->d_topk_ids, e->d_topk_w,
                 L->ffn_down_shexp, L->ffn_down_shexp_t, e->d_sh_act, L->ffn_gate_inp_shexp, e->d_cur, e->d_blk_out, 0);
+        } else if (use_prefill_stream) {
+            /* Two-buffer overlapped full-layer prefill streaming (H2D(N+1) || GEMM(N), zero host sync!) */
+            void *staged_banks[AWZEAL_PREFILL_MAX_BANKS] = {};
+            awzeal_prefill_db_wait_layer(&e->prefill_db, il, spilled_step, staged_banks);
+            int next_spilled = q4_next_spilled_layer(e, il);
+            if (next_spilled >= 0) {
+                q4_prefetch_spilled_layer(e, next_spilled, spilled_step + 1);
+            }
+            if (L->ffn_gate_exps_t == GGML_PTQ1_0) {
+                k_fwht_512<<<Q4_E / 512, 256, 0, st>>>(e->d_cur, e->d_cur_rot, Q4_E / 512);
+                k_moe_gate_up_swiglu_ptq1<<<(Q4_TOPK * Q4_MOE_INTER) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                    (const block_ptq1_0 *)staged_banks[0], (const block_ptq1_0 *)staged_banks[1],
+                    e->d_cur_rot, e->d_topk_ids, e->d_moe_act, 0);
+            } else {
+                k_moe_gate_up_swiglu_q4k<<<(Q4_TOPK * Q4_MOE_INTER) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                    (const block_q4_K *)staged_banks[0], (const block_q4_K *)staged_banks[1],
+                    e->d_cur, e->d_topk_ids, e->d_moe_act, 0);
+            }
+            const float *down_act = e->d_moe_act;
+            if (L->ffn_down_exps_t == GGML_PTQ1_0) {
+                k_fwht_512<<<Q4_TOPK, 256, 0, st>>>(e->d_moe_act, e->d_moe_act_rot, Q4_TOPK);
+                down_act = e->d_moe_act_rot;
+            }
+            k_moe_down_accum_mixed<<<Q4_E / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
+                staged_banks[2], L->ffn_down_exps_t, down_act, e->d_topk_ids, e->d_topk_w,
+                L->ffn_down_shexp, L->ffn_down_shexp_t, e->d_sh_act, L->ffn_gate_inp_shexp, e->d_cur, e->d_blk_out, 0);
+            awzeal_prefill_db_release_layer(&e->prefill_db, il, spilled_step);
+            ++spilled_step;
         } else {
-            /* Hybrid host-gather of ONLY the 8 active experts (supports PTQ1_0, Q4_K, Q6_K!) */
+            /* Hybrid host-gather of ONLY the 8 active experts (supports PTQ1_0, Q4_K, Q6_K + Hit-D2D!) */
             cudaMemcpyAsync(e->h_topk_ids, e->d_topk_ids, Q4_TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
-            const size_t eg_bytes = (L->ffn_gate_exps_t == GGML_PTQ1_0)
-                ? (size_t)Q4_MOE_INTER * (Q4_E >> 7) * sizeof(block_ptq1_0)
-                : (size_t)Q4_MOE_INTER * (Q4_E >> 8) * sizeof(block_q4_K);
-            const size_t ed_bytes = (L->ffn_down_exps_t == GGML_PTQ1_0)
-                ? (size_t)Q4_E * (Q4_MOE_INTER >> 7) * sizeof(block_ptq1_0)
-                : (size_t)Q4_E * (Q4_MOE_INTER >> 8) * ((L->ffn_down_exps_t == GGML_Q6_K) ? sizeof(block_q6_K) : sizeof(block_q4_K));
+            size_t eg_bytes = 0, ed_bytes = 0;
+            q4_layer_exp_bytes(L, &eg_bytes, &ed_bytes);
             const uint8_t *hg = (const uint8_t *)L->ffn_gate_exps;
             const uint8_t *hu = (const uint8_t *)L->ffn_up_exps;
             const uint8_t *hd = (const uint8_t *)L->ffn_down_exps;
-            for (int k = 0; k < Q4_TOPK; k++) {
-                int eid = e->h_topk_ids[k];
-                memcpy(e->h_stage_gate + k * eg_bytes, hg + (size_t)eid * eg_bytes, eg_bytes);
-                memcpy(e->h_stage_up   + k * eg_bytes, hu + (size_t)eid * eg_bytes, eg_bytes);
-                memcpy(e->h_stage_down + k * ed_bytes, hd + (size_t)eid * ed_bytes, ed_bytes);
+
+            const int use_hit_d2d = (e->prefill_hit_split.initialized &&
+                                     e->prefill_cache_banks[0] && e->prefill_cache_banks[1] && e->prefill_cache_banks[2] &&
+                                     e->prefill_slot_maps[il] != nullptr);
+            if (use_hit_d2d) {
+                awzeal_hit_d2d_partition_active(
+                    &e->prefill_hit_split, e->h_topk_ids, Q4_TOPK,
+                    e->prefill_slot_maps[il], Q4_N_EXP, e->prefill_stable_slot_floor
+                );
+                if (e->prefill_hit_split.n_hits > 0) {
+                    void *dst_banks[3]       = { e->d_stage_gate, e->d_stage_up, e->d_stage_down };
+                    const void *src_banks[3] = { e->prefill_cache_banks[0], e->prefill_cache_banks[1], e->prefill_cache_banks[2] };
+                    const size_t fbytes[3]   = { eg_bytes, eg_bytes, ed_bytes };
+                    awzeal_dispatch_index_copy_multi(
+                        3, dst_banks, src_banks, fbytes,
+                        e->prefill_hit_split.h_hit_dst, e->prefill_hit_split.h_hit_src,
+                        e->prefill_hit_split.n_hits, /*is_d2d=*/1, /*src_device_accessible=*/1,
+                        e->d_topk_idx_dst_scratch, e->d_topk_idx_src_scratch, st,
+                        &e->prefill_db.copy_stats
+                    );
+                }
+                for (int m = 0; m < e->prefill_hit_split.n_misses; ++m) {
+                    int k   = e->prefill_hit_split.h_miss_dst[m];
+                    int eid = e->prefill_hit_split.h_miss_src[m];
+                    memcpy(e->h_stage_gate + (size_t)k * eg_bytes, hg + (size_t)eid * eg_bytes, eg_bytes);
+                    memcpy(e->h_stage_up   + (size_t)k * eg_bytes, hu + (size_t)eid * eg_bytes, eg_bytes);
+                    memcpy(e->h_stage_down + (size_t)k * ed_bytes, hd + (size_t)eid * ed_bytes, ed_bytes);
+                }
+                if (e->prefill_hit_split.n_misses > 0) {
+                    void *dst_banks[3]       = { e->d_stage_gate, e->d_stage_up, e->d_stage_down };
+                    const void *src_banks[3] = { e->h_stage_gate, e->h_stage_up, e->h_stage_down };
+                    const size_t fbytes[3]   = { eg_bytes, eg_bytes, ed_bytes };
+                    awzeal_dispatch_index_copy_multi(
+                        3, dst_banks, src_banks, fbytes,
+                        e->prefill_hit_split.h_miss_dst, e->prefill_hit_split.h_miss_dst,
+                        e->prefill_hit_split.n_misses, /*is_d2d=*/0, /*src_device_accessible=*/1,
+                        e->d_topk_idx_dst_scratch, e->d_topk_idx_src_scratch, st,
+                        &e->prefill_db.copy_stats
+                    );
+                }
+            } else {
+                for (int k = 0; k < Q4_TOPK; k++) {
+                    int eid = e->h_topk_ids[k];
+                    memcpy(e->h_stage_gate + (size_t)k * eg_bytes, hg + (size_t)eid * eg_bytes, eg_bytes);
+                    memcpy(e->h_stage_up   + (size_t)k * eg_bytes, hu + (size_t)eid * eg_bytes, eg_bytes);
+                    memcpy(e->h_stage_down + (size_t)k * ed_bytes, hd + (size_t)eid * ed_bytes, ed_bytes);
+                }
+                void *bdst[3]       = { e->d_stage_gate, e->d_stage_up, e->d_stage_down };
+                const void *bsrc[3] = { e->h_stage_gate, e->h_stage_up, e->h_stage_down };
+                const size_t bsz[3] = { (size_t)Q4_TOPK * eg_bytes, (size_t)Q4_TOPK * eg_bytes, (size_t)Q4_TOPK * ed_bytes };
+                if (bsz[0] >= AWZEAL_BATCH_MEMCPY_MIN_BYTES &&
+                    bsz[1] >= AWZEAL_BATCH_MEMCPY_MIN_BYTES &&
+                    bsz[2] >= AWZEAL_BATCH_MEMCPY_MIN_BYTES) {
+                    awzeal_batch_memcpy_async(bdst, bsrc, bsz, 3, st);
+                } else {
+                    cudaMemcpyAsync(e->d_stage_gate, e->h_stage_gate, bsz[0], cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(e->d_stage_up,   e->h_stage_up,   bsz[1], cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(e->d_stage_down, e->h_stage_down, bsz[2], cudaMemcpyHostToDevice, st);
+                }
             }
-            cudaMemcpyAsync(e->d_stage_gate, e->h_stage_gate, Q4_TOPK * eg_bytes, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(e->d_stage_up,   e->h_stage_up,   Q4_TOPK * eg_bytes, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(e->d_stage_down, e->h_stage_down, Q4_TOPK * ed_bytes, cudaMemcpyHostToDevice, st);
             if (L->ffn_gate_exps_t == GGML_PTQ1_0) {
                 k_fwht_512<<<Q4_E / 512, 256, 0, st>>>(e->d_cur, e->d_cur_rot, Q4_E / 512);
                 k_moe_gate_up_swiglu_ptq1<<<(Q4_TOPK * Q4_MOE_INTER) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
@@ -1784,6 +1920,93 @@ int q4_test_ptq1_fwht(
     }
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_xr); cudaFree(d_y);
     return (err == cudaSuccess) ? 0 : (int)err;
+}
+
+/* Optional additive C ABI for two-buffer overlapped prefill streaming + Hit-D2D on spilled layers */
+int q4_enable_prefill_stream(void *handle, int enable) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    if (!enable) {
+        e->prefill_stream_enabled = 0;
+        awzeal_prefill_db_destroy(&e->prefill_db);
+        awzeal_hit_d2d_destroy(&e->prefill_hit_split);
+        if (e->d_topk_idx_dst_scratch) { cudaFree(e->d_topk_idx_dst_scratch); e->d_topk_idx_dst_scratch = nullptr; }
+        if (e->d_topk_idx_src_scratch) { cudaFree(e->d_topk_idx_src_scratch); e->d_topk_idx_src_scratch = nullptr; }
+        return 0;
+    }
+
+    size_t max_eg = 0, max_ed = 0;
+    int first_spilled = -1;
+    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+        if (!e->L[il].exp_on_gpu && e->L[il].ffn_gate_exps && e->L[il].ffn_up_exps && e->L[il].ffn_down_exps) {
+            if (first_spilled < 0) first_spilled = il;
+            size_t eg = 0, ed = 0;
+            q4_layer_exp_bytes(&e->L[il], &eg, &ed);
+            if (eg > max_eg) max_eg = eg;
+            if (ed > max_ed) max_ed = ed;
+        }
+    }
+    if (first_spilled < 0 || max_eg == 0 || max_ed == 0) {
+        /* Full GPU-resident model: prefill streaming is unnecessary (zero extra VRAM) */
+        e->prefill_stream_enabled = 0;
+        return 0;
+    }
+
+    awzeal_prefill_db_destroy(&e->prefill_db);
+    const size_t feat_b[3]  = { max_eg, max_eg, max_ed };
+    const size_t stage_b[3] = { (size_t)Q4_N_EXP * max_eg, (size_t)Q4_N_EXP * max_eg, (size_t)Q4_N_EXP * max_ed };
+    int rc = awzeal_prefill_db_init_alloc(&e->prefill_db, 3, Q4_N_EXP, feat_b, stage_b);
+    if (rc != 0) return rc;
+    e->prefill_src_uva = awzeal_ptr_is_device_accessible(e->L[first_spilled].ffn_gate_exps);
+    e->prefill_stream_enabled = 1;
+    return 0;
+}
+
+int q4_set_prefill_hit_cache(
+    void *handle,
+    void *d_cache_gate, void *d_cache_up, void *d_cache_down,
+    const int32_t *const *layer_slot_maps,
+    int stable_slot_floor
+) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return -1;
+    e->prefill_cache_banks[0] = d_cache_gate;
+    e->prefill_cache_banks[1] = d_cache_up;
+    e->prefill_cache_banks[2] = d_cache_down;
+    e->prefill_stable_slot_floor = stable_slot_floor;
+    for (int il = 0; il < Q4_N_LAYERS; ++il) {
+        e->prefill_slot_maps[il] = layer_slot_maps ? layer_slot_maps[il] : nullptr;
+    }
+    if (d_cache_gate && d_cache_up && d_cache_down && layer_slot_maps) {
+        if (!e->prefill_hit_split.initialized) {
+            int rc = awzeal_hit_d2d_init(&e->prefill_hit_split, Q4_N_EXP, /*alloc_device_compact=*/1);
+            if (rc != 0) return rc;
+        }
+        if (!e->d_topk_idx_dst_scratch) {
+            if (cudaMalloc(&e->d_topk_idx_dst_scratch, Q4_TOPK * sizeof(int32_t)) != cudaSuccess) return -2;
+        }
+        if (!e->d_topk_idx_src_scratch) {
+            if (cudaMalloc(&e->d_topk_idx_src_scratch, Q4_TOPK * sizeof(int32_t)) != cudaSuccess) return -3;
+        }
+    }
+    return 0;
+}
+
+void q4_get_prefill_stream_stats(
+    void *handle,
+    uint64_t *layers_streamed,
+    uint64_t *hit_experts,
+    uint64_t *miss_experts,
+    uint64_t *batch_bytes,
+    uint64_t *kernel_nt_bytes
+) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e) return;
+    if (layers_streamed) *layers_streamed = e->prefill_db.layers_prefetched;
+    if (hit_experts)     *hit_experts     = e->prefill_db.hit_experts_d2d;
+    if (miss_experts)    *miss_experts    = e->prefill_db.miss_experts_h2d;
+    if (batch_bytes)     *batch_bytes     = e->prefill_db.copy_stats.batch_memcpy_bytes;
+    if (kernel_nt_bytes) *kernel_nt_bytes = e->prefill_db.copy_stats.kernel_nt_bytes;
 }
 
 } /* extern "C" */

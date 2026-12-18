@@ -1,31 +1,49 @@
 """awzeal_prefix_kv.py — Shared-Prefix KV Cache policy for the awzeal_qwen4_v2 continuous-batch scheduler.
 
 Pairs with awzeal_prefix_kv.cuh (libawzeal_qwen4_v2_pkv.so). Pure host-side policy; the engine does the work:
-  * q4_pkv_lookup / q4_pkv_restore : longest cached page-aligned prefix -> slot (shared read-only KV pages +
-                                     D2D clone of the Gated-DeltaNet / conv / PLE / indexer recurrent state)
-  * q4_pkv_insert                  : snapshot a slot whose cursor sits exactly on a 64-token boundary
+  * q4_pkv_lookup / q4_pkv_restore : longest cached prefix (64-tok boundary OR mid-block decode anchor) -> slot
+                                     (shared read-only KV pages + CoW partial tail page + D2D clone of the
+                                      Gated-DeltaNet / conv / PLE / indexer recurrent state)
+  * q4_pkv_insert                  : snapshot a slot on a 64-token prefill boundary (or arbitrary anchor pos)
+  * awzeal_prefix_kv_should_anchor : lightweight O(n_anchors) decode-time anchor token check
+  * awzeal_prefix_kv_snapshot_anchor[_keyed] : decode-time single-token anchor snapshot at arbitrary offset P > 0
   * q4_pkv_fork                    : slot -> slot CoW fork (MCTS branches of one prompt)
 
 Scheduler policy (all on the scheduler thread):
-  1. admit(req)      : radix lookup -> restore -> req starts prefill at P (tail only).
-                       Otherwise, if another request is prefilling a prompt that shares >= min_tokens with this one
-                       and has not yet passed that page boundary, plan a snapshot there on the LEADER and park this
-                       request as a FOLLOWER (it is not prefilled until the leader's entry exists).
-                       Every prompt >= min_tokens also plans a snapshot at its own last page boundary
-                       (exact repeats, k=4 MCTS fan-out, multi-turn continuation).
-  2. clamp(req, take): prefill chunks are cut so a leader lands exactly on its planned boundaries.
-  3. after_chunk(req): leader on a boundary -> insert entry (followers then restore on their next pick).
-  4. runnable(req)   : followers wait until their leader's entry exists, the leader passed the boundary without
-                       one, or the leader is gone (then they simply prefill themselves: never a deadlock).
+  1. admit(req)          : radix lookup -> restore -> req starts prefill at P (tail only, including mid-block
+                           decode anchors such as <tool_call>, </tool_call>, </think>, <|im_end|>).
+                           Otherwise, if another request is prefilling a prompt that shares >= min_tokens with
+                           this one and has not yet passed that page boundary, plan a snapshot there on the
+                           LEADER and park this request as a FOLLOWER (never a deadlock).
+                           Every prompt >= min_tokens also plans a snapshot at its own last page boundary.
+  2. clamp(req, take)    : prefill chunks are cut so a leader lands exactly on its planned boundaries.
+  3. after_chunk(req)    : leader on a boundary -> insert entry (followers then restore on their next pick).
+  4. runnable(req)       : followers wait until their leader's entry exists, the leader passed the boundary
+                           without one, or the leader is gone (then they simply prefill themselves).
+  5. on_decode_step(req) : decode-time anchor checkpointing — arms when an anchor token (<tool_call>,
+                           </tool_call>, </think>) is emitted, flushes immediately after the anchor token is
+                           forwarded into GPU GDN/SWA state on the next decode step, and snapshots completed
+                           turns on stop anchors (<|im_end|>) before slot reset.
 Kill switch: AWZEAL_PREFIX_KV=0 (engine side) -> PrefixKV.enabled is False and every hook is a no-op.
+Env override: AWZEAL_PREFIX_ANCHOR_TOKENS (CSV of token IDs and/or literal tokens; "0"/"off"/"none" disables).
 """
 from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Mapping, Sequence
 from typing import Any, List, Optional
 
 PAGE = 64
+DEFAULT_ANCHOR_TOKENS: tuple[str, ...] = (
+    "<tool_call>",
+    "</tool_call>",
+    "</think>",
+    "<|im_end|>",
+)
+DEFAULT_MAX_ANCHORS_PER_REQ = 8
+_DISABLE_TOKENS = frozenset({"", "0", "off", "none", "false", "disabled"})
+_UNSET = object()
 
 
 def _lcp(a: List[int], b: List[int]) -> int:
@@ -38,47 +56,331 @@ def _lcp(a: List[int], b: List[int]) -> int:
     return i
 
 
+def _encode_single_token(tokenizer: Any, marker: str) -> Optional[int]:
+    """Resolve `marker` to a single non-negative token ID using any common tokenizer interface."""
+    if tokenizer is None or not marker:
+        return None
+    if isinstance(tokenizer, Mapping):
+        val = tokenizer.get(marker)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return int(val)
+        return None
+    tok_to_id = getattr(tokenizer, "token_to_id", None)
+    if callable(tok_to_id):
+        try:
+            tid = tok_to_id(marker)
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                return int(tid)
+        except Exception:
+            pass
+    enc_fn = getattr(tokenizer, "encode", None)
+    if callable(enc_fn):
+        try:
+            ids = enc_fn(marker, add_special_tokens=False)
+        except TypeError:
+            try:
+                ids = enc_fn(marker)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if isinstance(ids, (list, tuple)) and len(ids) == 1:
+            tid = ids[0]
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                return int(tid)
+        return None
+    if callable(tokenizer):
+        try:
+            ids = tokenizer(marker)
+        except Exception:
+            return None
+        if isinstance(ids, (list, tuple)) and len(ids) == 1:
+            tid = ids[0]
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                return int(tid)
+    return None
+
+
+def should_anchor_token(token_id: int, anchor_ids: Sequence[int]) -> bool:
+    """Pure check mirroring `awzeal_prefix_kv_should_anchor()` in `src/cuda/awzeal_prefix_kv.cuh`."""
+    return isinstance(token_id, int) and not isinstance(token_id, bool) and token_id >= 0 and token_id in anchor_ids
+
+
+def resolve_anchor_token_ids(
+    tokenizer: Any = None,
+    env_override: Any = _UNSET,
+    default_tokens: Sequence[str] = DEFAULT_ANCHOR_TOKENS,
+) -> List[int]:
+    """Resolve decode-time anchor token IDs from a loaded tokenizer vocabulary + optional env override.
+
+    - `env_override is _UNSET`: reads `os.environ.get("AWZEAL_PREFIX_ANCHOR_TOKENS")`.
+    - Resolved override is `None`: auto-detect `default_tokens` (`<tool_call>`, `</tool_call>`,
+      `</think>`, `<|im_end|>`) via `tokenizer`, accepting only single-token non-negative IDs.
+    - Resolved override is `""`/`"0"`/`"off"`/`"none"`/`"false"`/`"disabled"`: returns `[]`.
+    - Resolved override is CSV: parses integer IDs directly and resolves literal tokens via `tokenizer`.
+    """
+    raw: Optional[str]
+    if env_override is _UNSET:
+        raw = os.environ.get("AWZEAL_PREFIX_ANCHOR_TOKENS")
+    else:
+        raw = env_override
+
+    resolved: set[int] = set()
+    if raw is not None:
+        trimmed = str(raw).strip()
+        if trimmed.lower() in _DISABLE_TOKENS:
+            return []
+        for part in trimmed.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            try:
+                tid = int(item)
+            except ValueError:
+                tid = _encode_single_token(tokenizer, item)
+                if tid is not None and tid >= 0:
+                    resolved.add(tid)
+            else:
+                if tid >= 0:
+                    resolved.add(tid)
+        return sorted(resolved)
+
+    for marker in default_tokens:
+        tid = _encode_single_token(tokenizer, marker)
+        if tid is not None and tid >= 0:
+            resolved.add(tid)
+    return sorted(resolved)
+
+
 class PrefixKV:
-    def __init__(self, lib: Any, handle: Any, min_tokens: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        lib: Any,
+        handle: Any,
+        min_tokens: Optional[int] = None,
+        *,
+        tokenizer: Any = None,
+        anchor_token_ids: Optional[Sequence[int]] = None,
+        max_anchors_per_req: int = DEFAULT_MAX_ANCHORS_PER_REQ,
+    ) -> None:
         self.lib = lib
         self.handle = handle
         self.min_tokens = int(min_tokens if min_tokens is not None else os.environ.get("AWZEAL_PKV_MIN_TOKENS", "256"))
+        self.max_anchors_per_req = max(1, int(max_anchors_per_req))
         self.enabled = False
+        self._has_keyed_lookup = False
+        self._has_keyed_insert = False
+        self._has_native_should_anchor = False
+        self._has_native_snapshot_anchor = False
+        self._has_native_snapshot_anchor_keyed = False
+        self._has_native_anchor_stats = False
+        self._anchor_entries: set[int] = set()
+
         if hasattr(lib, "q4_pkv_enabled"):
             lib.q4_pkv_enabled.argtypes = [ctypes.c_void_p]
             lib.q4_pkv_enabled.restype = ctypes.c_int
-            lib.q4_pkv_lookup.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            lib.q4_pkv_lookup.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int),
+            ]
             lib.q4_pkv_lookup.restype = ctypes.c_int
             lib.q4_pkv_restore.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
             lib.q4_pkv_restore.restype = ctypes.c_int
-            lib.q4_pkv_insert.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int]
+            lib.q4_pkv_insert.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int,
+            ]
             lib.q4_pkv_insert.restype = ctypes.c_int
             lib.q4_pkv_fork.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
             lib.q4_pkv_fork.restype = ctypes.c_int
             lib.q4_pkv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_longlong)]
             lib.q4_pkv_stats.restype = None
+
+            if hasattr(lib, "q4_pkv_lookup_keyed"):
+                lib.q4_pkv_lookup_keyed.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                lib.q4_pkv_lookup_keyed.restype = ctypes.c_int
+                self._has_keyed_lookup = True
+
+            if hasattr(lib, "q4_pkv_insert_keyed"):
+                lib.q4_pkv_insert_keyed.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                    ctypes.c_uint64,
+                ]
+                lib.q4_pkv_insert_keyed.restype = ctypes.c_int
+                self._has_keyed_insert = True
+
+            if hasattr(lib, "awzeal_prefix_kv_should_anchor"):
+                lib.awzeal_prefix_kv_should_anchor.argtypes = [
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                ]
+                lib.awzeal_prefix_kv_should_anchor.restype = ctypes.c_int
+                self._has_native_should_anchor = True
+
+            if hasattr(lib, "awzeal_prefix_kv_snapshot_anchor"):
+                lib.awzeal_prefix_kv_snapshot_anchor.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                    ctypes.c_int32,
+                ]
+                lib.awzeal_prefix_kv_snapshot_anchor.restype = ctypes.c_int
+                self._has_native_snapshot_anchor = True
+
+            if hasattr(lib, "awzeal_prefix_kv_snapshot_anchor_keyed"):
+                lib.awzeal_prefix_kv_snapshot_anchor_keyed.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                    ctypes.c_int32,
+                    ctypes.c_uint64,
+                ]
+                lib.awzeal_prefix_kv_snapshot_anchor_keyed.restype = ctypes.c_int
+                self._has_native_snapshot_anchor_keyed = True
+
+            if hasattr(lib, "awzeal_prefix_kv_anchor_stats"):
+                lib.awzeal_prefix_kv_anchor_stats.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_longlong),
+                ]
+                lib.awzeal_prefix_kv_anchor_stats.restype = None
+                self._has_native_anchor_stats = True
+
             self.enabled = bool(lib.q4_pkv_enabled(handle))
-        self.stats = {"hits": 0, "hit_tokens": 0, "followers": 0, "follower_fallbacks": 0, "inserts": 0, "insert_fail": 0}
+
+        self.anchor_token_ids: List[int] = []
+        self._anchor_set: frozenset[int] = frozenset()
+        self._anchor_c_arr: Any = None
+        if anchor_token_ids is not None:
+            self.set_anchor_tokens(anchor_token_ids)
+        else:
+            self.set_anchor_tokens(resolve_anchor_token_ids(tokenizer=tokenizer))
+
+        self.stats = {
+            "hits": 0,
+            "hit_tokens": 0,
+            "followers": 0,
+            "follower_fallbacks": 0,
+            "inserts": 0,
+            "insert_fail": 0,
+            "anchor_inserts": 0,
+            "anchor_insert_fail": 0,
+            "anchor_hits": 0,
+            "anchor_hit_tokens": 0,
+        }
+
+    @property
+    def anchors_enabled(self) -> bool:
+        return self.enabled and bool(self.anchor_token_ids)
+
+    def set_anchor_tokens(self, anchor_token_ids: Sequence[int]) -> List[int]:
+        cleaned = sorted({int(t) for t in anchor_token_ids if isinstance(t, int) and not isinstance(t, bool) and int(t) >= 0})
+        self.anchor_token_ids = cleaned
+        self._anchor_set = frozenset(cleaned)
+        self._anchor_c_arr = (ctypes.c_int32 * len(cleaned))(*cleaned) if cleaned else None
+        return list(cleaned)
+
+    def should_anchor(self, token_id: int) -> bool:
+        if not self.anchors_enabled or not isinstance(token_id, int) or isinstance(token_id, bool) or token_id < 0:
+            return False
+        if self._has_native_should_anchor and self._anchor_c_arr is not None:
+            return bool(self.lib.awzeal_prefix_kv_should_anchor(token_id, self._anchor_c_arr, len(self.anchor_token_ids)))
+        return token_id in self._anchor_set
 
     # ------------------------------------------------------------------ engine wrappers
     @staticmethod
     def _arr(ids: List[int]):
         return (ctypes.c_int32 * len(ids))(*ids)
 
-    def lookup(self, ids: List[int], max_p: int) -> tuple[int, int]:
-        if not self.enabled or max_p < PAGE:
+    def lookup(self, ids: List[int], max_p: int, lora_key: int = 0) -> tuple[int, int]:
+        min_p = 1 if self.anchors_enabled else PAGE
+        if not self.enabled or max_p < min_p:
+            return 0, -1
+        if lora_key != 0 and not self._has_keyed_lookup:
             return 0, -1
         ent = ctypes.c_int(-1)
         n = min(len(ids), max_p)
-        p = int(self.lib.q4_pkv_lookup(self.handle, self._arr(ids[:n]), n, max_p, ctypes.byref(ent)))
+        if n < min_p:
+            return 0, -1
+        arr = self._arr(ids[:n])
+        if self._has_keyed_lookup:
+            p = int(self.lib.q4_pkv_lookup_keyed(self.handle, arr, n, max_p, ctypes.c_uint64(lora_key), ctypes.byref(ent)))
+        else:
+            p = int(self.lib.q4_pkv_lookup(self.handle, arr, n, max_p, ctypes.byref(ent)))
         return (p, int(ent.value)) if p > 0 else (0, -1)
 
-    def insert(self, slot: int, ids: List[int], p: int) -> int:
-        rc = int(self.lib.q4_pkv_insert(self.handle, slot, self._arr(ids[:p]), p))
+    def insert(self, slot: int, ids: List[int], p: int, lora_key: int = 0) -> int:
+        if not self.enabled or p <= 0 or p > len(ids):
+            self.stats["insert_fail"] += 1
+            return -5
+        if lora_key != 0 and not self._has_keyed_insert:
+            self.stats["insert_fail"] += 1
+            return -1
+        arr = self._arr(ids[:p])
+        if self._has_keyed_insert:
+            rc = int(self.lib.q4_pkv_insert_keyed(self.handle, slot, arr, p, ctypes.c_uint64(lora_key)))
+        else:
+            rc = int(self.lib.q4_pkv_insert(self.handle, slot, arr, p))
         if rc >= 0:
+            self._anchor_entries.discard(rc)
             self.stats["inserts"] += 1
         else:
             self.stats["insert_fail"] += 1
+        return rc
+
+    def snapshot_anchor(
+        self,
+        slot: int,
+        ids: List[int],
+        p: int,
+        anchor_tok: Optional[int] = None,
+        lora_key: int = 0,
+    ) -> int:
+        """Capture a decode-time anchor snapshot at arbitrary offset `p > 0` (need not be 64-aligned)."""
+        if not self.anchors_enabled or p <= 0 or p > len(ids):
+            self.stats["anchor_insert_fail"] += 1
+            return -5
+        tok = int(ids[p - 1]) if anchor_tok is None else int(anchor_tok)
+        arr = self._arr(ids[:p])
+        if lora_key != 0:
+            if self._has_native_snapshot_anchor_keyed:
+                rc = int(self.lib.awzeal_prefix_kv_snapshot_anchor_keyed(
+                    self.handle, slot, arr, p, ctypes.c_int32(tok), ctypes.c_uint64(lora_key)
+                ))
+            elif self._has_keyed_insert:
+                rc = int(self.lib.q4_pkv_insert_keyed(self.handle, slot, arr, p, ctypes.c_uint64(lora_key)))
+            else:
+                self.stats["anchor_insert_fail"] += 1
+                return -1
+        elif self._has_native_snapshot_anchor:
+            rc = int(self.lib.awzeal_prefix_kv_snapshot_anchor(self.handle, slot, arr, p, ctypes.c_int32(tok)))
+        elif self._has_keyed_insert:
+            rc = int(self.lib.q4_pkv_insert_keyed(self.handle, slot, arr, p, ctypes.c_uint64(0)))
+        else:
+            rc = int(self.lib.q4_pkv_insert(self.handle, slot, arr, p))
+        if rc >= 0:
+            self._anchor_entries.add(rc)
+            self.stats["anchor_inserts"] += 1
+        else:
+            self.stats["anchor_insert_fail"] += 1
         return rc
 
     def engine_stats(self) -> dict[str, Any]:
@@ -86,42 +388,72 @@ class PrefixKV:
             return {"enabled": False}
         buf = (ctypes.c_longlong * 16)()
         self.lib.q4_pkv_stats(self.handle, buf)
-        keys = ["enabled", "max_entries", "live_entries", "snapshot_arena_bytes", "extra_page_refs", "forks", "inserts",
-                "hits", "misses", "evicts", "cow_pages", "saved_tokens", "shared_page_links", "used_pages", "total_pages",
-                "page_bytes"]
+        keys = [
+            "enabled", "max_entries", "live_entries", "snapshot_arena_bytes", "extra_page_refs", "forks",
+            "inserts", "hits", "misses", "evicts", "cow_pages", "saved_tokens", "shared_page_links",
+            "used_pages", "total_pages", "page_bytes",
+        ]
         out = {k: int(buf[i]) for i, k in enumerate(keys)}
+        if self._has_native_anchor_stats:
+            abuf = (ctypes.c_longlong * 4)()
+            self.lib.awzeal_prefix_kv_anchor_stats(self.handle, abuf)
+            out["engine_anchor_inserts"] = int(abuf[0])
+            out["engine_anchor_hits"] = int(abuf[1])
+            out["engine_anchor_cow_pages"] = int(abuf[2])
+            out["live_anchor_entries"] = int(abuf[3])
         out.update({"policy_" + k: v for k, v in self.stats.items()})
+        out["anchors_enabled"] = self.anchors_enabled
+        out["anchor_token_ids"] = list(self.anchor_token_ids)
         out["min_tokens"] = self.min_tokens
         return out
 
     # ------------------------------------------------------------------ scheduler hooks
-    def _boundary(self, n: int) -> int:
+    def _boundary(self, n: int, max_snap_len: Optional[int] = None) -> int:
         """Last page boundary that still leaves >= 1 prompt token to prefill (needed for first-token logits)."""
-        return ((n - 1) // PAGE) * PAGE
+        if n <= 1:
+            return 0
+        upper = min(max_snap_len, n - 1) if max_snap_len is not None else (n - 1)
+        return (upper // PAGE) * PAGE
 
     def admit(self, req: Any, prefilling: List[Any]) -> int:
         """Call right after the slot is assigned & reset. Returns the restored prefix length (0 = miss)."""
         req.pkv_snaps = set()
         req.pkv_wait = None
         req.pkv_cached_tokens = 0
+        req.pkv_pending_anchor = None
+        req.pkv_anchor_snapped = set()
+        lora_key = int(getattr(req, "lora_key", 0))
         if not self.enabled or getattr(req, "has_vision", False):
+            return 0
+        if lora_key != 0 and not (self._has_keyed_lookup and self._has_keyed_insert):
             return 0
         ids = req.prompt_ids
         n = len(ids)
-        if n - 1 < self.min_tokens:
+        if n - 1 < self.min_tokens and not self.anchors_enabled:
             return 0
-        own = self._boundary(n)
-        if own >= self.min_tokens:
+        max_snap_len = getattr(req, "pkv_max_snap_len", None)
+        own = self._boundary(n, max_snap_len)
+        if n - 1 >= self.min_tokens and own >= self.min_tokens:
             req.pkv_snaps.add(own)
         restored = self.try_restore(req)
         if restored:
             return restored
+        if n - 1 < self.min_tokens:
+            return 0
         # in-flight dedupe: follow a leader that is still before the shared boundary
+        req_cap = min(max_snap_len, n - 1) if max_snap_len is not None else (n - 1)
         best = None
         for lead in prefilling:
-            if lead is req or lead.slot < 0 or getattr(lead, "has_vision", False):
+            if (
+                lead is req
+                or lead.slot < 0
+                or getattr(lead, "has_vision", False)
+                or int(getattr(lead, "lora_key", 0)) != lora_key
+            ):
                 continue
-            pb = (min(_lcp(ids, lead.prompt_ids), n - 1) // PAGE) * PAGE
+            lead_max = getattr(lead, "pkv_max_snap_len", None)
+            lead_cap = min(lead_max, len(lead.prompt_ids)) if lead_max is not None else len(lead.prompt_ids)
+            pb = (min(_lcp(ids, lead.prompt_ids), req_cap, lead_cap) // PAGE) * PAGE
             if pb < self.min_tokens or lead.prefill_pos > pb:
                 continue
             if best is None or pb > best[1]:
@@ -136,7 +468,8 @@ class PrefixKV:
         return 0
 
     def try_restore(self, req: Any) -> int:
-        p, ent = self.lookup(req.prompt_ids, len(req.prompt_ids) - 1)
+        lora_key = int(getattr(req, "lora_key", 0))
+        p, ent = self.lookup(req.prompt_ids, len(req.prompt_ids) - 1, lora_key=lora_key)
         if p <= req.prefill_pos:
             return 0
         rp = int(self.lib.q4_pkv_restore(self.handle, ent, req.slot))
@@ -149,6 +482,9 @@ class PrefixKV:
         req.pkv_snaps = {s for s in getattr(req, "pkv_snaps", set()) if s > p}
         self.stats["hits"] += 1
         self.stats["hit_tokens"] += p
+        if (p % PAGE) != 0 or ent in self._anchor_entries:
+            self.stats["anchor_hits"] += 1
+            self.stats["anchor_hit_tokens"] += p
         return p
 
     def runnable(self, req: Any, prefilling: List[Any]) -> bool:
@@ -190,4 +526,114 @@ class PrefixKV:
         pos = req.prefill_pos
         if pos in snaps:
             snaps.discard(pos)
-            self.insert(req.slot, req.prompt_ids, pos)
+            max_snap_len = getattr(req, "pkv_max_snap_len", None)
+            if max_snap_len is not None and pos > max_snap_len:
+                return
+            lora_key = int(getattr(req, "lora_key", 0))
+            self.insert(req.slot, req.prompt_ids, pos, lora_key=lora_key)
+
+    # ------------------------------------------------------------------ decode-time anchor hooks
+    def arm_decode_anchor(self, req: Any, tok_id: int, target_hist_len: Optional[int] = None) -> bool:
+        """Arm an anchor snapshot when `tok_id` is emitted and scheduled to be forwarded next step."""
+        if not self.should_anchor(tok_id) or getattr(req, "has_vision", False):
+            return False
+        target = len(req.hist) if target_hist_len is None else int(target_hist_len)
+        if target <= 0:
+            return False
+        max_snap_len = getattr(req, "pkv_max_snap_len", None)
+        if max_snap_len is not None and target > max_snap_len:
+            return False
+        snapped = getattr(req, "pkv_anchor_snapped", None)
+        if snapped is None:
+            snapped = set()
+            req.pkv_anchor_snapped = snapped
+        if target in snapped or len(snapped) >= self.max_anchors_per_req:
+            return False
+        req.pkv_pending_anchor = (int(tok_id), target)
+        return True
+
+    def snapshot_anchor_now(
+        self,
+        req: Any,
+        pos: Optional[int] = None,
+        anchor_tok: Optional[int] = None,
+    ) -> int:
+        """Snapshot `req.slot`'s current GPU GDN/SWA + KV state at arbitrary offset `pos`."""
+        if not self.anchors_enabled or getattr(req, "has_vision", False):
+            return -1
+        slot = getattr(req, "slot", -1)
+        if slot is None or slot < 0:
+            return -1
+        hist = getattr(req, "hist", None)
+        if not hist:
+            return -1
+        p = len(hist) if pos is None else int(pos)
+        if p <= 0 or p > len(hist):
+            return -1
+        max_snap_len = getattr(req, "pkv_max_snap_len", None)
+        if max_snap_len is not None and p > max_snap_len:
+            return -1
+        snapped = getattr(req, "pkv_anchor_snapped", None)
+        if snapped is None:
+            snapped = set()
+            req.pkv_anchor_snapped = snapped
+        if p in snapped or len(snapped) >= self.max_anchors_per_req:
+            return -1
+        lora_key = int(getattr(req, "lora_key", 0))
+        rc = self.snapshot_anchor(slot, hist, p, anchor_tok=anchor_tok, lora_key=lora_key)
+        if rc >= 0:
+            snapped.add(p)
+        return rc
+
+    def flush_pending_anchor(self, req: Any) -> int:
+        """Snapshot any armed decode-time anchor whose token was just forwarded into `req.slot`."""
+        pending = getattr(req, "pkv_pending_anchor", None)
+        if not pending:
+            return -1
+        req.pkv_pending_anchor = None
+        tok_id, target_len = pending
+        hist = getattr(req, "hist", None)
+        if not hist or len(hist) != target_len:
+            return -1
+        return self.snapshot_anchor_now(req, pos=target_len, anchor_tok=tok_id)
+
+    def on_decode_step(
+        self,
+        req: Any,
+        emitted_tok: int,
+        *,
+        finished: bool = False,
+        already_appended: bool = False,
+    ) -> int:
+        """Combined decode-step hook matching `awzeal-d`'s Rust scheduler lifecycle.
+
+        Call immediately after a decode forward pass completes for `req` and yields `emitted_tok`:
+        1. Flushes any pending anchor from the previous step (whose token was JUST forwarded into GPU state).
+        2. If `finished` and `emitted_tok` is a stop anchor (e.g. `<|im_end|>`), snapshots the exact
+           completed-turn state currently in the slot before `slot_reset`.
+        3. Otherwise, if `emitted_tok` is an anchor (`<tool_call>`, `</tool_call>`, `</think>`),
+           arms `req.pkv_pending_anchor` so the next decode step snapshots immediately after it is forwarded.
+        """
+        if not self.anchors_enabled or getattr(req, "has_vision", False):
+            return -1
+        hist = getattr(req, "hist", None) or []
+        state_len = (len(hist) - 1) if (already_appended and len(hist) > 0) else len(hist)
+
+        # Flush pending anchor whose token was just consumed into slot state
+        rc = -1
+        pending = getattr(req, "pkv_pending_anchor", None)
+        if pending is not None:
+            req.pkv_pending_anchor = None
+            tok_id, target_len = pending
+            if state_len == target_len:
+                rc = self.snapshot_anchor_now(req, pos=target_len, anchor_tok=tok_id)
+
+        if finished:
+            if self.should_anchor(emitted_tok) and state_len > 0:
+                stop_rc = self.snapshot_anchor_now(req, pos=state_len, anchor_tok=emitted_tok)
+                if stop_rc >= 0:
+                    rc = stop_rc
+        else:
+            next_target = len(hist) if already_appended else (len(hist) + 1)
+            self.arm_decode_anchor(req, emitted_tok, target_hist_len=next_target)
+        return rc

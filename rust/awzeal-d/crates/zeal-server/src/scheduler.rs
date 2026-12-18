@@ -23,7 +23,9 @@ use crate::loop_steer::{
     LoopSteerConfig, LoopSteerGlobalStats, LoopSteerState, LoopSteerSummary, LoopSteerTokens,
     append_harvest_record,
 };
-use crate::prefix_kv::{PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key};
+use crate::prefix_kv::{
+    PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key, resolve_anchor_token_ids_from_env,
+};
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
 use crate::vision::VisionPrefillData;
@@ -429,6 +431,13 @@ impl ContinuousBatchScheduler {
                 }
 
                 let pkv_enabled = pkv_cfg.enabled && backend.pkv_enabled();
+                let anchor_token_ids = resolve_anchor_token_ids_from_env(|s| tok_t.encode(s));
+                if pkv_enabled && !anchor_token_ids.is_empty() {
+                    tracing::info!(
+                        anchor_token_ids = ?anchor_token_ids,
+                        "PrefixKV decode-time anchor snapshots enabled"
+                    );
+                }
                 let mut runner = SchedRunner {
                     backend,
                     tokenizer: tok_t,
@@ -456,7 +465,8 @@ impl ContinuousBatchScheduler {
                     last_batch_tps: 0.0,
                     last_batch_size: 0,
                     last_prefill_tps: 0.0,
-                    pkv: PrefixKvPolicy::new(pkv_enabled, pkv_cfg.min_tokens),
+                    pkv: PrefixKvPolicy::new(pkv_enabled, pkv_cfg.min_tokens)
+                        .with_anchor_tokens(anchor_token_ids),
                     spec_enabled,
                     spec_k: spec_cfg.k,
                     spec_drafter,
@@ -1558,12 +1568,28 @@ impl<B: InferenceBackend> SchedRunner<B> {
 
             req.t_decode_start = Some(Instant::now());
             req.decode_steps += 1;
+            let has_vision = req.vision.is_some();
             let (finished, _) = self.emit_tokens_batch(&mut req, &[first_tok]);
             if finished {
+                if self.pkv.is_anchor_token(first_tok) {
+                    let snap_pos = req.hist.len();
+                    self.pkv.snapshot_anchor_now(
+                        &mut self.backend,
+                        slot,
+                        has_vision,
+                        req.lora_key,
+                        &req.hist,
+                        snap_pos,
+                        &mut req.pkv,
+                    );
+                }
                 self.finish_req(req, None);
             } else {
                 req.next_tok = first_tok;
                 req.hist.push(first_tok);
+                let target_len = req.hist.len();
+                self.pkv
+                    .arm_decode_anchor(has_vision, first_tok, target_len, &mut req.pkv);
                 self.slot_info[slot].state = "decode".to_string();
                 self.decoding.push(req);
             }
@@ -1659,11 +1685,42 @@ impl<B: InferenceBackend> SchedRunner<B> {
         self.slot_info[slot].pos = pos + n_u;
 
         let burst = &out_emit[..n_u];
+        let has_vision = req.vision.is_some();
         let (finished, n_kept) = self.emit_tokens_batch(req, burst);
         req.decode_steps += n_kept + usize::from(finished && n_kept < n_u);
         if !finished && n_kept > 0 {
             req.hist.extend_from_slice(&burst[..n_kept]);
             req.next_tok = burst[n_kept - 1];
+            // GPU slot state holds `req.hist[..req.hist.len() - 1]` (last forwarded token is
+            // `burst[n_kept - 2]` when `n_kept >= 2`); snapshot immediately if that token is an anchor.
+            if n_kept >= 2 && self.pkv.is_anchor_token(burst[n_kept - 2]) {
+                let snap_pos = req.hist.len() - 1;
+                self.pkv.snapshot_anchor_now(
+                    &mut self.backend,
+                    slot,
+                    has_vision,
+                    req.lora_key,
+                    &req.hist,
+                    snap_pos,
+                    &mut req.pkv,
+                );
+            }
+            let target_len = req.hist.len();
+            self.pkv
+                .arm_decode_anchor(has_vision, req.next_tok, target_len, &mut req.pkv);
+        } else if finished && n_kept + 1 == n_u && self.pkv.is_anchor_token(burst[n_kept]) {
+            // Bonus token was a stop anchor (e.g. <|im_end|>): slot state holds exact committed prefix.
+            req.hist.extend_from_slice(&burst[..n_kept]);
+            let snap_pos = req.hist.len();
+            self.pkv.snapshot_anchor_now(
+                &mut self.backend,
+                slot,
+                has_vision,
+                req.lora_key,
+                &req.hist,
+                snap_pos,
+                &mut req.pkv,
+            );
         }
         (true, draft_dt + dt, finished)
     }
@@ -1812,6 +1869,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     && batch_len == 1
                     && !self.decoding[0].sampling.needs_host_sampling()
                     && !self.decoding[0].loop_steer.needs_non_spec_step()
+                    && !self.decoding[0].pkv.has_pending_anchor()
                 {
                     let mut req = self.decoding.remove(0);
                     let req_interactive = req.is_interactive();
@@ -1958,18 +2016,53 @@ impl<B: InferenceBackend> SchedRunner<B> {
 
                             for (bi, mut r) in batch.into_iter().enumerate() {
                                 r.decode_steps += 1;
+                                let has_vision = r.vision.is_some();
                                 if let Some(slot) = r.slot {
                                     self.slot_info[slot].pos = r.hist.len();
+                                    // GPU slot now holds exact GDN/SWA state through `r.next_tok`
+                                    // (`r.hist[..r.hist.len()]`). Flush any armed decode-time anchor
+                                    // snapshot before advancing or resetting the slot.
+                                    self.pkv.flush_pending_anchor(
+                                        &mut self.backend,
+                                        slot,
+                                        has_vision,
+                                        r.lora_key,
+                                        &r.hist,
+                                        &mut r.pkv,
+                                    );
                                 }
                                 // Substitute queued reflection-pivot or clean-EOS token AFTER
                                 // decode_batch has updated the KV cache for the previous r.next_tok.
                                 let tok_id = r.loop_steer.pop_forced().unwrap_or(c_out[bi]);
                                 let (finished, _) = self.emit_tokens_batch(&mut r, &[tok_id]);
                                 if finished {
+                                    // If finishing on a stop anchor (e.g. <|im_end|>), snapshot
+                                    // the exact completed-turn GDN/SWA state before slot_reset.
+                                    if let Some(slot) = r.slot {
+                                        if self.pkv.is_anchor_token(tok_id) {
+                                            let snap_pos = r.hist.len();
+                                            self.pkv.snapshot_anchor_now(
+                                                &mut self.backend,
+                                                slot,
+                                                has_vision,
+                                                r.lora_key,
+                                                &r.hist,
+                                                snap_pos,
+                                                &mut r.pkv,
+                                            );
+                                        }
+                                    }
                                     self.finish_req(r, None);
                                 } else {
                                     r.next_tok = tok_id;
                                     r.hist.push(tok_id);
+                                    let target_len = r.hist.len();
+                                    self.pkv.arm_decode_anchor(
+                                        has_vision,
+                                        tok_id,
+                                        target_len,
+                                        &mut r.pkv,
+                                    );
                                     still_alive.push(r);
                                 }
                             }
@@ -2120,5 +2213,322 @@ mod tests {
         assert_eq!(snap2.prefix_kv["policy_followers"], json!(0));
         assert_eq!(snap2.prefix_kv["policy_inserts"], json!(0));
         sched2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn scheduler_decode_time_anchor_snapshots_hit_on_subsequent_turn() {
+        use crate::backend::format_basic_qwen4_messages;
+        use crate::prefix_kv::PrefixKvOps;
+        use crate::speculative::SpecBackendOps;
+
+        const TOK_IM_END: i32 = 256;
+        const TOK_TOOL_CALL: i32 = 300;
+        const TOK_TOOL_CALL_END: i32 = 301;
+        const TOK_THINK_END: i32 = 302;
+
+        struct AnchorMockTokenizer {
+            stop_ids: Vec<i32>,
+        }
+        impl PromptTokenizer for AnchorMockTokenizer {
+            fn format_chat_messages(
+                &self,
+                messages: &[Value],
+                enable_thinking: bool,
+                tools: Option<&[Value]>,
+            ) -> Result<String, String> {
+                Ok(format_basic_qwen4_messages(messages, enable_thinking, tools))
+            }
+            fn encode(&self, text: &str) -> Vec<i32> {
+                match text {
+                    "<tool_call>" => vec![TOK_TOOL_CALL],
+                    "</tool_call>" => vec![TOK_TOOL_CALL_END],
+                    "</think>" => vec![TOK_THINK_END],
+                    "<|im_end|>" => vec![TOK_IM_END],
+                    _ => text.as_bytes().iter().map(|&b| b as i32).collect(),
+                }
+            }
+            fn decode_token_inc(&self, tok_id: i32, dec: &mut IncrementalUtf8Decoder) -> String {
+                match tok_id {
+                    TOK_IM_END => dec.push_special("<|im_end|>"),
+                    TOK_TOOL_CALL => dec.push_special("<tool_call>"),
+                    TOK_TOOL_CALL_END => dec.push_special("</tool_call>"),
+                    TOK_THINK_END => dec.push_special("</think>"),
+                    0..=255 => dec.push_bytes(&[tok_id as u8]),
+                    _ => dec.push_bytes(b"?"),
+                }
+            }
+            fn eos_id(&self) -> i32 {
+                TOK_IM_END
+            }
+            fn stop_ids(&self) -> &[i32] {
+                &self.stop_ids
+            }
+        }
+
+        struct AnchorScriptBackend {
+            inner: MockBackend,
+            script: Vec<i32>,
+            cursors: Vec<usize>,
+        }
+        impl AnchorScriptBackend {
+            fn next_tok(&mut self, slot: usize) -> i32 {
+                let c = self.cursors[slot];
+                if c < self.script.len() {
+                    self.cursors[slot] = c + 1;
+                    self.script[c]
+                } else {
+                    TOK_IM_END
+                }
+            }
+        }
+        impl PrefixKvOps for AnchorScriptBackend {
+            fn pkv_enabled(&self) -> bool {
+                self.inner.pkv_enabled()
+            }
+            fn pkv_lora_keyed(&self) -> bool {
+                self.inner.pkv_lora_keyed()
+            }
+            fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
+                self.inner.pkv_lookup(ids, max_p, lora_key)
+            }
+            fn pkv_restore(&mut self, entry_id: i32, slot: usize) -> i32 {
+                self.inner.pkv_restore(entry_id, slot)
+            }
+            fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
+                self.inner.pkv_insert(slot, ids, p, lora_key)
+            }
+            fn pkv_stats(&self) -> Option<[i64; 16]> {
+                self.inner.pkv_stats()
+            }
+        }
+        impl SpecBackendOps for AnchorScriptBackend {
+            fn spec_available(&self) -> bool {
+                false
+            }
+            fn df2_ready(&self) -> bool {
+                false
+            }
+            fn sam_available(&self) -> bool {
+                false
+            }
+            fn df2_propose(
+                &mut self,
+                _: usize,
+                _: i32,
+                _: usize,
+                _: usize,
+                _: &mut [i32; 16],
+                _: &mut [f32; 16],
+            ) -> i32 {
+                0
+            }
+            fn sam_create(&mut self, _: usize) -> Option<usize> {
+                None
+            }
+            fn sam_free(&mut self, _: usize) {}
+            fn sam_reset(&mut self, _: usize) {}
+            fn sam_append(&mut self, _: usize, _: &[i32]) -> i32 {
+                0
+            }
+            fn sam_propose(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: f32,
+                _: &mut [i32; 32],
+                _: &mut [i32; 3],
+            ) -> i32 {
+                0
+            }
+        }
+        impl InferenceBackend for AnchorScriptBackend {
+            fn info(&self) -> &EngineInfo {
+                self.inner.info()
+            }
+            fn kv_stats(&self) -> (usize, usize) {
+                self.inner.kv_stats()
+            }
+            fn slot_reset(&mut self, slot: usize) {
+                self.inner.slot_reset(slot);
+                if let Some(c) = self.cursors.get_mut(slot) {
+                    *c = 0;
+                }
+            }
+            fn prefill_chunk(
+                &mut self,
+                slot: usize,
+                tokens: &[i32],
+                hist_prefix: &[i32],
+                start_pos: usize,
+                is_last: bool,
+            ) -> Result<i32, String> {
+                let _ = self
+                    .inner
+                    .prefill_chunk(slot, tokens, hist_prefix, start_pos, is_last)?;
+                if is_last {
+                    self.cursors[slot] = 0;
+                    Ok(self.next_tok(slot))
+                } else {
+                    Ok(0)
+                }
+            }
+            fn sample_last_gpu(&mut self, _: f32, _: f32, _: u64) -> i32 {
+                TOK_IM_END
+            }
+            fn sample_last_host(
+                &mut self,
+                greedy_id: i32,
+                _: &SamplingParams,
+                _: &[i32],
+                _: &[i32],
+                _: u64,
+            ) -> i32 {
+                greedy_id
+            }
+            fn batch_decode_sampled(
+                &mut self,
+                slots: &[i32],
+                _: &[i32],
+                _: &[i32],
+                _: &[&[i32]],
+                _: &[f32],
+                _: &[f32],
+                _: &[u64],
+                out_ids: &mut [i32],
+            ) -> Result<(), String> {
+                for (bi, &sl) in slots.iter().enumerate() {
+                    out_ids[bi] = self.next_tok(sl as usize);
+                }
+                Ok(())
+            }
+            fn batch_decode_host_sampled(
+                &mut self,
+                slots: &[i32],
+                toks: &[i32],
+                positions: &[i32],
+                hists: &[&[i32]],
+                _: &[&SamplingParams],
+                _: &[&[i32]],
+                seeds: &[u64],
+                out_ids: &mut [i32],
+            ) -> Result<(), String> {
+                let z = vec![0.0f32; slots.len()];
+                let o = vec![1.0f32; slots.len()];
+                self.batch_decode_sampled(slots, toks, positions, hists, &z, &o, seeds, out_ids)
+            }
+            fn spec_init(&mut self, _: usize) -> bool {
+                false
+            }
+            fn spec_step(
+                &mut self,
+                _: usize,
+                _: &[i32],
+                _: &[i32],
+                _: usize,
+                _: f32,
+                _: f32,
+                _: u64,
+                _: &mut [i32; 16],
+            ) -> i32 {
+                0
+            }
+        }
+
+        let script = vec![
+            65,
+            66,
+            TOK_THINK_END, // pos 73 (off 64-tok boundary!)
+            67,
+            68,
+            69,
+            70,
+            TOK_TOOL_CALL, // pos 78
+            71,
+            72,
+            TOK_TOOL_CALL_END, // pos 81
+            73,
+            TOK_IM_END, // stop anchor snapshots completed turn at pos 82
+        ];
+        let backend = AnchorScriptBackend {
+            inner: MockBackend::new(4, 16384, 512, KvQuant::Tq2, 0, 0, true),
+            script,
+            cursors: vec![0; 4],
+        };
+        let tok = Arc::new(AnchorMockTokenizer {
+            stop_ids: vec![TOK_IM_END],
+        });
+        let cfg = SchedulerConfig {
+            model_id: "test-pkv-anchor".to_string(),
+            extra_aliases: Vec::new(),
+            prefill_chunk: 64,
+            prefill_chunk_busy: 64,
+            interactive_slots: 1,
+            bg_prefill_share: 0.5,
+            bg_prefill_share_interactive: 0.2,
+            prefill_aging_tps: 64.0,
+            spec: SpecConfig {
+                enabled: false,
+                drafter: "sam".to_string(),
+                k: 4,
+                min_ngram: 2,
+                max_ngram: 4,
+                max_batch: 1,
+                idioms: false,
+            },
+            pkv: PkvConfig {
+                enabled: true,
+                max_entries: 8,
+                min_tokens: 128,
+            },
+            loop_steer: LoopSteerConfig::default(),
+        };
+        let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+
+        let prompt_t1: Vec<i32> = (10..80).collect(); // 70 tokens (< min_tokens=128)
+        let mut p1 = make_params(prompt_t1.clone(), None);
+        p1.max_new_tokens = 32;
+        let d1 = wait_done(sched.submit(p1)).await;
+        assert_eq!(d1.cached_tokens, 0);
+        assert_eq!(d1.finish_reason, "stop");
+
+        // Turn 2a: agent rewrites continuation right after `</think>` (exact mid-block anchor pos 73!)
+        let mut prompt_t2a = prompt_t1.clone();
+        prompt_t2a.extend_from_slice(&[65, 66, TOK_THINK_END, 90, 91, 92]);
+        let d2a = wait_done(sched.submit(make_params(prompt_t2a, None))).await;
+        assert_eq!(d2a.cached_tokens, 73);
+
+        // Turn 2b: agent rewrites payload right after `<tool_call>` (exact mid-block anchor pos 78!)
+        let mut prompt_t2b = prompt_t1.clone();
+        prompt_t2b.extend_from_slice(&[65, 66, TOK_THINK_END, 67, 68, 69, 70, TOK_TOOL_CALL, 95, 96]);
+        let d2b = wait_done(sched.submit(make_params(prompt_t2b, None))).await;
+        assert_eq!(d2b.cached_tokens, 78);
+
+        // Turn 2c: agent continues after full Turn 1 (`<|im_end|>` turn-end anchor at pos 82!)
+        let mut prompt_t2c = prompt_t1.clone();
+        prompt_t2c.extend_from_slice(&[
+            65,
+            66,
+            TOK_THINK_END,
+            67,
+            68,
+            69,
+            70,
+            TOK_TOOL_CALL,
+            71,
+            72,
+            TOK_TOOL_CALL_END,
+            73,
+            99,
+            100,
+        ]);
+        let d2c = wait_done(sched.submit(make_params(prompt_t2c, None))).await;
+        assert_eq!(d2c.cached_tokens, 82);
+
+        let snap = sched.snapshot();
+        assert_eq!(snap.prefix_kv["anchors_enabled"], json!(true));
+        assert_eq!(snap.prefix_kv["policy_anchor_inserts"], json!(4));
+        assert_eq!(snap.prefix_kv["policy_anchor_hits"], json!(3));
+        sched.shutdown();
     }
 }

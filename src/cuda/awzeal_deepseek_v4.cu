@@ -31,6 +31,8 @@
 #include <unistd.h>
 #include <pthread.h>
 
+#include "awzeal_prefill_stream.cuh"
+
 #define DSV4_MAX_ENGRAM 4
 #define DSV4_ENGRAM_WORKERS 16
 
@@ -1974,6 +1976,7 @@ struct Dsv4Layer {
     int v41_st_pool_idx;     /* state ring pool index for ratio>1 kv_source (-1 if none) */
     float swiglu_clamp_exp;
     float swiglu_clamp_shexp;
+    int   exp_on_host; /* 1 when routed MoE experts reside in 64 GB host slab (keep_on_host!=0) */
 };
 
 struct Dsv4Engine {
@@ -2156,6 +2159,18 @@ struct Dsv4Engine {
     cudaGraph_t     graph[DSV4_MAX_SLOTS];
     cudaGraphExec_t graph_exec[DSV4_MAX_SLOTS];
     size_t       total_weight_bytes;
+
+    /* 64 GB host-slab overlapped double-buffered prefill streaming + Hit-D2D (0 B in resident mode) */
+    int                       has_host_exps;
+    int                       prefill_stream_enabled;
+    int                       prefill_src_uva;
+    AwzealPrefillDoubleBuffer prefill_db;
+    AwzealHitD2DSplit         prefill_hit_split;
+    void                     *prefill_cache_banks[3];
+    const int32_t            *prefill_slot_maps[DSV4_MAX_LAYERS];
+    int32_t                   prefill_stable_slot_floor;
+    void                     *d_host_exp_stage[3];
+    size_t                    d_host_exp_stage_cap[3];
 };
 
 /* =========================== Internal Helpers =========================== */
@@ -2628,6 +2643,89 @@ __global__ void k_fp16_to_f32(const __half * __restrict__ src, float * __restric
     if (i < n) dst[i] = __half2float(src[i]);
 }
 
+/* =========================== 64 GB Host-Slab Prefill Streaming Helpers =========================== */
+
+static inline int dsv4_next_host_layer(const Dsv4Engine *e, int after_il, int il_end) {
+    for (int il = after_il + 1; il < il_end; ++il) {
+        const Dsv4Layer &L = e->L[il];
+        if (L.exp_on_host && L.ffn_gate_exps.ptr && L.ffn_up_exps.ptr && L.ffn_down_exps.ptr) {
+            return il;
+        }
+    }
+    return -1;
+}
+
+static inline void dsv4_layer_bank_sizes(
+    const Dsv4Engine *e, const Dsv4Layer &L,
+    size_t feat_b[3], size_t tot_b[3]
+) {
+    const Dsv4Tensor *ts[3] = { &L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps };
+    const size_t E = (e->n_experts > 0) ? (size_t)e->n_experts : 1u;
+    for (int b = 0; b < 3; ++b) {
+        tot_b[b] = ts[b]->nbytes;
+        if (ts[b]->wtype != GGML_LB2_BIN && (tot_b[b] % E) == 0) {
+            feat_b[b] = tot_b[b] / E;
+        } else {
+            feat_b[b] = tot_b[b]; /* variable-layout blob (e.g. LB2_BIN) -> full-layer H2D */
+        }
+    }
+}
+
+static inline void dsv4_prefetch_host_layer(Dsv4Engine *e, int il, int step) {
+    const Dsv4Layer &L = e->L[il];
+    const void *host_ptrs[3] = { L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_down_exps.ptr };
+    size_t feat_b[3] = { 0, 0, 0 };
+    size_t tot_b[3]  = { 0, 0, 0 };
+    dsv4_layer_bank_sizes(e, L, feat_b, tot_b);
+    const int use_hit = (e->prefill_hit_split.initialized &&
+                         e->prefill_cache_banks[0] && e->prefill_cache_banks[1] && e->prefill_cache_banks[2] &&
+                         e->prefill_slot_maps[il] != nullptr &&
+                         L.ffn_gate_exps.wtype != GGML_LB2_BIN &&
+                         L.ffn_down_exps.wtype != GGML_LB2_BIN);
+    const void *cache_ptrs[3] = { e->prefill_cache_banks[0], e->prefill_cache_banks[1], e->prefill_cache_banks[2] };
+    (void)awzeal_prefill_db_prefetch_layer(
+        &e->prefill_db, il, step, host_ptrs, feat_b, tot_b, e->prefill_src_uva,
+        use_hit ? &e->prefill_hit_split : nullptr,
+        use_hit ? cache_ptrs : nullptr,
+        use_hit ? e->prefill_slot_maps[il] : nullptr,
+        e->prefill_stable_slot_floor
+    );
+}
+
+static inline int dsv4_stage_host_layer_fallback(
+    Dsv4Engine *e, const Dsv4Layer &L, cudaStream_t st, void *out_ptrs[3]
+) {
+    const Dsv4Tensor *ts[3] = { &L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps };
+    void       *bdst[3];
+    const void *bsrc[3];
+    size_t      bsz[3];
+    size_t      n_batch = 0;
+    for (int b = 0; b < 3; ++b) {
+        size_t nb = ts[b]->nbytes;
+        if (nb > e->d_host_exp_stage_cap[b]) {
+            if (e->d_host_exp_stage[b]) { cudaFree(e->d_host_exp_stage[b]); e->d_host_exp_stage[b] = nullptr; }
+            if (cudaMalloc(&e->d_host_exp_stage[b], nb) != cudaSuccess) {
+                e->d_host_exp_stage_cap[b] = 0;
+                return -1;
+            }
+            e->d_host_exp_stage_cap[b] = nb;
+        }
+        out_ptrs[b] = e->d_host_exp_stage[b];
+        if (nb >= AWZEAL_BATCH_MEMCPY_MIN_BYTES) {
+            bdst[n_batch] = e->d_host_exp_stage[b];
+            bsrc[n_batch] = ts[b]->ptr;
+            bsz[n_batch]  = nb;
+            ++n_batch;
+        } else if (nb > 0) {
+            cudaMemcpyAsync(e->d_host_exp_stage[b], ts[b]->ptr, nb, cudaMemcpyHostToDevice, st);
+        }
+    }
+    if (n_batch > 0) {
+        awzeal_batch_memcpy_async(bdst, bsrc, bsz, n_batch, st);
+    }
+    return 0;
+}
+
 /* =========================== Core Single-Token Forward Pass =========================== */
 
 static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) {
@@ -2649,6 +2747,16 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
     const int il_end    = e->pp_enabled ? e->pp_layer_end   : e->n_layer;
     const int has_embed = e->pp_enabled ? e->pp_has_embed   : 1;
     const int has_head  = e->pp_enabled ? e->pp_has_head    : 1;
+
+    const int use_prefill_stream = (e->has_host_exps && e->prefill_stream_enabled && e->prefill_db.initialized);
+    int host_step = 0;
+    if (use_prefill_stream) {
+        int first_host = dsv4_next_host_layer(e, il_start - 1, il_end);
+        if (first_host >= 0) {
+            awzeal_prefill_db_begin(&e->prefill_db, st);
+            dsv4_prefetch_host_layer(e, first_host, 0);
+        }
+    }
 
     /* 1. Embed token -> H0 [hc, n_embd] (only on stage 0 / single-node) */
     if (has_embed) {
@@ -2949,14 +3057,42 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
         k_rmsnorm<<<1, 256, 0, st>>>(e->d_cur, (const float *)L.ffn_norm.ptr, e->d_norm, n_embd, e->rms_eps);
 
         /* --- I. Routed MoE + Shared Expert --- */
+        void *moe_gate_ptr = L.ffn_gate_exps.ptr;
+        void *moe_up_ptr   = L.ffn_up_exps.ptr;
+        void *moe_down_ptr = L.ffn_down_exps.ptr;
+        int   used_db_layer = 0;
+        if (L.exp_on_host) {
+            if (use_prefill_stream) {
+                void *staged_banks[AWZEAL_PREFILL_MAX_BANKS] = {};
+                if (awzeal_prefill_db_wait_layer(&e->prefill_db, il, host_step, staged_banks) == cudaSuccess) {
+                    moe_gate_ptr = staged_banks[0];
+                    moe_up_ptr   = staged_banks[1];
+                    moe_down_ptr = staged_banks[2];
+                    used_db_layer = 1;
+                    int next_host = dsv4_next_host_layer(e, il, il_end);
+                    if (next_host >= 0) {
+                        dsv4_prefetch_host_layer(e, next_host, host_step + 1);
+                    }
+                }
+            }
+            if (!used_db_layer) {
+                void *fb_ptrs[3] = { nullptr, nullptr, nullptr };
+                if (dsv4_stage_host_layer_fallback(e, L, st, fb_ptrs) == 0) {
+                    moe_gate_ptr = fb_ptrs[0];
+                    moe_up_ptr   = fb_ptrs[1];
+                    moe_down_ptr = fb_ptrs[2];
+                }
+            }
+        }
+
         k_gemv_any<<<(e->n_experts + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
             L.ffn_gate_inp.ptr, L.ffn_gate_inp.wtype, e->d_norm, e->d_router_logits, e->n_experts, n_embd, 1.0f
         );
         const int32_t *tid2eid = (il < e->hash_layer_count) ? (const int32_t *)L.ffn_gate_tid2eid.ptr : nullptr;
         const float   *probs_b = (il < e->hash_layer_count) ? nullptr : (const float *)L.exp_probs_b.ptr;
-        const uint8_t *lb2_g = (L.ffn_gate_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_gate_exps.ptr : nullptr;
-        const uint8_t *lb2_u = (L.ffn_up_exps.wtype   == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_up_exps.ptr   : nullptr;
-        const uint8_t *lb2_d = (L.ffn_down_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)L.ffn_down_exps.ptr : nullptr;
+        const uint8_t *lb2_g = (L.ffn_gate_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)moe_gate_ptr : nullptr;
+        const uint8_t *lb2_u = (L.ffn_up_exps.wtype   == GGML_LB2_BIN) ? (const uint8_t *)moe_up_ptr   : nullptr;
+        const uint8_t *lb2_d = (L.ffn_down_exps.wtype == GGML_LB2_BIN) ? (const uint8_t *)moe_down_ptr : nullptr;
         k_dsv4_moe_route<<<1, 256, 0, st>>>(
             e->d_router_logits, probs_b, tid2eid, e->d_tok_id,
             e->d_eids, e->d_eweights, lb2_g, lb2_u, lb2_d, e->n_experts, top_k,
@@ -2971,7 +3107,7 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             );
             dim3 g_gu((n_ff + PTQ1_WARPS - 1) / PTQ1_WARPS, top_k);
             k_moe_gate_up_ptq1<<<g_gu, PTQ1_THREADS, 0, st>>>(
-                (const uint32_t *)L.ffn_gate_exps.ptr, (const uint32_t *)L.ffn_up_exps.ptr,
+                (const uint32_t *)moe_gate_ptr, (const uint32_t *)moe_up_ptr,
                 e->d_ad_cur, (const uint4 *)e->d_aq_cur, e->d_eids, e->d_moe_act,
                 n_embd, n_ff, L.swiglu_clamp_exp
             );
@@ -2982,22 +3118,22 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             if (e->lb2_r_max > 0) {
                 dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
                 k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                    (const uint8_t *)L.ffn_gate_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zg, 0, n_embd, e->lb2_r_max
+                    (const uint8_t *)moe_gate_ptr, e->d_norm, e->d_eids, e->d_lb2_zg, 0, n_embd, e->lb2_r_max
                 );
                 k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                    (const uint8_t *)L.ffn_up_exps.ptr, e->d_norm, e->d_eids, e->d_lb2_zu, 0, n_embd, e->lb2_r_max
+                    (const uint8_t *)moe_up_ptr, e->d_norm, e->d_eids, e->d_lb2_zu, 0, n_embd, e->lb2_r_max
                 );
             }
             dim3 g_gu((n_ff + LB2_WARPS - 1) / LB2_WARPS, top_k);
             k_moe_gate_up_lb2<<<g_gu, LB2_THREADS, 0, st>>>(
-                (const uint8_t *)L.ffn_gate_exps.ptr, (const uint8_t *)L.ffn_up_exps.ptr,
+                (const uint8_t *)moe_gate_ptr, (const uint8_t *)moe_up_ptr,
                 e->d_lb2_zg, e->d_lb2_zu, e->d_ad_cur, (const uint4 *)e->d_aq_cur,
                 e->d_eids, e->d_moe_act, n_embd, n_ff, e->lb2_r_max, L.swiglu_clamp_exp
             );
         } else {
             dim3 g_gu((n_ff + WARPS_PER_BLK - 1) / WARPS_PER_BLK, top_k);
             k_moe_gate_up_any<<<g_gu, WARPS_PER_BLK * 32, 0, st>>>(
-                L.ffn_gate_exps.ptr, et_g, L.ffn_up_exps.ptr, L.ffn_up_exps.wtype,
+                moe_gate_ptr, et_g, moe_up_ptr, L.ffn_up_exps.wtype,
                 e->d_norm, e->d_eids, e->d_moe_act, n_embd, n_ff, L.swiglu_clamp_exp
             );
         }
@@ -3006,7 +3142,7 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             dim3 g_q(((n_ff >> 5) + 7) / 8, top_k);
             k_quant_act32_f32<<<g_q, 256, 0, st>>>(e->d_moe_act, n_ff, top_k, e->d_aq_exp, e->d_ad_exp);
             k_moe_down_ptq1<<<(n_embd + PTQ1_WARPS - 1) / PTQ1_WARPS, PTQ1_THREADS, 0, st>>>(
-                (const uint32_t *)L.ffn_down_exps.ptr, e->d_ad_exp, (const uint4 *)e->d_aq_exp,
+                (const uint32_t *)moe_down_ptr, e->d_ad_exp, (const uint4 *)e->d_aq_exp,
                 e->d_eids, e->d_eweights, e->d_cur, n_ff, n_embd, top_k
             );
         } else if (et_d == GGML_LB2_BIN) {
@@ -3015,17 +3151,22 @@ static void dsv4_launch_forward_b1(Dsv4Engine *e, int slot, int compute_logits) 
             if (e->lb2_r_max > 0) {
                 dim3 g_vt((e->lb2_r_max + LB2_WARPS - 1) / LB2_WARPS, top_k);
                 k_lb2_v3_vt<<<g_vt, LB2_THREADS, 0, st>>>(
-                    (const uint8_t *)L.ffn_down_exps.ptr, e->d_moe_act, e->d_eids, e->d_lb2_zd, 1, n_ff, e->lb2_r_max
+                    (const uint8_t *)moe_down_ptr, e->d_moe_act, e->d_eids, e->d_lb2_zd, 1, n_ff, e->lb2_r_max
                 );
             }
             k_moe_down_lb2<<<(n_embd + LB2_WARPS - 1) / LB2_WARPS, LB2_THREADS, 0, st>>>(
-                (const uint8_t *)L.ffn_down_exps.ptr, e->d_lb2_zd, e->d_ad_exp, (const uint4 *)e->d_aq_exp,
+                (const uint8_t *)moe_down_ptr, e->d_lb2_zd, e->d_ad_exp, (const uint4 *)e->d_aq_exp,
                 e->d_eids, e->d_eweights, e->d_cur, n_ff, n_embd, top_k, e->lb2_r_max
             );
         } else {
             k_moe_down_any<<<(n_embd + WARPS_PER_BLK - 1) / WARPS_PER_BLK, WARPS_PER_BLK * 32, 0, st>>>(
-                L.ffn_down_exps.ptr, et_d, e->d_moe_act, e->d_eids, e->d_eweights, e->d_cur, n_ff, n_embd, top_k
+                moe_down_ptr, et_d, e->d_moe_act, e->d_eids, e->d_eweights, e->d_cur, n_ff, n_embd, top_k
             );
+        }
+
+        if (used_db_layer) {
+            awzeal_prefill_db_release_layer(&e->prefill_db, il, host_step);
+            ++host_step;
         }
 
         /* Shared expert */
@@ -3327,7 +3468,12 @@ void q4_destroy_v2(void *handle) {
         dsv4_free_tensor(L.indexer_comp_ape); dsv4_free_tensor(L.indexer_comp_norm);
         dsv4_free_tensor(L.ffn_norm); dsv4_free_tensor(L.ffn_gate_inp);
         dsv4_free_tensor(L.exp_probs_b); dsv4_free_tensor(L.ffn_gate_tid2eid);
-        dsv4_free_tensor(L.ffn_gate_exps); dsv4_free_tensor(L.ffn_up_exps); dsv4_free_tensor(L.ffn_down_exps);
+        if (!L.exp_on_host) {
+            dsv4_free_tensor(L.ffn_gate_exps); dsv4_free_tensor(L.ffn_up_exps); dsv4_free_tensor(L.ffn_down_exps);
+        } else {
+            L.ffn_gate_exps.ptr = L.ffn_up_exps.ptr = L.ffn_down_exps.ptr = nullptr;
+            L.ffn_gate_exps.nbytes = L.ffn_up_exps.nbytes = L.ffn_down_exps.nbytes = 0;
+        }
         dsv4_free_tensor(L.ffn_gate_shexp); dsv4_free_tensor(L.ffn_up_shexp); dsv4_free_tensor(L.ffn_down_shexp);
         dsv4_free_tensor(L.engram_kv); dsv4_free_tensor(L.engram_gate);
         dsv4_free_tensor(L.engram_q);  dsv4_free_tensor(L.engram_k);
@@ -3399,6 +3545,11 @@ void q4_destroy_v2(void *handle) {
     for (int s = 0; s < DSV4_MAX_SLOTS; s++) {
         if (e->slot_tok_hist[s]) free(e->slot_tok_hist[s]);
     }
+    awzeal_prefill_db_destroy(&e->prefill_db);
+    awzeal_hit_d2d_destroy(&e->prefill_hit_split);
+    for (int b = 0; b < 3; ++b) {
+        if (e->d_host_exp_stage[b]) { cudaFree(e->d_host_exp_stage[b]); e->d_host_exp_stage[b] = nullptr; }
+    }
     if (e->stream) cudaStreamDestroy(e->stream);
     free(e);
 }
@@ -3419,7 +3570,6 @@ int q4_load_layer_tensor(
     void *handle, int il, const char *suffix,
     const void *host_ptr, size_t nbytes, int wtype, int keep_on_host
 ) {
-    (void)keep_on_host;
     Dsv4Engine *e = (Dsv4Engine *)handle;
     if (!e || !suffix || il < 0 || il >= DSV4_MAX_LAYERS) return -1;
     if (e->pp_enabled && (il < e->pp_layer_start || il >= e->pp_layer_end)) return 0;
@@ -3429,6 +3579,27 @@ int q4_load_layer_tensor(
         const lb2_v3_dir *dir = (const lb2_v3_dir *)host_ptr;
         if (dir->magic == LB2_MAGIC && (int)dir->r_max > e->lb2_r_max) {
             e->lb2_r_max = (int)dir->r_max;
+        }
+    }
+
+    if (keep_on_host) {
+        if (strcmp(suffix, "ffn_gate_exps.weight") == 0) {
+            if (!L.exp_on_host) dsv4_free_tensor(L.ffn_gate_exps);
+            L.ffn_gate_exps.ptr = (void *)host_ptr; L.ffn_gate_exps.wtype = wtype; L.ffn_gate_exps.nbytes = nbytes;
+            L.exp_on_host = 1; e->has_host_exps = 1;
+            return 0;
+        }
+        if (strcmp(suffix, "ffn_up_exps.weight") == 0) {
+            if (!L.exp_on_host) dsv4_free_tensor(L.ffn_up_exps);
+            L.ffn_up_exps.ptr = (void *)host_ptr; L.ffn_up_exps.wtype = wtype; L.ffn_up_exps.nbytes = nbytes;
+            L.exp_on_host = 1; e->has_host_exps = 1;
+            return 0;
+        }
+        if (strcmp(suffix, "ffn_down_exps.weight") == 0) {
+            if (!L.exp_on_host) dsv4_free_tensor(L.ffn_down_exps);
+            L.ffn_down_exps.ptr = (void *)host_ptr; L.ffn_down_exps.wtype = wtype; L.ffn_down_exps.nbytes = nbytes;
+            L.exp_on_host = 1; e->has_host_exps = 1;
+            return 0;
         }
     }
 
@@ -3463,9 +3634,18 @@ int q4_load_layer_tensor(
     if (strcmp(suffix, "ffn_gate_inp.weight") == 0)             return dsv4_upload_tensor(e, L.ffn_gate_inp, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "exp_probs_b.bias") == 0)                return dsv4_upload_tensor(e, L.exp_probs_b, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "ffn_gate_tid2eid.weight") == 0)         return dsv4_upload_tensor(e, L.ffn_gate_tid2eid, host_ptr, nbytes, wtype);
-    if (strcmp(suffix, "ffn_gate_exps.weight") == 0)            return dsv4_upload_tensor(e, L.ffn_gate_exps, host_ptr, nbytes, wtype);
-    if (strcmp(suffix, "ffn_up_exps.weight") == 0)              return dsv4_upload_tensor(e, L.ffn_up_exps, host_ptr, nbytes, wtype);
-    if (strcmp(suffix, "ffn_down_exps.weight") == 0)            return dsv4_upload_tensor(e, L.ffn_down_exps, host_ptr, nbytes, wtype);
+    if (strcmp(suffix, "ffn_gate_exps.weight") == 0) {
+        if (L.exp_on_host) { L.ffn_gate_exps.ptr = nullptr; L.ffn_gate_exps.nbytes = 0; L.exp_on_host = 0; }
+        return dsv4_upload_tensor(e, L.ffn_gate_exps, host_ptr, nbytes, wtype);
+    }
+    if (strcmp(suffix, "ffn_up_exps.weight") == 0) {
+        if (L.exp_on_host) { L.ffn_up_exps.ptr = nullptr; L.ffn_up_exps.nbytes = 0; L.exp_on_host = 0; }
+        return dsv4_upload_tensor(e, L.ffn_up_exps, host_ptr, nbytes, wtype);
+    }
+    if (strcmp(suffix, "ffn_down_exps.weight") == 0) {
+        if (L.exp_on_host) { L.ffn_down_exps.ptr = nullptr; L.ffn_down_exps.nbytes = 0; L.exp_on_host = 0; }
+        return dsv4_upload_tensor(e, L.ffn_down_exps, host_ptr, nbytes, wtype);
+    }
     if (strcmp(suffix, "ffn_gate_shexp.weight") == 0)           return dsv4_upload_tensor(e, L.ffn_gate_shexp, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "ffn_up_shexp.weight") == 0)             return dsv4_upload_tensor(e, L.ffn_up_shexp, host_ptr, nbytes, wtype);
     if (strcmp(suffix, "ffn_down_shexp.weight") == 0)           return dsv4_upload_tensor(e, L.ffn_down_shexp, host_ptr, nbytes, wtype);
@@ -3480,6 +3660,10 @@ int q4_load_layer_tensor(
 int q4_capture_graph(void *handle) {
     Dsv4Engine *e = (Dsv4Engine *)handle;
     if (!e) return -1;
+    if (e->has_host_exps) {
+        fprintf(stderr, "[awzeal-dsv4] host-slab experts active: skipping static B=1 graph capture (using overlapped prefill streaming)\n");
+        return -1;
+    }
     if (dsv4_ensure_kv_and_scratch(e) != 0) return -1;
 
     /* Capture zero-sync B=1 CUDA Graph per slot */
@@ -3870,5 +4054,90 @@ int dsv4_pp_step_fp16(
 
 int    q4_abi_version(void) { return 2; }
 int    q4_unified_features(void *handle) { (void)handle; return 32768; /* bit 15 = pp_multi_gpu_api */ }
+
+/* Optional additive C ABI for 64 GB host-slab two-buffer overlapped prefill streaming + Hit-D2D */
+int dsv4_enable_prefill_stream(void *handle, int enable) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e) return -1;
+    if (!enable) {
+        e->prefill_stream_enabled = 0;
+        awzeal_prefill_db_destroy(&e->prefill_db);
+        awzeal_hit_d2d_destroy(&e->prefill_hit_split);
+        return 0;
+    }
+
+    const int il_s = e->pp_enabled ? e->pp_layer_start : 0;
+    const int il_e = e->pp_enabled ? e->pp_layer_end   : e->n_layer;
+    size_t max_feat[3]  = { 0, 0, 0 };
+    size_t max_stage[3] = { 0, 0, 0 };
+    int first_host = -1;
+    for (int il = il_s; il < il_e; ++il) {
+        const Dsv4Layer &L = e->L[il];
+        if (!L.exp_on_host || !L.ffn_gate_exps.ptr || !L.ffn_up_exps.ptr || !L.ffn_down_exps.ptr) continue;
+        if (first_host < 0) first_host = il;
+        size_t fb[3] = { 0, 0, 0 }, tb[3] = { 0, 0, 0 };
+        dsv4_layer_bank_sizes(e, L, fb, tb);
+        for (int b = 0; b < 3; ++b) {
+            if (fb[b] > max_feat[b])  max_feat[b]  = fb[b];
+            if (tb[b] > max_stage[b]) max_stage[b] = tb[b];
+        }
+    }
+    if (first_host < 0 || max_stage[0] == 0) {
+        /* Full GPU-resident model: prefill streaming is unnecessary (zero extra VRAM) */
+        e->prefill_stream_enabled = 0;
+        return 0;
+    }
+
+    awzeal_prefill_db_destroy(&e->prefill_db);
+    const int32_t ne = (e->n_experts > 0) ? e->n_experts : 256;
+    int rc = awzeal_prefill_db_init_alloc(&e->prefill_db, 3, ne, max_feat, max_stage);
+    if (rc != 0) return rc;
+    e->prefill_src_uva = awzeal_ptr_is_device_accessible(e->L[first_host].ffn_gate_exps.ptr);
+    e->prefill_stream_enabled = 1;
+    return 0;
+}
+
+int dsv4_set_prefill_hit_cache(
+    void *handle,
+    void *d_cache_gate, void *d_cache_up, void *d_cache_down,
+    const int32_t *const *layer_slot_maps,
+    int stable_slot_floor
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e) return -1;
+    e->prefill_cache_banks[0] = d_cache_gate;
+    e->prefill_cache_banks[1] = d_cache_up;
+    e->prefill_cache_banks[2] = d_cache_down;
+    e->prefill_stable_slot_floor = stable_slot_floor;
+    for (int il = 0; il < DSV4_MAX_LAYERS; ++il) {
+        e->prefill_slot_maps[il] = (layer_slot_maps && il < e->n_layer) ? layer_slot_maps[il] : nullptr;
+    }
+    if (d_cache_gate && d_cache_up && d_cache_down && layer_slot_maps) {
+        const int32_t ne = (e->n_experts > 0) ? e->n_experts : 256;
+        if (!e->prefill_hit_split.initialized || e->prefill_hit_split.max_experts < ne) {
+            awzeal_hit_d2d_destroy(&e->prefill_hit_split);
+            int rc = awzeal_hit_d2d_init(&e->prefill_hit_split, ne, /*alloc_device_compact=*/1);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+void dsv4_get_prefill_stream_stats(
+    void *handle,
+    uint64_t *layers_streamed,
+    uint64_t *hit_experts,
+    uint64_t *miss_experts,
+    uint64_t *batch_bytes,
+    uint64_t *kernel_nt_bytes
+) {
+    Dsv4Engine *e = (Dsv4Engine *)handle;
+    if (!e) return;
+    if (layers_streamed) *layers_streamed = e->prefill_db.layers_prefetched;
+    if (hit_experts)     *hit_experts     = e->prefill_db.hit_experts_d2d;
+    if (miss_experts)    *miss_experts    = e->prefill_db.miss_experts_h2d;
+    if (batch_bytes)     *batch_bytes     = e->prefill_db.copy_stats.batch_memcpy_bytes;
+    if (kernel_nt_bytes) *kernel_nt_bytes = e->prefill_db.copy_stats.kernel_nt_bytes;
+}
 
 } /* extern "C" */

@@ -19,12 +19,16 @@
  *      tokens [0, P). It is snapshot-cloned device-to-device at the boundary P (4 cudaMemcpyAsync D2D on the
  *      engine stream, ~0.1 ms), so the fork continues from the bit-identical recurrent state.
  *
- * Prefix cache ("block-hash radix"): detached snapshot entries keyed by the chained 64-bit hash of the
- *   64-token blocks of the prefix (h_i = mix(h_{i-1}, block_i)), always page-aligned (P % 64 == 0). Lookup
- *   walks the query's block chain and returns the DEEPEST entry whose hash AND tokens match (full token
- *   compare -> collision-proof). Entries hold page references (refcount) + a private recurrent-state
- *   snapshot; entries extending an earlier entry share all ancestor pages (radix-like page sharing).
- *   Entries are fully detached from slots: evicting an entry or resetting a slot can never corrupt the other.
+ * Prefix cache ("block-hash radix" + decode-time anchor snapshots): detached snapshot entries keyed by
+ *   the chained 64-bit hash of the 64-token blocks of the prefix (h_i = mix(h_{i-1}, block_i)), plus an
+ *   optional domain-separated tail hash when a decode-time anchor fires mid-block (P % 64 != 0, e.g.
+ *   `<tool_call>`, `</tool_call>`, `</think>`, `<|im_end|>`). Lookup walks the query's block chain and
+ *   returns the DEEPEST entry (boundary OR anchor) whose hash AND tokens match (full token compare ->
+ *   collision-proof). Full prefix pages [0, P/64) are shared via refcount; for mid-block decode anchors
+ *   (P % 64 != 0), the single partial tail page is snapshotted async D2D into a private page owned by
+ *   the anchor entry so the decoding slot can keep writing positions >= P without stalling or mutating
+ *   the frozen anchor. Entries are fully detached from slots: evicting an entry or resetting a slot can
+ *   never corrupt the other, and anchor eviction preserves 64-token prefill boundary snapshots.
  *
  * Page refcounting: pages have an implicit first holder; `extra_ref[p]` counts additional holders
  *   (forked slots / cache entries). ensure_slot_pages() is unchanged; q4_slot_reset() returns pages through
@@ -50,13 +54,15 @@ extern "C" void q4_slot_reset(void *handle, int slot);   /* defined in the exter
 
 struct PKVEntry {
     int       used;
-    int       P;            /* prefix length in tokens (multiple of 64) */
-    int       n_pages;      /* P / 64 */
-    uint64_t  hash;         /* chained block hash of (lora_key, tokens[0..P)) */
-    uint64_t  lora_key;     /* 0 = base model; non-zero = canonical active-LoRA fingerprint */
+    int       P;            /* prefix length in tokens (64-aligned for prefill boundaries, arbitrary >0 for decode anchors) */
+    int       n_pages;      /* (P + 63) / 64 physical pages held by this entry */
+    int       is_anchor;    /* 0 = 64-tok prefill boundary snapshot, 1 = decode-time anchor snapshot */
+    int32_t   anchor_tok;   /* anchor token ID that triggered this snapshot (-1 for boundary snapshots) */
+    uint64_t  hash;         /* chained block hash (+ tail hash when P % 64 != 0) of (lora_key, tokens[0..P)) */
+    uint64_t  lora_key;     /* 0 = base model; non-zero = canonical active-LoRA/MoE fingerprint */
     uint64_t  lru;
     int32_t  *toks;         /* host copy [P] for collision-proof verification */
-    int32_t  *pages;        /* host [n_pages] physical page ids (each holds one ref) */
+    int32_t  *pages;        /* host [n_pages] physical page ids (full pages shared via refcount; partial tail page private CoW) */
     uint8_t  *d_state;      /* device snapshot: conv | ssm | ple | qsa_acc (pkv_state_bytes) */
 };
 
@@ -69,6 +75,9 @@ struct PKVState {
     /* stats */
     long long n_forks, n_inserts, n_hits, n_misses, n_evicts, n_cow_pages, saved_tokens, shared_page_links;
     long long n_cow_write_pages;   /* write-path CoW guard hits (pkv_cow_range); 0 under the never-rewind invariant */
+    long long n_anchor_inserts;    /* decode-time anchor snapshots captured (including off-boundary positions) */
+    long long n_anchor_hits;       /* lookup hits landing on a decode-time anchor entry */
+    long long n_anchor_cow_pages;  /* partial tail pages CoW-snapshotted at mid-block anchor positions */
 };
 
 /* ---- per-slot recurrent-state geometry (must mirror q4_create_v2 / q4_slot_reset) ---- */
@@ -268,6 +277,12 @@ static inline uint64_t pkv_hash_block(uint64_t prev, const int32_t *t) {
     for (int i = 0; i < PKV_BLOCK; i++) h = pkv_mix(h, (uint64_t)(uint32_t)t[i]);
     return h;
 }
+/* Domain-separated tail hash for mid-block decode anchors (1 <= rem < PKV_BLOCK). */
+static inline uint64_t pkv_hash_tail(uint64_t prev, const int32_t *t, int rem) {
+    uint64_t h = pkv_mix(prev, 0xA17EA4C0ull ^ (uint64_t)(uint32_t)rem);
+    for (int i = 0; i < rem; i++) h = pkv_mix(h, (uint64_t)(uint32_t)t[i]);
+    return h;
+}
 
 /* Canonical 64-bit key for a slot's active LoRA adapter scales (0 = base / no active LoRA).
  * Matches Rust `compute_lora_key` in zeal-server/src/prefix_kv.rs. */
@@ -292,6 +307,15 @@ static inline uint64_t pkv_seed_hash(uint64_t lora_key) {
     return (lora_key == 0ull) ? 0ull : pkv_mix(0x4C6F5241504B5601ull, lora_key);
 }
 
+static inline uint64_t pkv_hash_tokens(uint64_t lora_key, const int32_t *toks, int P) {
+    uint64_t h = pkv_seed_hash(lora_key);
+    const int n_full = P / PKV_BLOCK;
+    for (int b = 0; b < n_full; b++) h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
+    const int rem = P % PKV_BLOCK;
+    if (rem > 0) h = pkv_hash_tail(h, toks + (size_t)n_full * PKV_BLOCK, rem);
+    return h;
+}
+
 static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
     if (!en->used) return;
     for (int i = 0; i < en->n_pages; i++) pkv_release_page(e, en->pages[i]);
@@ -299,6 +323,116 @@ static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
     uint8_t *keep = en->d_state;      /* arena buffer stays allocated for reuse (stream-ordered reuse is safe) */
     memset(en, 0, sizeof(*en));
     en->d_state = keep;
+}
+
+/* Pick free or LRU victim entry. When inserting a decode-time anchor (is_anchor != 0),
+ * preserve up to max_entries/2 existing 64-token prefill boundary snapshots by preferring
+ * to recycle older anchor entries first so rapid tool/think anchors never evict shared
+ * system-prompt boundary caches. */
+static int pkv_pick_victim(const PKVState *s, int is_anchor) {
+    for (int i = 0; i < s->max_entries; i++) {
+        if (!s->ent[i].used) return i;
+    }
+    int prefer_anchor_victim = 0;
+    if (is_anchor && s->max_entries >= 2) {
+        int n_boundary = 0, n_anchor = 0;
+        for (int i = 0; i < s->max_entries; i++) {
+            if (s->ent[i].is_anchor) n_anchor++; else n_boundary++;
+        }
+        const int keep_boundary = s->max_entries / 2;
+        if (n_boundary <= keep_boundary && n_anchor > 0) prefer_anchor_victim = 1;
+    }
+    int victim = -1;
+    uint64_t best = ~0ull;
+    for (int i = 0; i < s->max_entries; i++) {
+        if (prefer_anchor_victim && !s->ent[i].is_anchor) continue;
+        if (s->ent[i].lru < best) { best = s->ent[i].lru; victim = i; }
+    }
+    if (victim < 0) {
+        for (int i = 0; i < s->max_entries; i++) {
+            if (s->ent[i].lru < best) { best = s->ent[i].lru; victim = i; }
+        }
+    }
+    return victim;
+}
+
+/* Shared internal snapshot routine for both 64-token prefill boundaries (is_anchor=0) and
+ * arbitrary-position decode-time anchors (is_anchor=1, P > 0 need not be a multiple of 64).
+ * Full pages [0, P/64) are shared zero-copy via refcount; any partial tail page (P % 64 != 0)
+ * is snapshotted stream-ordered async D2D into a private page owned solely by the entry so
+ * `slot` can continue decoding into positions >= P with zero synchronization or CoW stall. */
+static int pkv_insert_internal(Q4Engine *e, int slot, const int32_t *toks, int P,
+                               uint64_t lora_key, int is_anchor, int32_t anchor_tok) {
+    PKVState *s = pkv_of(e);
+    if (!s) return -1;
+    if (s->max_entries <= 0) return -6;
+    if (slot < 0 || slot >= e->n_slots) return -4;
+    if (!toks || P <= 0) return -5;
+    const int n_full = P / Q4_PAGE_SIZE;
+    const int partial = (P % Q4_PAGE_SIZE) ? 1 : 0;
+    const int need = n_full + partial;
+    if (need > e->slot_pages[slot]) return -5;
+    const uint64_t h = pkv_hash_tokens(lora_key, toks, P);
+    for (int i = 0; i < s->max_entries; i++) {
+        PKVEntry *en = &s->ent[i];
+        if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
+            !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+            en->lru = ++s->tick;
+            return i;
+        }
+    }
+    const int victim = pkv_pick_victim(s, is_anchor);
+    if (victim < 0) return -6;
+    /* Fail closed before evicting a live entry if we need a private partial tail page and neither
+     * the free stack nor the victim owns an unshared page to supply it. */
+    if (partial && e->free_top < 1) {
+        int will_free = 0;
+        if (s->ent[victim].used) {
+            for (int i = 0; i < s->ent[victim].n_pages; i++) {
+                const int32_t ph = s->ent[victim].pages[i];
+                if (ph >= 0 && ph < e->max_pages && s->extra_ref[ph] <= 0) { will_free = 1; break; }
+            }
+        }
+        if (!will_free) return -3;
+    }
+    if (s->ent[victim].used) {
+        pkv_entry_free(e, &s->ent[victim]);
+        s->n_evicts++;
+    }
+    if (partial && e->free_top < 1) return -3;
+    PKVEntry *en = &s->ent[victim];
+    uint8_t *d = en->d_state;
+    if (!d) return -7;
+    en->toks  = (int32_t *)malloc((size_t)P * sizeof(int32_t));
+    en->pages = (int32_t *)malloc((size_t)need * sizeof(int32_t));
+    if (!en->toks || !en->pages) { free(en->toks); free(en->pages); en->toks = NULL; en->pages = NULL; return -8; }
+    memcpy(en->toks, toks, (size_t)P * sizeof(int32_t));
+    en->n_pages = need;
+    const int32_t *srow = e->h_page_table + (size_t)slot * e->max_lpages;
+    for (int i = 0; i < n_full; i++) {
+        en->pages[i] = srow[i];
+        pkv_addref(e, srow[i]);
+    }
+    if (partial) {
+        const int32_t snap_tail = e->free_pages[--e->free_top];
+        pkv_copy_page(e, snap_tail, srow[n_full]);   /* stream-ordered async D2D copy of partial tail page */
+        en->pages[n_full] = snap_tail;               /* owned exclusively by this anchor entry (extra_ref == 0) */
+        s->n_cow_pages++;
+        if (is_anchor) s->n_anchor_cow_pages++;
+    }
+    en->d_state = d;
+    pkv_state_xfer(e, 1, slot, -1, d);
+    q4_df2_pkv_save_hook(e, victim, slot);
+    en->P = P;
+    en->is_anchor = is_anchor ? 1 : 0;
+    en->anchor_tok = is_anchor ? anchor_tok : -1;
+    en->hash = h;
+    en->lora_key = lora_key;
+    en->used = 1;
+    en->lru = ++s->tick;
+    s->n_inserts++;
+    if (is_anchor) s->n_anchor_inserts++;
+    return victim;
 }
 
 extern "C" {
@@ -330,49 +464,42 @@ int q4_pkv_fork(void *handle, int src_slot, int dst_slot, int P) {
     return rc;
 }
 
-/* Insert a detached prefix entry from `slot` tagged with `lora_key` (0 = base, non-zero = LoRA fingerprint).
- * Slot's cursor must be at P (P % 64 == 0) with first P tokens toks[0..P). Returns entry id (>=0) or <0. */
-int q4_pkv_insert_keyed(void *handle, int slot, const int32_t *toks, int P, uint64_t lora_key) {
+/* Lightweight decode-time anchor check: returns 1 if `token_id` matches any configured
+ * anchor token ID (e.g. <tool_call>, </tool_call>, </think>, <|im_end|>), 0 otherwise. */
+int awzeal_prefix_kv_should_anchor(int32_t token_id, const int32_t *anchor_ids, int n_anchors) {
+    if (token_id < 0 || !anchor_ids || n_anchors <= 0) return 0;
+    for (int i = 0; i < n_anchors; i++) {
+        if (anchor_ids[i] == token_id) return 1;
+    }
+    return 0;
+}
+
+/* Capture a decode-time PrefixKV anchor snapshot for `slot` at arbitrary token position `P > 0`
+ * (off the 64-token prefill boundary!) tagged with `lora_key` and triggering `anchor_tok`.
+ * Preserves existing 64-token prefill boundary snapshots while freezing exact GDN/conv/PLE/QSA
+ * recurrent state + CoW partial tail page. Returns entry id (>=0) or <0 on error. */
+int awzeal_prefix_kv_snapshot_anchor_keyed(void *handle, int slot, const int32_t *toks, int P,
+                                           int32_t anchor_tok, uint64_t lora_key) {
+    return pkv_insert_internal((Q4Engine *)handle, slot, toks, P, lora_key, 1, anchor_tok);
+}
+
+/* Decode-time anchor snapshot deriving `lora_key` from the slot's active LoRA scales. */
+int awzeal_prefix_kv_snapshot_anchor(void *handle, int slot, const int32_t *toks, int P,
+                                     int32_t anchor_tok) {
     Q4Engine *e = (Q4Engine *)handle;
-    PKVState *s = pkv_of(e);
-    if (!s) return -1;
-    if (s->max_entries <= 0) return -6;
-    if (slot < 0 || slot >= e->n_slots) return -4;
-    if (P <= 0 || (P % Q4_PAGE_SIZE) != 0 || P / Q4_PAGE_SIZE > e->slot_pages[slot]) return -5;
-    uint64_t h = pkv_seed_hash(lora_key);
-    for (int b = 0; b < P / PKV_BLOCK; b++) h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
-    for (int i = 0; i < s->max_entries; i++) {
-        PKVEntry *en = &s->ent[i];
-        if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
-            !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
-            en->lru = ++s->tick;
-            return i;
-        }
-    }
-    int victim = -1;
-    for (int i = 0; i < s->max_entries; i++) if (!s->ent[i].used) { victim = i; break; }
-    if (victim < 0) {
-        uint64_t best = ~0ull;
-        for (int i = 0; i < s->max_entries; i++) if (s->ent[i].lru < best) { best = s->ent[i].lru; victim = i; }
-        pkv_entry_free(e, &s->ent[victim]);
-        s->n_evicts++;
-    }
-    PKVEntry *en = &s->ent[victim];
-    uint8_t *d = en->d_state;
-    if (!d) return -7;
-    en->toks  = (int32_t *)malloc((size_t)P * sizeof(int32_t));
-    en->pages = (int32_t *)malloc((size_t)(P / Q4_PAGE_SIZE) * sizeof(int32_t));
-    if (!en->toks || !en->pages) { free(en->toks); free(en->pages); en->toks = NULL; en->pages = NULL; return -8; }
-    memcpy(en->toks, toks, (size_t)P * sizeof(int32_t));
-    en->n_pages = P / Q4_PAGE_SIZE;
-    const int32_t *srow = e->h_page_table + (size_t)slot * e->max_lpages;
-    for (int i = 0; i < en->n_pages; i++) { en->pages[i] = srow[i]; pkv_addref(e, srow[i]); }
-    en->d_state = d;
-    pkv_state_xfer(e, 1, slot, -1, d);
-    q4_df2_pkv_save_hook(e, victim, slot);
-    en->P = P; en->hash = h; en->lora_key = lora_key; en->used = 1; en->lru = ++s->tick;
-    s->n_inserts++;
-    return victim;
+    return pkv_insert_internal(e, slot, toks, P, pkv_compute_slot_lora_key(e, slot), 1, anchor_tok);
+}
+
+/* Insert a detached prefix entry from `slot` tagged with `lora_key` (0 = base, non-zero = LoRA/MoE fingerprint).
+ * 64-token aligned positions (P % 64 == 0) are stored as prefill boundary snapshots (is_anchor=0);
+ * arbitrary mid-block positions (P % 64 != 0) are stored as decode-time anchor snapshots (is_anchor=1,
+ * anchor_tok = toks[P - 1]) so existing FFI callers (`q4_pkv_insert_keyed`) support mid-decode anchors
+ * without breaking ABI. Returns entry id (>=0) or <0. */
+int q4_pkv_insert_keyed(void *handle, int slot, const int32_t *toks, int P, uint64_t lora_key) {
+    if (!handle || !toks || P <= 0) return -5;
+    const int is_anchor = ((P % Q4_PAGE_SIZE) != 0) ? 1 : 0;
+    const int32_t anchor_tok = is_anchor ? toks[P - 1] : -1;
+    return pkv_insert_internal((Q4Engine *)handle, slot, toks, P, lora_key, is_anchor, anchor_tok);
 }
 
 /* Legacy ABI wrapper: derives lora_key from the slot's active LoRA scales (0 when no LoRA active). */
@@ -380,27 +507,52 @@ int q4_pkv_insert(void *handle, int slot, const int32_t *toks, int P) {
     return q4_pkv_insert_keyed(handle, slot, toks, P, pkv_compute_slot_lora_key((const Q4Engine *)handle, slot));
 }
 
-/* Longest cached page-aligned prefix of toks[0..n) matching `lora_key` with P <= max_P. Returns P (0 = miss). */
+/* Longest cached prefix (64-token boundary OR mid-block decode anchor) of toks[0..n) matching
+ * `lora_key` with P <= max_P. Returns P (0 = miss, <0 on disabled/error). */
 int q4_pkv_lookup_keyed(void *handle, const int32_t *toks, int n, int max_P, uint64_t lora_key, int *out_entry) {
     Q4Engine *e = (Q4Engine *)handle;
     PKVState *s = pkv_of(e);
     if (out_entry) *out_entry = -1;
     if (!s) return -1;
+    if (!toks || n <= 0 || max_P <= 0) { s->n_misses++; return 0; }
     if (max_P > n) max_P = n;
     int best_P = 0, best_i = -1;
     uint64_t h = pkv_seed_hash(lora_key);
-    for (int b = 0; (b + 1) * PKV_BLOCK <= max_P; b++) {
-        h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
-        const int P = (b + 1) * PKV_BLOCK;
+    for (int b = 0; b * PKV_BLOCK < max_P; b++) {
+        /* 1. Check mid-block decode anchor entries whose P falls inside block b: (b*64, min((b+1)*64-1, max_P)]. */
+        const int lo_P = b * PKV_BLOCK;
+        const int hi_P = ((b + 1) * PKV_BLOCK <= max_P) ? ((b + 1) * PKV_BLOCK - 1) : max_P;
         for (int i = 0; i < s->max_entries; i++) {
             PKVEntry *en = &s->ent[i];
-            if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
-                !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
-                best_P = P; best_i = i;
+            if (!en->used || en->lora_key != lora_key) continue;
+            if (en->P <= best_P || en->P <= lo_P || en->P > hi_P) continue;
+            const int rem = en->P - lo_P;
+            const uint64_t ah = pkv_hash_tail(h, toks + (size_t)lo_P, rem);
+            if (en->hash == ah && !memcmp(en->toks, toks, (size_t)en->P * sizeof(int32_t))) {
+                best_P = en->P;
+                best_i = i;
+            }
+        }
+        /* 2. Advance chained full-block hash and check 64-token aligned entries (boundary + aligned anchors). */
+        if ((b + 1) * PKV_BLOCK <= max_P) {
+            h = pkv_hash_block(h, toks + (size_t)b * PKV_BLOCK);
+            const int P = (b + 1) * PKV_BLOCK;
+            for (int i = 0; i < s->max_entries; i++) {
+                PKVEntry *en = &s->ent[i];
+                if (en->used && en->P == P && en->lora_key == lora_key && en->hash == h &&
+                    !memcmp(en->toks, toks, (size_t)P * sizeof(int32_t))) {
+                    best_P = P;
+                    best_i = i;
+                }
             }
         }
     }
-    if (best_i >= 0) s->n_hits++; else s->n_misses++;
+    if (best_i >= 0) {
+        s->n_hits++;
+        if (s->ent[best_i].is_anchor) s->n_anchor_hits++;
+    } else {
+        s->n_misses++;
+    }
     if (out_entry) *out_entry = best_i;
     return best_P;
 }
@@ -469,6 +621,40 @@ void q4_pkv_stats(void *handle, long long *out) {
     out[0] = 1; out[1] = s->max_entries; out[2] = live; out[3] = (long long)s->max_entries * (long long)pkv_state_bytes(); out[4] = refs;
     out[5] = s->n_forks; out[6] = s->n_inserts; out[7] = s->n_hits; out[8] = s->n_misses; out[9] = s->n_evicts;
     out[10] = s->n_cow_pages; out[11] = s->saved_tokens; out[12] = s->shared_page_links;
+}
+
+/* out[4]: anchor_inserts, anchor_hits, anchor_cow_pages, live_anchor_entries */
+void awzeal_prefix_kv_anchor_stats(void *handle, long long *out4) {
+    if (!out4) return;
+    memset(out4, 0, 4 * sizeof(long long));
+    PKVState *s = pkv_of((Q4Engine *)handle);
+    if (!s) return;
+    long long live_anchors = 0;
+    for (int i = 0; i < s->max_entries; i++) {
+        if (s->ent[i].used && s->ent[i].is_anchor) live_anchors++;
+    }
+    out4[0] = s->n_anchor_inserts;
+    out4[1] = s->n_anchor_hits;
+    out4[2] = s->n_anchor_cow_pages;
+    out4[3] = live_anchors;
+}
+
+/* Introspection for anchor/boundary entries: returns 1 if entry is live, 0 if empty, <0 on invalid id. */
+int awzeal_prefix_kv_entry_info(void *handle, int entry, int *out_P, int *out_is_anchor, int32_t *out_anchor_tok) {
+    PKVState *s = pkv_of((Q4Engine *)handle);
+    if (!s) return -1;
+    if (entry < 0 || entry >= s->max_entries) return -9;
+    const PKVEntry *en = &s->ent[entry];
+    if (!en->used) {
+        if (out_P) *out_P = 0;
+        if (out_is_anchor) *out_is_anchor = 0;
+        if (out_anchor_tok) *out_anchor_tok = -1;
+        return 0;
+    }
+    if (out_P) *out_P = en->P;
+    if (out_is_anchor) *out_is_anchor = en->is_anchor;
+    if (out_anchor_tok) *out_anchor_tok = en->anchor_tok;
+    return 1;
 }
 
 /* Introspection for tests: copy slot's page-table row (returns slot_pages) / refcount of a physical page. */
