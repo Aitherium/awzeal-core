@@ -97,21 +97,33 @@ def check_awzeal_core_seams(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     bonsai_c = repo_root / "src" / "portable" / "bonsai.c"
     engine_rs = repo_root / "rust" / "awzeal-d" / "crates" / "zeal-ffi" / "src" / "engine.rs"
 
-    bonsai_has_dense_gqa = bonsai_c.is_file() and "qwen3" in bonsai_c.read_text(encoding="utf-8", errors="ignore")
+    bonsai_text = bonsai_c.read_text(encoding="utf-8", errors="ignore") if bonsai_c.is_file() else ""
+    bonsai_has_dense_gqa = "qwen3" in bonsai_text
+    bonsai_has_mistral3 = '"mistral3"' in bonsai_text and "TYPE_PTQ2_A32" in bonsai_text and "bz_lora_register" in bonsai_text
+    cuda_fwd = repo_root / "src" / "cuda" / "awzeal_gpu_fwd.cu"
+    cuda_fwd_text = cuda_fwd.read_text(encoding="utf-8", errors="ignore") if cuda_fwd.is_file() else ""
+    cuda_has_mistral3 = "awzeal_llama4_attn_scale_dev" in cuda_fwd_text and "awzeal_cuda_lora_register" in cuda_fwd_text
     engine_rs_text = engine_rs.read_text(encoding="utf-8", errors="ignore") if engine_rs.is_file() else ""
     engine_rs_has_mistral3 = '"mistral3"' in engine_rs_text
+
+    remaining: list[str] = []
+    if not bonsai_has_mistral3:
+        remaining.append(
+            'Add general.architecture == "mistral3" dense GQA + PTQ2_A32 + LoRA in src/portable/bonsai.c'
+        )
+    if not cuda_has_mistral3:
+        remaining.append(
+            'Wire awzeal_llama4_attn_scale_dev + PTQ2_A32 + Q6_K + GPU LoRA in src/cuda/awzeal_gpu_fwd.cu'
+        )
 
     return {
         "cpu_scaling_header_present": cpu_hdr.is_file(),
         "cuda_scaling_kernel_present": cuda_hdr.is_file(),
         "portable_dense_gqa_base_present": bonsai_has_dense_gqa,
+        "bonsai_mistral3_native_present": bonsai_has_mistral3,
+        "cuda_mistral3_native_present": cuda_has_mistral3,
         "zeal_ffi_mistral3_dispatch_present": engine_rs_has_mistral3,
-        "remaining_loader_steps": []
-        if engine_rs_has_mistral3
-        else [
-            "Add general.architecture == \"mistral3\" dense GQA branch in src/portable/bonsai.c calling awzeal_mistral3_rope_and_q_scale_cpu()",
-            "Register \"mistral3\" in rust/awzeal-d/crates/zeal-ffi/src/engine.rs invoking awzeal_mistral3_launch_rope_q_scale()",
-        ],
+        "remaining_loader_steps": remaining,
     }
 
 

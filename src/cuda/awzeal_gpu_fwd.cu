@@ -22,6 +22,7 @@
 extern "C" {
 #include "portable/bonsai.h"
 }
+#include "awzeal_mistral3_scaling.cuh"
 
 /* ── TensorCore Prefill: FP32->FP16 activations + Ternary->FP16 weight dequant ── */
 
@@ -75,6 +76,39 @@ __global__ void k_dequant_to_f16(
         float d0 = d1_f16(__ldg(sh));
         uint32_t packed = ld_u32_align2(sh + 1u + (lane & 7u) * 2u);
         store_4_s8_as_f16(out + lane * 4u, packed, d0);
+    } else if (w_type == TYPE_PTQ2_A32) {
+        const uint32_t *wb = (const uint32_t *)w_ptr + ((size_t)row * n_blk + blk) * 10u;
+        uint32_t hdr   = __ldg(wb + 0u);
+        uint32_t sc_mn = __ldg(wb + 1u);
+        float d0  = d1_f16(hdr & 0xFFFFu) * (1.0f / 15.0f);
+        float dm0 = d1_f16(hdr >> 16)     * (1.0f / 15.0f);
+        uint32_t s = lane >> 3;
+        uint32_t j = lane & 7u;
+        uint32_t sm = (sc_mn >> (s * 8u)) & 0xFFu;
+        float sub_d = d0  * (float)(sm & 0x0Fu);
+        float sub_m = dm0 * (float)(sm >> 4);
+        uint8_t q = __ldg(((const uint8_t *)(wb + 2u)) + s * 8u + j);
+        __half *dst = out + lane * 4u;
+        dst[0] = __float2half_rn((float)((q >> 0) & 3u) * sub_d - sub_m);
+        dst[1] = __float2half_rn((float)((q >> 2) & 3u) * sub_d - sub_m);
+        dst[2] = __float2half_rn((float)((q >> 4) & 3u) * sub_d - sub_m);
+        dst[3] = __float2half_rn((float)((q >> 6) & 3u) * sub_d - sub_m);
+    } else if (w_type == TYPE_Q6_K) {
+        const uint32_t bi   = blk >> 1;
+        const uint32_t half = blk & 1u;
+        const uint32_t is   = lane >> 4;
+        const uint8_t *qblk = (const uint8_t *)w_ptr + ((size_t)row * (K >> 8) + bi) * 210u;
+        float d = d1_f16((uint16_t)__ldg(qblk + 208u) | ((uint16_t)__ldg(qblk + 209u) << 8));
+        const uint8_t *ql = qblk + half * 64u;
+        const uint8_t *qh = qblk + 128u + half * 32u;
+        const int8_t  *sc = (const int8_t *)(qblk + 192u + half * 8u);
+        uint8_t ql0 = __ldg(ql + lane);
+        uint8_t ql1 = __ldg(ql + lane + 32u);
+        uint8_t qhv = __ldg(qh + lane);
+        out[lane +  0u] = __float2half_rn(d * (float)((int)__ldg(sc + is + 0u) * ((int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32)));
+        out[lane + 32u] = __float2half_rn(d * (float)((int)__ldg(sc + is + 2u) * ((int)((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32)));
+        out[lane + 64u] = __float2half_rn(d * (float)((int)__ldg(sc + is + 4u) * ((int)((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32)));
+        out[lane + 96u] = __float2half_rn(d * (float)((int)__ldg(sc + is + 6u) * ((int)((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32)));
     } else {
         /* TYPE_PTQ1_0: 28 bytes (7 uint32) -> 128 ternary weights */
         const uint32_t *wb = (const uint32_t *)w_ptr + ((size_t)row * n_blk + blk) * 7u;
@@ -472,7 +506,8 @@ __global__ void k_qk_norm_rope_kv(
     uint8_t * __restrict__ vc_q, __half * __restrict__ vc_s,
     uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t KW,
     uint32_t n_rot, const uint32_t * __restrict__ d_pos, uint32_t t_off, float eps, float rope_base,
-    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale
+    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale,
+    float llama4_beta, uint32_t llama4_orig_ctx
 ) {
     const uint32_t pos = *d_pos + t_off;
     const uint32_t bid = blockIdx.x;
@@ -486,20 +521,24 @@ __global__ void k_qk_norm_rope_kv(
 
     __shared__ float s_v[256];
     float val = vec[i];
-    double sq = (double)val * (double)val;
-    __shared__ double s_rms[8];
-    uint32_t lane = i & 31u, wid = i >> 5;
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-    if (lane == 0u) s_rms[wid] = sq;
-    __syncthreads();
-    if (i == 0u) {
-        double tot = 0.0;
-        uint32_t nw_cnt = (D + 31u) >> 5;
-        for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
-        s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+    if (nw) {
+        double sq = (double)val * (double)val;
+        __shared__ double s_rms[8];
+        uint32_t lane = i & 31u, wid = i >> 5;
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0u) s_rms[wid] = sq;
+        __syncthreads();
+        if (i == 0u) {
+            double tot = 0.0;
+            uint32_t nw_cnt = (D + 31u) >> 5;
+            for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
+            s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+        }
+        __syncthreads();
+        s_v[i] = (val * (float)s_rms[0]) * nw[i];
+    } else {
+        s_v[i] = val;
     }
-    __syncthreads();
-    s_v[i] = (val * (float)s_rms[0]) * nw[i];
     __syncthreads();
 
     uint32_t half_r = n_rot >> 1;
@@ -526,6 +565,9 @@ __global__ void k_qk_norm_rope_kv(
     }
     __syncthreads();
 
+    if (!is_k && llama4_beta > 0.0f && llama4_orig_ctx > 0u) {
+        s_v[i] *= awzeal_llama4_attn_scale_dev((int32_t)pos, (int32_t)llama4_orig_ctx, llama4_beta);
+    }
     vec[i] = s_v[i];
     if (is_k) {
         uint32_t D4 = D >> 2;
@@ -613,7 +655,8 @@ __global__ void k_qk_norm_rope_kv_f16(
     __half * __restrict__ kc_f16, __half * __restrict__ vc_f16,
     uint32_t H, uint32_t HK, uint32_t D, uint32_t QS, uint32_t KW,
     uint32_t n_rot, const uint32_t * __restrict__ d_pos, uint32_t t_off, float eps, float rope_base,
-    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale
+    int yarn, float y_fs, float y_ext, float y_attn, float y_corr0, float y_corr1, float y_mscale,
+    float llama4_beta, uint32_t llama4_orig_ctx
 ) {
     const uint32_t pos = *d_pos + t_off;
     const uint32_t bid = blockIdx.x;
@@ -627,20 +670,24 @@ __global__ void k_qk_norm_rope_kv_f16(
 
     __shared__ float s_v[256];
     float val = vec[i];
-    double sq = (double)val * (double)val;
-    __shared__ double s_rms[8];
-    uint32_t lane = i & 31u, wid = i >> 5;
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-    if (lane == 0u) s_rms[wid] = sq;
-    __syncthreads();
-    if (i == 0u) {
-        double tot = 0.0;
-        uint32_t nw_cnt = (D + 31u) >> 5;
-        for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
-        s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+    if (nw) {
+        double sq = (double)val * (double)val;
+        __shared__ double s_rms[8];
+        uint32_t lane = i & 31u, wid = i >> 5;
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0u) s_rms[wid] = sq;
+        __syncthreads();
+        if (i == 0u) {
+            double tot = 0.0;
+            uint32_t nw_cnt = (D + 31u) >> 5;
+            for (uint32_t m = 0; m < nw_cnt; m++) tot += s_rms[m];
+            s_rms[0] = (double)(1.0f / sqrtf((float)(tot / (double)D) + eps));
+        }
+        __syncthreads();
+        s_v[i] = (val * (float)s_rms[0]) * nw[i];
+    } else {
+        s_v[i] = val;
     }
-    __syncthreads();
-    s_v[i] = (val * (float)s_rms[0]) * nw[i];
     __syncthreads();
 
     uint32_t half_r = n_rot >> 1;
@@ -667,6 +714,9 @@ __global__ void k_qk_norm_rope_kv_f16(
     }
     __syncthreads();
 
+    if (!is_k && llama4_beta > 0.0f && llama4_orig_ctx > 0u) {
+        s_v[i] *= awzeal_llama4_attn_scale_dev((int32_t)pos, (int32_t)llama4_orig_ctx, llama4_beta);
+    }
     vec[i] = s_v[i];
     if (is_k) {
         size_t head_idx = (size_t)pos * HK + h;
@@ -727,6 +777,65 @@ __global__ void k_gqa_attn_f16(
     float out_v = acc_o / l_sum;
     if (!dense) out_v *= d_sigmoid(gate[i]);
     o_buf[(size_t)h * D + i] = out_v;
+}
+
+/* ── Pre-Hadamard GPU LoRA Kernels (unrotated activation space) ─────────── */
+
+#define BZ_GPU_LORA_MAX_RANK 256u
+
+typedef struct {
+    float *d_a;   /* [rank, in_dim] FP32 */
+    float *d_b;   /* [out_dim, rank] FP32 */
+    int in_dim, out_dim, rank;
+} GpuLoraMat;
+
+typedef struct {
+    int registered;
+    float alpha;
+    int rank;
+    float scale;
+    GpuLoraMat mat[64][BZ_LORA_N_TARGETS];
+} GpuLoraAdapter;
+
+__global__ void k_bz_lora_a(
+    const float * __restrict__ A,   /* [rank, in_dim] */
+    const float * __restrict__ X,   /* [T, in_dim] */
+    float * __restrict__ H,         /* [T, rank] */
+    float eff_scale, uint32_t in_dim, uint32_t rank
+) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (r >= rank) return;
+    const float *ar = A + (size_t)r * in_dim;
+    const float *xt = X + (size_t)t * in_dim;
+    float acc = 0.0f;
+    for (uint32_t k = threadIdx.x; k < in_dim; k += blockDim.x) acc = fmaf(ar[k], xt[k], acc);
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float sw[8];
+    uint32_t lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    if (lane == 0u) sw[wid] = acc;
+    __syncthreads();
+    if (wid == 0u) {
+        float v = (lane < (blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) H[(size_t)t * rank + r] = v * eff_scale;
+    }
+}
+
+__global__ void k_bz_lora_b(
+    const float * __restrict__ B,   /* [out_dim, rank] */
+    const float * __restrict__ H,   /* [T, rank] */
+    float * __restrict__ Y,         /* [T, out_dim] */
+    uint32_t out_dim, uint32_t rank
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (i >= out_dim) return;
+    const float *br = B + (size_t)i * rank;
+    const float *ht = H + (size_t)t * rank;
+    float acc = 0.0f;
+    for (uint32_t r = 0u; r < rank; r++) acc = fmaf(br[r], ht[r], acc);
+    Y[(size_t)t * out_dim + i] += acc;
 }
 
 /* ── GPU-Resident Model Context & Lifecycle ─────────────────────────────── */
@@ -844,6 +953,10 @@ typedef struct {
     cudaStream_t stream;
     int ready;
     uint64_t fwd_calls;
+    /* Pre-Hadamard GPU LoRA adapters (0 overhead when lora_any_active == 0) */
+    GpuLoraAdapter lora[BZ_LORA_MAX_ADAPTERS];
+    float *d_lora_tmp;  /* [AWZEAL_PREFILL_TMAX * BZ_GPU_LORA_MAX_RANK] */
+    int lora_any_active;
 } GpuModelCtx;
 
 static GpuModelCtx *g_gpu_model = NULL;
@@ -864,8 +977,117 @@ static void *upload_buf(const void *src, size_t bytes, const uint8_t *unified_ba
 }
 
 static size_t wt_bytes(const bz_wt_desc_t *w) {
-    size_t bb = (w->type == TYPE_PTQ1_0) ? 28u : ((w->type == TYPE_Q1_0) ? 18u : ((w->type == TYPE_Q8_0) ? 136u : 34u));
+    if (w->type == TYPE_Q6_K) return (size_t)w->ne1 * (size_t)(w->ne0 >> 8) * 210u;
+    size_t bb = (w->type == TYPE_PTQ1_0) ? 28u
+              : (w->type == TYPE_PTQ2_A32) ? 40u
+              : (w->type == TYPE_Q1_0) ? 18u
+              : (w->type == TYPE_Q8_0) ? 136u : 34u;
     return (size_t)w->ne1 * (size_t)(w->ne0 >> 7) * bb;
+}
+
+static void gpu_lora_apply(
+    GpuModelCtx *gm, int layer, int target,
+    const float *d_x, uint32_t in_dim, uint32_t out_dim, uint32_t T, float *d_y
+) {
+    if (!gm->lora_any_active || !gm->d_lora_tmp || layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return;
+    for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) {
+        const GpuLoraAdapter *ad = &gm->lora[aid];
+        if (!ad->registered || ad->scale == 0.0f) continue;
+        const GpuLoraMat *m = &ad->mat[layer][target];
+        if (!m->d_a || !m->d_b || m->rank <= 0 || (uint32_t)m->rank > BZ_GPU_LORA_MAX_RANK) continue;
+        if ((uint32_t)m->in_dim != in_dim || (uint32_t)m->out_dim != out_dim) continue;
+        float eff = (ad->alpha / (float)m->rank) * ad->scale;
+        dim3 ga((uint32_t)m->rank, T, 1u);
+        k_bz_lora_a<<<ga, 256, 0, gm->stream>>>(m->d_a, d_x, gm->d_lora_tmp, eff, in_dim, (uint32_t)m->rank);
+        dim3 gb((out_dim + 255u) / 256u, T, 1u);
+        k_bz_lora_b<<<gb, 256, 0, gm->stream>>>(m->d_b, gm->d_lora_tmp, d_y, out_dim, (uint32_t)m->rank);
+    }
+}
+
+static void gpu_invalidate_decode_graphs(GpuModelCtx *gm) {
+    if (!gm) return;
+    if (gm->decode_graph) { cudaGraphExecDestroy(gm->decode_graph); gm->decode_graph = NULL; }
+    if (gm->decode_argmax_graph) { cudaGraphExecDestroy(gm->decode_argmax_graph); gm->decode_argmax_graph = NULL; }
+    for (int i = 0; i < 4; i++) {
+        if (gm->batch_graphs[i]) { cudaGraphExecDestroy(gm->batch_graphs[i]); gm->batch_graphs[i] = NULL; }
+        if (gm->sample_graphs[i]) { cudaGraphExecDestroy(gm->sample_graphs[i]); gm->sample_graphs[i] = NULL; }
+    }
+}
+
+extern "C" int awzeal_cuda_lora_register(int adapter_id, float alpha, int rank) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || rank <= 0 || (uint32_t)rank > BZ_GPU_LORA_MAX_RANK) return -2;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    for (int l = 0; l < 64; l++) {
+        for (int tg = 0; tg < BZ_LORA_N_TARGETS; tg++) {
+            if (gm->lora[adapter_id].mat[l][tg].d_a) cudaFree(gm->lora[adapter_id].mat[l][tg].d_a);
+            if (gm->lora[adapter_id].mat[l][tg].d_b) cudaFree(gm->lora[adapter_id].mat[l][tg].d_b);
+        }
+    }
+    memset(&gm->lora[adapter_id], 0, sizeof(gm->lora[adapter_id]));
+    gm->lora[adapter_id].registered = 1;
+    gm->lora[adapter_id].alpha = alpha;
+    gm->lora[adapter_id].rank = rank;
+    gm->lora[adapter_id].scale = 0.0f;
+    return 0;
+}
+
+extern "C" int awzeal_cuda_lora_set_tensor(
+    int adapter_id, int layer, int target,
+    const float *a, const float *b, int in_dim, int out_dim, int rank
+) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_gpu_model->lora[adapter_id].registered) return -2;
+    if (layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return -3;
+    if (!a || !b || in_dim <= 0 || out_dim <= 0 || rank <= 0 || (uint32_t)rank > BZ_GPU_LORA_MAX_RANK) return -4;
+    GpuModelCtx *gm = g_gpu_model;
+    GpuLoraMat *m = &gm->lora[adapter_id].mat[layer][target];
+    if (m->d_a) { cudaFree(m->d_a); m->d_a = NULL; }
+    if (m->d_b) { cudaFree(m->d_b); m->d_b = NULL; }
+    size_t ba = (size_t)rank * (size_t)in_dim * sizeof(float);
+    size_t bb = (size_t)out_dim * (size_t)rank * sizeof(float);
+    if (cudaMalloc(&m->d_a, ba) != cudaSuccess) return -5;
+    if (cudaMalloc(&m->d_b, bb) != cudaSuccess) { cudaFree(m->d_a); m->d_a = NULL; return -6; }
+    if (cudaMemcpy(m->d_a, a, ba, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(m->d_b, b, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(m->d_a); cudaFree(m->d_b); m->d_a = NULL; m->d_b = NULL;
+        return -7;
+    }
+    m->in_dim = in_dim; m->out_dim = out_dim; m->rank = rank;
+    return 0;
+}
+
+extern "C" int awzeal_cuda_lora_set_scale(int adapter_id, float scale) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_gpu_model->lora[adapter_id].registered) return -2;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    gm->lora[adapter_id].scale = scale;
+    int any = 0;
+    for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
+        if (gm->lora[i].registered && gm->lora[i].scale != 0.0f) any = 1;
+    }
+    gm->lora_any_active = any;
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" void awzeal_cuda_lora_clear(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) {
+        for (int l = 0; l < 64; l++) {
+            for (int tg = 0; tg < BZ_LORA_N_TARGETS; tg++) {
+                if (gm->lora[aid].mat[l][tg].d_a) cudaFree(gm->lora[aid].mat[l][tg].d_a);
+                if (gm->lora[aid].mat[l][tg].d_b) cudaFree(gm->lora[aid].mat[l][tg].d_b);
+            }
+        }
+        memset(&gm->lora[aid], 0, sizeof(gm->lora[aid]));
+    }
+    gm->lora_any_active = 0;
+    gpu_invalidate_decode_graphs(gm);
 }
 
 static const float *gpu_sign_for(const GpuModelCtx *gm, int64_t width) {
@@ -1043,10 +1265,13 @@ static int gpu_forward_full(
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, T, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_Q, gm->d_xn, E, QW, T, gm->d_big);
             if (L->wk_f != L->wq_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wk_f);
             gpu_matmul(gm, L->wk, L->wk_t, KW, E, T, gm->d_k);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_K, gm->d_xn, E, KW, T, gm->d_k);
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, T, gm->d_v);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_V, gm->d_xn, E, KW, T, gm->d_v);
 
             if (gm->kv_fp16) {
                 size_t slot_f16_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
@@ -1057,7 +1282,8 @@ static int gpu_forward_full(
                         gm->d_big + (size_t)t * QW, gm->d_k + (size_t)t * KW, gm->d_v + (size_t)t * KW,
                         L->q_norm, L->k_norm, kc_f16, vc_f16,
                         H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, t, m->eps, m->rope_base,
-                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale,
+                        m->llama4_beta, (uint32_t)m->llama4_orig_ctx
                     );
                     k_gqa_attn_f16<<<H, D, 0, gm->stream>>>(
                         gm->d_big + (size_t)t * QW, kc_f16, vc_f16, gm->d_o + (size_t)t * OW,
@@ -1076,7 +1302,8 @@ static int gpu_forward_full(
                         gm->d_big + (size_t)t * QW, gm->d_k + (size_t)t * KW, gm->d_v + (size_t)t * KW,
                         L->q_norm, L->k_norm, kc_q, kc_s, vc_q, vc_s,
                         H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, t, m->eps, m->rope_base,
-                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                        m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale,
+                        m->llama4_beta, (uint32_t)m->llama4_orig_ctx
                     );
                     k_gqa_attn<<<H, D, 0, gm->stream>>>(
                         gm->d_big + (size_t)t * QW, kc_q, kc_s, vc_q, vc_s, gm->d_o + (size_t)t * OW,
@@ -1086,16 +1313,20 @@ static int gpu_forward_full(
             }
             gpu_prep_q8(gm, gm->d_o, OW, T, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, T, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_OUTPUT, gm->d_o, OW, E, T, gm->d_att);
         }
 
         k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, T, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, T, gm->d_g);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_GATE, gm->d_xn, E, F, T, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->fup_f);
         gpu_matmul(gm, L->fup, L->fup_t, F, E, T, gm->d_u);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_UP, gm->d_xn, E, F, T, gm->d_u);
         k_swiglu<<<(T * F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, T * F);
         gpu_prep_q8(gm, gm->d_g, F, T, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, T, gm->d_att);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_DOWN, gm->d_g, F, E, T, gm->d_att);
         if (il + 1 < m->n_layer) {
             k_add_rmsnorm<<<T, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
         } else {
@@ -1209,17 +1440,21 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, 1u, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_Q, gm->d_xn, E, QW, 1u, gm->d_big);
             if (L->wk_f != L->wq_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wk_f);
             gpu_matmul(gm, L->wk, L->wk_t, KW, E, 1u, gm->d_k);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_K, gm->d_xn, E, KW, 1u, gm->d_k);
             if (L->wv_f != L->wk_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wv_f);
             gpu_matmul(gm, L->wv, L->wv_t, KW, E, 1u, gm->d_v);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_V, gm->d_xn, E, KW, 1u, gm->d_v);
             if (gm->kv_fp16) {
                 size_t slot_f16_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * D);
                 k_qk_norm_rope_kv_f16<<<H + HK, D, 0, gm->stream>>>(
                     gm->d_big, gm->d_k, gm->d_v, L->q_norm, L->k_norm,
                     gm->d_kc_f16 + slot_f16_off, gm->d_vc_f16 + slot_f16_off,
                     H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, 0u, m->eps, m->rope_base,
-                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale,
+                    m->llama4_beta, (uint32_t)m->llama4_orig_ctx
                 );
                 k_gqa_attn_f16<<<H, D, 0, gm->stream>>>(
                     gm->d_big, gm->d_kc_f16 + slot_f16_off, gm->d_vc_f16 + slot_f16_off, gm->d_o,
@@ -1233,7 +1468,8 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
                     gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
                     gm->d_vc_q + slot_q_off, gm->d_vc_s + slot_s_off,
                     H, HK, D, QS, KW, (uint32_t)m->n_rot, gm->d_pos, 0u, m->eps, m->rope_base,
-                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale
+                    m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale,
+                    m->llama4_beta, (uint32_t)m->llama4_orig_ctx
                 );
                 k_gqa_attn<<<H, D, 0, gm->stream>>>(
                     gm->d_big, gm->d_kc_q + slot_q_off, gm->d_kc_s + slot_s_off,
@@ -1243,15 +1479,19 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
             }
             gpu_prep_q8(gm, gm->d_o, OW, 1u, L->wo_f);
             gpu_matmul(gm, L->wo, L->wo_t, E, OW, 1u, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_OUTPUT, gm->d_o, OW, E, 1u, gm->d_att);
         }
         k_add_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, L->post_norm, E, m->eps);
         gpu_prep_q8(gm, gm->d_xn, E, 1u, L->fgate_f);
         gpu_matmul(gm, L->fgate, L->fgate_t, F, E, 1u, gm->d_g);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_GATE, gm->d_xn, E, F, 1u, gm->d_g);
         if (L->fup_f != L->fgate_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->fup_f);
         gpu_matmul(gm, L->fup, L->fup_t, F, E, 1u, gm->d_u);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_UP, gm->d_xn, E, F, 1u, gm->d_u);
         k_swiglu<<<(F + 255u) / 256u, 256, 0, gm->stream>>>(gm->d_g, gm->d_u, F);
         gpu_prep_q8(gm, gm->d_g, F, 1u, L->fdown_f);
         gpu_matmul(gm, L->fdown, L->fdown_t, E, F, 1u, gm->d_att);
+        gpu_lora_apply(gm, (int)il, BZ_LORA_FFN_DOWN, gm->d_g, F, E, 1u, gm->d_att);
         if (il + 1 < m->n_layer) {
             k_add_rmsnorm<<<1, 256, 0, gm->stream>>>(gm->d_xn, gm->d_x, gm->d_att, gm->L[il + 1].attn_norm, E, m->eps);
         } else {
@@ -1335,20 +1575,19 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
         total_vram += wt_bytes(&S->fgate) + wt_bytes(&S->fup) + wt_bytes(&S->fdown);
     }
 
-    /* Allocate persistent 1.58-bit Hadamarized Ternary TurboQuant KV cache (multi-slot + 1 dummy padding slot) */
-    uint32_t n_slots = (m->ctx >= 131072) ? 4u : 8u;
+    /* Allocate persistent KV cache (multi-slot + 1 dummy padding slot; lean default for dense 40L mistral3) */
+    uint32_t n_slots = (m->mistral3 && m->n_attn >= 24) ? 1u : ((m->ctx >= 131072) ? 4u : 8u);
     const char *env_slots = getenv("AWZEAL_MAX_SLOTS");
     if (env_slots && atoi(env_slots) >= 1 && atoi(env_slots) <= 16) n_slots = (uint32_t)atoi(env_slots);
     gm->num_slots = n_slots;
     size_t alloc_slots = (size_t)n_slots + 1u; /* +1 dummy scratch slot for CUDA Graph batch padding */
 
     size_t KW = (size_t)(m->n_head_kv * m->head_dim);
-    /* Auto-enable exact FP16 KV for mixed Q8_0 models (e.g. AitherBits-4B) where 1.58-bit KV
-     * introduces ~3.5 logit drift on 4B; override with AWZEAL_KV_FP16=0/1. Bonsai 2.5 (PQ2_0) stays TQ-1.58b. */
-    int has_q8 = (m->output.type == TYPE_Q8_0);
+    /* Auto-enable exact FP16 KV for mixed Q8_0 / Q6_K / PTQ2_A32 / mistral3 models; override with AWZEAL_KV_FP16=0/1. */
+    int has_q8 = (m->mistral3 || m->output.type == TYPE_Q8_0 || m->output.type == TYPE_Q6_K);
     for (int64_t il = 0; !has_q8 && il < m->n_layer; il++) {
-        if (m->L[il].rec) has_q8 = (m->L[il].wqkv.type == TYPE_Q8_0);
-        else has_q8 = (m->L[il].wq.type == TYPE_Q8_0);
+        if (m->L[il].rec) has_q8 = (m->L[il].wqkv.type == TYPE_Q8_0 || m->L[il].wqkv.type == TYPE_PTQ2_A32);
+        else has_q8 = (m->L[il].wq.type == TYPE_Q8_0 || m->L[il].wq.type == TYPE_PTQ2_A32);
     }
     const char *env_kv16 = getenv("AWZEAL_KV_FP16");
     gm->kv_fp16 = env_kv16 ? (atoi(env_kv16) != 0) : has_q8;
@@ -1415,6 +1654,7 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     cudaMalloc(&gm->d_act_qs,  Tmax * max_k * sizeof(int8_t));
     cudaMalloc(&gm->d_act_f16, Tmax * max_k * sizeof(__half));
     cudaMalloc(&gm->d_w_f16,   (size_t)2048u * max_k * sizeof(__half));
+    cudaMalloc(&gm->d_lora_tmp, Tmax * (size_t)BZ_GPU_LORA_MAX_RANK * sizeof(float));
     if (cublasCreate(&gm->cublas) == CUBLAS_STATUS_SUCCESS) {
         cublasSetStream(gm->cublas, gm->stream);
     } else {

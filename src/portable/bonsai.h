@@ -1,6 +1,6 @@
-/* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard) and qwen3
- * dense (Bonsai 1.7B / 4B); PQ2_0/Q2_0/PTQ1_0/Q1_0 weights, plus unrotated Q8_0 mixed with
- * Hadamard-folded PTQ1_0 (awzeal QAT exports, e.g. AitherBits-4B).
+/* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard), qwen3
+ * dense (Bonsai 1.7B / 4B), and mistral3 dense (AitherCore-14B / Ministral-3 with llama_4_scaling
+ * + YaRN); PQ2_0/Q2_0/PTQ1_0/Q1_0/PTQ2_A32/Q6_K/Q8_0 weights plus pre-Hadamard LoRA overlays.
  *
  * One process-wide engine instance. Every entry point is SysV x86-64; the
  * ZealOS glue (glue2.asm) wraps them in the HolyC ABI. No libc: the engine
@@ -78,9 +78,32 @@ typedef struct {
     const float *out_norm;
     bz_layer_desc_t L[64];
     int32_t rope_sections[4];
+    /* Mistral 3 / AitherCore-14B extensions (appended for ABI compatibility) */
+    int mistral3;
+    float llama4_beta;
+    int64_t llama4_orig_ctx;
 } bz_model_desc_t;
 
 int bz_fill_model_desc(bz_model_desc_t *out);
+
+/* Pre-Hadamard LoRA overlay API (unrotated input basis; dense GQA + FFN targets) */
+#define BZ_LORA_MAX_ADAPTERS 8
+enum bz_lora_target {
+    BZ_LORA_ATTN_Q      = 0,
+    BZ_LORA_ATTN_K      = 1,
+    BZ_LORA_ATTN_V      = 2,
+    BZ_LORA_ATTN_OUTPUT = 3,
+    BZ_LORA_FFN_GATE    = 6,
+    BZ_LORA_FFN_UP      = 7,
+    BZ_LORA_FFN_DOWN    = 8,
+    BZ_LORA_N_TARGETS   = 9
+};
+int  bz_lora_register(int adapter_id, float alpha, int rank);
+int  bz_lora_set_tensor(int adapter_id, int layer, int target,
+                        const float *a, const float *b,
+                        int in_dim, int out_dim, int rank);
+int  bz_lora_set_scale(int adapter_id, float scale);
+void bz_lora_clear_all(void);
 
 typedef int (*bz_gpu_matmul_subset_fn)(void *ctx, const void *w_data, uint32_t w_type,
                                        uint32_t M, uint32_t K,
