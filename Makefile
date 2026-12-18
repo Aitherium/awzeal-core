@@ -63,9 +63,9 @@ TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimod
 .PHONY: all cpu arm64-cpu macos-arm64 cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
+cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
-arm64-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
+arm64-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
 macos-arm64: cpu vulkan
 
@@ -98,6 +98,12 @@ $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT): src/nitrous/awzeal_nitrous.c | $(BUILD)
 
 $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT): src/ple/awzeal_ple_cache.c | $(BUILD)
 	$(CC) -O3 -pthread $(SHLIB_CMD) -fPIC -Wall -Wextra -o $@ src/ple/awzeal_ple_cache.c -lm
+
+# 3FS-compatible Chunk KV Engine (raw io_uring + O_DIRECT + ReadBinPacker + ChunkFooter + RS(k,m) EC + USRBIO)
+$(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT): src/kvstore/awzeal_3fs_ec.c src/kvstore/awzeal_3fs_kv.c src/kvstore/awzeal_3fs_usrbio.c \
+                                        src/kvstore/awzeal_3fs_ec.h src/kvstore/awzeal_3fs_kv.h src/kvstore/awzeal_3fs_usrbio.h | $(BUILD)
+	$(CC) -O3 $(CPU_ISA) -pthread $(SHLIB_CMD) -fPIC -Wall -Wextra -Isrc/kvstore -o $@ \
+	  src/kvstore/awzeal_3fs_ec.c src/kvstore/awzeal_3fs_kv.c src/kvstore/awzeal_3fs_usrbio.c -ldl -lm
 
 # Native ARM64 NEON SDOT + 4-row-tiled + fused-barrier MoE CPU engine (Graviton 5 / Spark / Apple Silicon)
 $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT): src/cpu/awzeal_dsv4_arm64.c src/cpu/awzeal_dsv4_arm64.h | $(BUILD)

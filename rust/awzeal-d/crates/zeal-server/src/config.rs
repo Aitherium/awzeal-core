@@ -156,6 +156,14 @@ pub struct Cli {
     #[arg(long = "ple-cache-mb", env = "AWZEAL_PLE_CACHE_MB", default_value_t = 384)]
     pub ple_cache_mb: usize,
 
+    /// Optional L2 3FS-compatible Chunk KV tier directory (or native hf3fs mount)
+    #[arg(long = "kv-3fs-dir", env = "AWZEAL_3FS_KV_DIR", default_value = "")]
+    pub kv_3fs_dir: String,
+
+    /// L2 3FS-KV slab capacity in MiB
+    #[arg(long = "kv-3fs-max-mb", env = "AWZEAL_3FS_KV_MAX_MB", default_value_t = 4096)]
+    pub kv_3fs_max_mb: usize,
+
     /// Optional external GGUF file holding per_layer_token_embd.weight (e.g. BF16 or Q8_0 engram sidecar)
     #[arg(long = "ple-file", alias = "ple", env = "AWZEAL_PLE_FILE", default_value = "")]
     pub ple_file: String,
@@ -491,5 +499,20 @@ mod tests {
         assert_eq!(cli.resolved_kv_quant(), KvQuant::Tq2);
         assert_eq!(cli.ple_mode, PleMode::Mmap);
         assert!(cli.disable_nvml);
+    }
+
+    #[test]
+    fn cli_accepts_3fs_kv_tier_flags() {
+        let cli = Cli::try_parse_from([
+            "awzeal-d",
+            "--mock-engine",
+            "--kv-3fs-dir",
+            "/var/lib/aither/3fs-kv",
+            "--kv-3fs-max-mb",
+            "8192",
+        ])
+        .expect("--kv-3fs-* args must parse");
+        assert_eq!(cli.kv_3fs_dir, "/var/lib/aither/3fs-kv");
+        assert_eq!(cli.kv_3fs_max_mb, 8192);
     }
 }

@@ -7,6 +7,7 @@ pub mod engine;
 pub mod error;
 pub mod ffi;
 pub mod gguf;
+pub mod kv_3fs;
 pub mod lora;
 pub mod ple;
 pub mod sampling;
@@ -23,6 +24,12 @@ pub use ffi::{
 };
 pub use gguf::{
     ggml_block_size, GgufFile, GgufTensor, GgufValue, MmapRegion, SafeTensorEntry, SafeTensorsFile,
+};
+pub use kv_3fs::{
+    ThreeFsDetectInfo, ThreeFsKvLib, ThreeFsKvStore, ThreeFsReadMode, ThreeFsStats,
+    AWZEAL_3FS_FLAG_DISABLE_DIRECT, AWZEAL_3FS_FLAG_DISABLE_URING, AWZEAL_3FS_FLAG_IN_MEMORY,
+    AWZEAL_3FS_FLAG_NONE, AWZEAL_3FS_FLAG_SYNC_ON_WRITE, AWZEAL_HF3FS_SUPER_MAGIC,
+    DEFAULT_3FS_KV_LIB_PATH,
 };
 pub use lora::{load_lora_gguf, lora_target_id, LoraAdapterGguf, LoraAdapterInfo, LoraPair};
 pub use ple::{

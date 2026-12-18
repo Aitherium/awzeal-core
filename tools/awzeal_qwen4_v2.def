@@ -35,3 +35,7 @@ EXPORTS
     q4_pkv_page_refs
     q4_pkv_page_hash
     q4_pkv_cow_write_pages
+    q4_pkv_export_entry_size
+    q4_pkv_entry_meta
+    q4_pkv_export_entry
+    q4_pkv_import_entry
