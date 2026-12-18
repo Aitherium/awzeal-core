@@ -59,7 +59,7 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_BF16 = 30
 
-# Canonical target IDs matching enum Q4LoraTarget in src/cuda/awzeal_lora.cuh
+# Canonical target IDs matching enum Q4LoraTarget / enum bz_lora_target
 LORA_TARGET_IDS: Dict[str, int] = {
     "attn_q": 0,
     "attn_k": 1,
@@ -71,6 +71,9 @@ LORA_TARGET_IDS: Dict[str, int] = {
     "ffn_gate_shexp": 6,
     "ffn_up_shexp": 7,
     "ffn_down_shexp": 8,
+    "ffn_gate": 6,
+    "ffn_up": 7,
+    "ffn_down": 8,
 }
 
 # Expected (in_dim, out_dim) for Qwen4-35B-A3B (`qwen4exp`)
