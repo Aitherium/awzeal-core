@@ -9,6 +9,88 @@ use std::collections::BTreeSet;
 
 pub const PKV_PAGE: usize = 64;
 
+/// Default single-token semantic anchor markers auto-detected from the loaded GGUF vocabulary.
+/// When emitted during decode, `PrefixKvPolicy` triggers an exact-offset recurrent GDN/SWA + KV
+/// snapshot (off the 64-token prefill boundary) so subsequent agent turns that strip `<think>...</think>`
+/// or rewrite post-tool-call continuations restore the exact GDN state without full prefix recompute.
+pub const DEFAULT_ANCHOR_TOKEN_STRS: [&str; 4] = [
+    "<tool_call>",
+    "</tool_call>",
+    "</think>",
+    "<|im_end|>",
+];
+
+/// Default per-request cap on decode-time anchor snapshots to prevent arena thrashing on pathological loops.
+pub const DEFAULT_MAX_ANCHORS_PER_REQ: usize = 8;
+
+/// Lightweight O(n) check mirroring `awzeal_prefix_kv_should_anchor()` in `src/cuda/awzeal_prefix_kv.cuh`.
+#[inline]
+pub fn should_anchor_token(token_id: i32, anchor_ids: &[i32]) -> bool {
+    token_id >= 0 && anchor_ids.contains(&token_id)
+}
+
+/// Resolve decode-time anchor token IDs from the loaded GGUF vocabulary (via `encode_fn`)
+/// with optional `AWZEAL_PREFIX_ANCHOR_TOKENS` override.
+///
+/// - `env_override == None`: auto-detect `DEFAULT_ANCHOR_TOKEN_STRS` (`<tool_call>`, `</tool_call>`,
+///   `</think>`, `<|im_end|>`), accepting only markers that encode to a single non-negative token ID.
+/// - `env_override == Some("" | "0" | "off" | "none" | "false" | "disabled")`: explicitly disabled.
+/// - `env_override == Some(csv)`: comma-separated token IDs (parsed as non-negative `i32`) and/or
+///   literal token strings resolved via `encode_fn` (single-token matches only).
+pub fn resolve_anchor_token_ids<F>(env_override: Option<&str>, mut encode_fn: F) -> Vec<i32>
+where
+    F: FnMut(&str) -> Vec<i32>,
+{
+    let mut ids = BTreeSet::new();
+    match env_override {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "off" | "none" | "false" | "disabled"
+                )
+            {
+                return Vec::new();
+            }
+            for part in trimmed.split(',') {
+                let item = part.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Ok(id) = item.parse::<i32>() {
+                    if id >= 0 {
+                        ids.insert(id);
+                    }
+                    continue;
+                }
+                let enc = encode_fn(item);
+                if enc.len() == 1 && enc[0] >= 0 {
+                    ids.insert(enc[0]);
+                }
+            }
+        }
+        None => {
+            for marker in DEFAULT_ANCHOR_TOKEN_STRS {
+                let enc = encode_fn(marker);
+                if enc.len() == 1 && enc[0] >= 0 {
+                    ids.insert(enc[0]);
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Resolve decode-time anchor token IDs honoring `AWZEAL_PREFIX_ANCHOR_TOKENS` from process env.
+pub fn resolve_anchor_token_ids_from_env<F>(encode_fn: F) -> Vec<i32>
+where
+    F: FnMut(&str) -> Vec<i32>,
+{
+    let env_val = std::env::var("AWZEAL_PREFIX_ANCHOR_TOKENS").ok();
+    resolve_anchor_token_ids(env_val.as_deref(), encode_fn)
+}
+
 #[inline]
 fn pkv_mix(mut h: u64, v: u64) -> u64 {
     h ^= v
@@ -84,6 +166,18 @@ pub struct PrefixKvReqState {
     /// Optional upper bound on snapshot positions (set when `recall_context` is active so
     /// turn-local ephemeral recall tokens never pollute the shared Prefix-KV radix tree).
     pub max_snap_len: Option<usize>,
+    /// Pending decode-time anchor `(anchor_token_id, target_hist_len)` armed when an anchor
+    /// token is sampled and awaiting its forward pass into GPU GDN/SWA state on the next step.
+    pub pending_anchor: Option<(i32, usize)>,
+    /// Decode positions already anchor-snapshotted for this request (dedup + budget tracking).
+    pub anchor_snapped: BTreeSet<usize>,
+}
+
+impl PrefixKvReqState {
+    #[inline]
+    pub fn has_pending_anchor(&self) -> bool {
+        self.pending_anchor.is_some()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -94,6 +188,10 @@ pub struct PrefixKvPolicyStats {
     pub follower_fallbacks: u64,
     pub inserts: u64,
     pub insert_fail: u64,
+    pub anchor_inserts: u64,
+    pub anchor_insert_fail: u64,
+    pub anchor_hits: u64,
+    pub anchor_hit_tokens: u64,
 }
 
 pub trait PrefixKvOps {
@@ -134,7 +232,10 @@ pub fn lcp_len(a: &[i32], b: &[i32]) -> usize {
 pub struct PrefixKvPolicy {
     pub enabled: bool,
     pub min_tokens: usize,
+    pub anchor_token_ids: Vec<i32>,
+    pub max_anchors_per_req: usize,
     pub stats: PrefixKvPolicyStats,
+    anchor_entries: BTreeSet<i32>,
 }
 
 impl PrefixKvPolicy {
@@ -142,8 +243,120 @@ impl PrefixKvPolicy {
         Self {
             enabled,
             min_tokens: min_tokens.max(PKV_PAGE),
+            anchor_token_ids: Vec::new(),
+            max_anchors_per_req: DEFAULT_MAX_ANCHORS_PER_REQ,
             stats: PrefixKvPolicyStats::default(),
+            anchor_entries: BTreeSet::new(),
         }
+    }
+
+    pub fn with_anchor_tokens(mut self, anchor_token_ids: Vec<i32>) -> Self {
+        self.set_anchor_tokens(anchor_token_ids);
+        self
+    }
+
+    pub fn set_anchor_tokens(&mut self, mut anchor_token_ids: Vec<i32>) {
+        anchor_token_ids.retain(|&id| id >= 0);
+        anchor_token_ids.sort_unstable();
+        anchor_token_ids.dedup();
+        self.anchor_token_ids = anchor_token_ids;
+    }
+
+    #[inline]
+    pub fn anchors_enabled(&self) -> bool {
+        self.enabled && !self.anchor_token_ids.is_empty()
+    }
+
+    #[inline]
+    pub fn is_anchor_token(&self, token_id: i32) -> bool {
+        self.anchors_enabled() && should_anchor_token(token_id, &self.anchor_token_ids)
+    }
+
+    /// Arm a decode-time anchor snapshot when `tok_id` is an anchor token that has been
+    /// appended to `hist` (so `target_hist_len == hist.len()`) and will be forwarded into
+    /// GPU GDN/SWA state on the next decode step.
+    pub fn arm_decode_anchor(
+        &self,
+        has_vision: bool,
+        tok_id: i32,
+        target_hist_len: usize,
+        state: &mut PrefixKvReqState,
+    ) -> bool {
+        if !self.is_anchor_token(tok_id) || has_vision || target_hist_len == 0 {
+            return false;
+        }
+        if matches!(state.max_snap_len, Some(cap) if target_hist_len > cap) {
+            return false;
+        }
+        if state.anchor_snapped.contains(&target_hist_len)
+            || state.anchor_snapped.len() >= self.max_anchors_per_req
+        {
+            return false;
+        }
+        state.pending_anchor = Some((tok_id, target_hist_len));
+        true
+    }
+
+    /// Capture a decode-time Prefix-KV anchor snapshot of `slot` at arbitrary token length `pos`
+    /// (off the 64-token prefill boundary!). Caller guarantees the GPU slot currently holds the
+    /// exact GDN/SWA recurrent state and KV pages for `tokens[..pos]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_anchor_now<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        has_vision: bool,
+        lora_key: u64,
+        tokens: &[i32],
+        pos: usize,
+        state: &mut PrefixKvReqState,
+    ) -> Option<i32> {
+        if !self.anchors_enabled() || has_vision || pos == 0 || pos > tokens.len() {
+            return None;
+        }
+        if lora_key != 0 && !backend.pkv_lora_keyed() {
+            return None;
+        }
+        if matches!(state.max_snap_len, Some(cap) if pos > cap) {
+            return None;
+        }
+        if state.anchor_snapped.contains(&pos)
+            || state.anchor_snapped.len() >= self.max_anchors_per_req
+        {
+            return None;
+        }
+        let rc = backend.pkv_insert(slot, &tokens[..pos], pos, lora_key);
+        if rc >= 0 {
+            state.anchor_snapped.insert(pos);
+            self.anchor_entries.insert(rc);
+            self.stats.anchor_inserts += 1;
+            Some(rc)
+        } else {
+            self.stats.anchor_insert_fail += 1;
+            None
+        }
+    }
+
+    /// Snapshot any armed decode-time anchor whose token was just forwarded into `slot`.
+    /// Must run immediately after the decode forward pass completes while `slot` holds
+    /// the exact state for `hist[..hist.len()]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_pending_anchor<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        has_vision: bool,
+        lora_key: u64,
+        hist: &[i32],
+        state: &mut PrefixKvReqState,
+    ) -> Option<i32> {
+        let Some((_tok_id, target_len)) = state.pending_anchor.take() else {
+            return None;
+        };
+        if hist.len() != target_len {
+            return None;
+        }
+        self.snapshot_anchor_now(backend, slot, has_vision, lora_key, hist, target_len, state)
     }
 
     /// Highest page-aligned snapshot boundary valid for a prompt of length `prompt_len`
@@ -164,7 +377,8 @@ impl PrefixKvPolicy {
     }
 
     /// Attempt lookup + restore for a request at its current `prefill_pos`.
-    /// Returns restored prefix length (0 on miss).
+    /// Returns restored prefix length (0 on miss). Supports both 64-token boundary snapshots
+    /// and arbitrary-offset decode-time anchor snapshots.
     #[allow(clippy::too_many_arguments)]
     pub fn try_restore<B: PrefixKvOps + ?Sized>(
         &mut self,
@@ -176,7 +390,8 @@ impl PrefixKvPolicy {
         hist: &mut Vec<i32>,
         state: &mut PrefixKvReqState,
     ) -> usize {
-        if !self.enabled || prompt_ids.len() <= PKV_PAGE {
+        let min_prompt_len = if self.anchors_enabled() { 2 } else { PKV_PAGE + 1 };
+        if !self.enabled || prompt_ids.len() < min_prompt_len {
             return 0;
         }
         if lora_key != 0 && !backend.pkv_lora_keyed() {
@@ -201,6 +416,10 @@ impl PrefixKvPolicy {
         state.snaps.retain(|&s| s > p);
         self.stats.hits += 1;
         self.stats.hit_tokens += p as u64;
+        if (p % PKV_PAGE) != 0 || self.anchor_entries.contains(&ent) {
+            self.stats.anchor_hits += 1;
+            self.stats.anchor_hit_tokens += p as u64;
+        }
         p
     }
 
@@ -223,22 +442,27 @@ impl PrefixKvPolicy {
         state.snaps.clear();
         state.wait_leader = None;
         state.cached_tokens = 0;
+        state.pending_anchor = None;
+        state.anchor_snapped.clear();
 
         if !self.enabled || has_vision || (lora_key != 0 && !backend.pkv_lora_keyed()) {
             return (0, None);
         }
         let n = prompt_ids.len();
-        if n <= self.min_tokens {
+        if n <= self.min_tokens && !self.anchors_enabled() {
             return (0, None);
         }
         let own = Self::max_snap_boundary(n, state.max_snap_len);
-        if own >= self.min_tokens {
+        if n > self.min_tokens && own >= self.min_tokens {
             state.snaps.insert(own);
         }
 
         let restored = self.try_restore(backend, slot, lora_key, prompt_ids, prefill_pos, hist, state);
         if restored > 0 {
             return (restored, None);
+        }
+        if n <= self.min_tokens {
+            return (0, None);
         }
 
         // In-flight dedupe: follow a leader with identical lora_key still before the shared page boundary,
@@ -356,6 +580,7 @@ impl PrefixKvPolicy {
             }
             let rc = backend.pkv_insert(slot, &prompt_ids[..prefill_pos], prefill_pos, lora_key);
             if rc >= 0 {
+                self.anchor_entries.remove(&rc);
                 self.stats.inserts += 1;
             } else {
                 self.stats.insert_fail += 1;
@@ -402,6 +627,18 @@ impl PrefixKvPolicy {
         );
         obj.insert("policy_inserts".into(), json!(self.stats.inserts));
         obj.insert("policy_insert_fail".into(), json!(self.stats.insert_fail));
+        obj.insert("policy_anchor_inserts".into(), json!(self.stats.anchor_inserts));
+        obj.insert(
+            "policy_anchor_insert_fail".into(),
+            json!(self.stats.anchor_insert_fail),
+        );
+        obj.insert("policy_anchor_hits".into(), json!(self.stats.anchor_hits));
+        obj.insert(
+            "policy_anchor_hit_tokens".into(),
+            json!(self.stats.anchor_hit_tokens),
+        );
+        obj.insert("anchors_enabled".into(), json!(self.anchors_enabled()));
+        obj.insert("anchor_token_ids".into(), json!(self.anchor_token_ids));
         obj.insert("min_tokens".into(), json!(self.min_tokens));
         Value::Object(obj)
     }
@@ -422,12 +659,18 @@ mod tests {
             true
         }
         fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
+            let mut best: Option<(usize, i32)> = None;
             for (idx, (lk, toks, p)) in self.stored.iter().enumerate() {
-                if *lk == lora_key && *p <= max_p && ids.len() >= *p && ids[..*p] == toks[..*p] {
-                    return Some((*p, idx as i32));
+                if *lk == lora_key
+                    && *p <= max_p
+                    && ids.len() >= *p
+                    && ids[..*p] == toks[..*p]
+                    && best.map(|(bp, _)| *p > bp).unwrap_or(true)
+                {
+                    best = Some((*p, idx as i32));
                 }
             }
-            None
+            best
         }
         fn pkv_restore(&mut self, entry_id: i32, _slot: usize) -> i32 {
             self.stored
@@ -808,5 +1051,235 @@ mod tests {
         assert_eq!(check(&mut pkv, &mut backend, None, Some(128)), Some((10, 128)));
         assert_eq!(check(&mut pkv, &mut backend, None, Some(127)), None);
         assert_eq!(check(&mut pkv, &mut backend, None, Some(0)), None);
+    }
+
+    #[test]
+    fn pkv_anchor_resolution_autodetects_vocab_and_honors_env_override() {
+        let qwen_encode = |s: &str| -> Vec<i32> {
+            match s {
+                "<tool_call>" => vec![151_657],
+                "</tool_call>" => vec![151_658],
+                "</think>" => vec![151_668],
+                "<|im_end|>" => vec![151_645],
+                "<custom_anchor>" => vec![200_001],
+                _ => vec![27, 42, 99], // multi-token -> must NOT be accepted as single-token anchor
+            }
+        };
+
+        // 1. Default auto-detection resolves all 4 single-token GGUF markers sorted & deduplicated
+        let auto = resolve_anchor_token_ids(None, qwen_encode);
+        assert_eq!(auto, vec![151_645, 151_657, 151_658, 151_668]);
+        assert!(should_anchor_token(151_657, &auto));
+        assert!(should_anchor_token(151_668, &auto));
+        assert!(!should_anchor_token(999, &auto));
+        assert!(!should_anchor_token(-1, &auto));
+
+        // 2. Partial vocab (e.g. model without <tool_call> as single token) skips multi-token entries
+        let partial = resolve_anchor_token_ids(None, |s| match s {
+            "</think>" => vec![151_668],
+            "<|im_end|>" => vec![151_645],
+            _ => vec![1, 2],
+        });
+        assert_eq!(partial, vec![151_645, 151_668]);
+
+        // 3. Explicit AWZEAL_PREFIX_ANCHOR_TOKENS override supports numeric IDs, strings, mixed CSV, dedup
+        let overridden = resolve_anchor_token_ids(
+            Some("151657, </think>, <custom_anchor>, 151657, multi_tok_ignored, -5"),
+            qwen_encode,
+        );
+        assert_eq!(overridden, vec![151_657, 151_668, 200_001]);
+
+        // 4. Explicit disable tokens return empty
+        for off in ["", "0", "off", "OFF", "none", "false", "disabled"] {
+            assert!(
+                resolve_anchor_token_ids(Some(off), qwen_encode).is_empty(),
+                "override '{off}' must disable anchor snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn pkv_decode_anchor_snapshots_mid_block_and_hits_on_agent_rewrite() {
+        const TOK_THINK_END: i32 = 151_668;
+        const TOK_TOOL_CALL: i32 = 151_657;
+        const TOK_IM_END: i32 = 151_645;
+
+        let mut pkv = PrefixKvPolicy::new(true, 128)
+            .with_anchor_tokens(vec![TOK_TOOL_CALL, TOK_THINK_END, TOK_IM_END]);
+        let mut backend = DummyPkv { stored: Vec::new() };
+
+        // Turn 1: 70-token prompt (< min_tokens=128) + decode 3 tokens ending in </think> at pos 73,
+        // then 55 tokens + <tool_call> at pos 131 (both OFF the 64-token prefill boundary!).
+        let prompt_t1: Vec<i32> = (100..170).collect();
+        let (mut pos1, mut hist1, mut st1) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit1, _) = pkv.admit(
+            &mut backend,
+            1,
+            0,
+            false,
+            0,
+            &prompt_t1,
+            &mut pos1,
+            &mut hist1,
+            &mut st1,
+            &[],
+        );
+        assert_eq!(hit1, 0);
+        hist1 = prompt_t1.clone();
+
+        // Decode tokens 70, 71, 72 where token 72 is </think> -> arm at len 73
+        hist1.push(500);
+        assert!(!pkv.arm_decode_anchor(false, 500, hist1.len(), &mut st1));
+        hist1.push(501);
+        assert!(!pkv.arm_decode_anchor(false, 501, hist1.len(), &mut st1));
+        hist1.push(TOK_THINK_END);
+        assert_eq!(hist1.len(), 73);
+        assert!(pkv.arm_decode_anchor(false, TOK_THINK_END, hist1.len(), &mut st1));
+        assert!(st1.has_pending_anchor());
+
+        // Next decode step forwards TOK_THINK_END into slot 0 -> flush snapshots exact len 73!
+        let snap73 = pkv.flush_pending_anchor(&mut backend, 0, false, 0, &hist1, &mut st1);
+        assert!(snap73.is_some());
+        assert!(!st1.has_pending_anchor());
+        assert_eq!(pkv.stats.anchor_inserts, 1);
+
+        // Continue decoding to pos 131 where token 130 is <tool_call>
+        for i in 73..130 {
+            hist1.push(1000 + i as i32);
+        }
+        hist1.push(TOK_TOOL_CALL);
+        assert_eq!(hist1.len(), 131);
+        assert!(pkv.arm_decode_anchor(false, TOK_TOOL_CALL, hist1.len(), &mut st1));
+        let snap131 = pkv.flush_pending_anchor(&mut backend, 0, false, 0, &hist1, &mut st1);
+        assert!(snap131.is_some());
+        assert_eq!(pkv.stats.anchor_inserts, 2);
+
+        // Turn 2a: agent keeps prompt + thinking up to </think> (len 73) and rewrites post-think answer
+        let mut prompt_t2a = hist1[..73].to_vec();
+        prompt_t2a.extend(9000..9020);
+        let (mut pos2a, mut hist2a, mut st2a) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit2a, _) = pkv.admit(
+            &mut backend,
+            2,
+            1,
+            false,
+            0,
+            &prompt_t2a,
+            &mut pos2a,
+            &mut hist2a,
+            &mut st2a,
+            &[],
+        );
+        assert_eq!(hit2a, 73);
+        assert_eq!(pos2a, 73);
+        assert_eq!(st2a.cached_tokens, 73);
+        assert_eq!(hist2a, hist1[..73]);
+        assert_eq!(pkv.stats.anchor_hits, 1);
+        assert_eq!(pkv.stats.anchor_hit_tokens, 73);
+
+        // Turn 2b: agent keeps up to <tool_call> (len 131) and rewrites tool-call JSON body
+        let mut prompt_t2b = hist1[..131].to_vec();
+        prompt_t2b.extend(8000..8025);
+        let (mut pos2b, mut hist2b, mut st2b) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit2b, _) = pkv.admit(
+            &mut backend,
+            3,
+            1,
+            false,
+            0,
+            &prompt_t2b,
+            &mut pos2b,
+            &mut hist2b,
+            &mut st2b,
+            &[],
+        );
+        assert_eq!(hit2b, 131);
+        assert_eq!(pos2b, 131);
+        assert_eq!(pkv.stats.anchor_hits, 2);
+        assert_eq!(pkv.stats.anchor_hit_tokens, 73 + 131);
+
+        let stats = pkv.stats_json(&backend);
+        assert_eq!(stats["anchors_enabled"], json!(true));
+        assert_eq!(stats["policy_anchor_inserts"], json!(2));
+        assert_eq!(stats["policy_anchor_hits"], json!(2));
+    }
+
+    #[test]
+    fn pkv_decode_anchors_preserve_64tok_boundaries_and_pick_deepest_match() {
+        const TOK_TOOL_CALL: i32 = 151_657;
+        let mut pkv = PrefixKvPolicy::new(true, 128).with_anchor_tokens(vec![TOK_TOOL_CALL]);
+        let mut backend = DummyPkv { stored: Vec::new() };
+
+        // Prompt of 150 tokens -> 64-tok boundary snapshot at 128
+        let prompt: Vec<i32> = (0..150).collect();
+        let (mut pos, mut hist, mut st) = (0, Vec::new(), PrefixKvReqState::default());
+        let _ = pkv.admit(&mut backend, 1, 0, false, 0, &prompt, &mut pos, &mut hist, &mut st, &[]);
+        assert_eq!(pkv.clamp(&st, 0, 150), 128);
+        pkv.after_chunk(&mut backend, 0, 0, &prompt, 128, &mut st);
+        assert_eq!(pkv.stats.inserts, 1);
+
+        // Decode 7 tokens, emitting <tool_call> at pos 157 (mid-block!)
+        hist = prompt.clone();
+        hist.extend(200..206);
+        hist.push(TOK_TOOL_CALL);
+        assert_eq!(hist.len(), 157);
+        assert!(pkv.arm_decode_anchor(false, TOK_TOOL_CALL, hist.len(), &mut st));
+        assert!(pkv.flush_pending_anchor(&mut backend, 0, false, 0, &hist, &mut st).is_some());
+
+        // Request diverging at pos 135 (after 128 boundary, before 157 anchor) -> hits boundary 128!
+        let mut q_boundary = prompt[..135].to_vec();
+        q_boundary.extend(5000..5020);
+        let (mut p_b, mut h_b, mut st_b) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_b, _) = pkv.admit(&mut backend, 2, 1, false, 0, &q_boundary, &mut p_b, &mut h_b, &mut st_b, &[]);
+        assert_eq!(hit_b, 128);
+        assert_eq!(pkv.stats.anchor_hits, 0);
+
+        // Request matching through <tool_call> (pos 157) -> hits deeper anchor 157 (NOT 128)!
+        let mut q_anchor = hist.clone();
+        q_anchor.extend(6000..6015);
+        let (mut p_a, mut h_a, mut st_a) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_a, _) = pkv.admit(&mut backend, 3, 1, false, 0, &q_anchor, &mut p_a, &mut h_a, &mut st_a, &[]);
+        assert_eq!(hit_a, 157);
+        assert_eq!(pkv.stats.anchor_hits, 1);
+    }
+
+    #[test]
+    fn pkv_decode_anchors_enforce_lora_recall_vision_and_budget_guards() {
+        const TOK_THINK_END: i32 = 151_668;
+        let mut pkv = PrefixKvPolicy::new(true, 128).with_anchor_tokens(vec![TOK_THINK_END]);
+        pkv.max_anchors_per_req = 2;
+        let mut backend = DummyPkv { stored: Vec::new() };
+
+        let mut toks: Vec<i32> = (0..80).collect();
+        toks[72] = TOK_THINK_END;
+
+        // 1. Ephemeral recall cap (max_snap_len = 64) blocks decode anchor at pos 73
+        let mut st_rec = PrefixKvReqState {
+            max_snap_len: Some(64),
+            ..PrefixKvReqState::default()
+        };
+        assert!(!pkv.arm_decode_anchor(false, TOK_THINK_END, 73, &mut st_rec));
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, false, 0, &toks, 73, &mut st_rec).is_none());
+
+        // 2. Vision request never snapshots decode anchors
+        let mut st_vis = PrefixKvReqState::default();
+        assert!(!pkv.arm_decode_anchor(true, TOK_THINK_END, 73, &mut st_vis));
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, true, 0, &toks, 73, &mut st_vis).is_none());
+
+        // 3. LoRA-keyed isolation for decode anchors
+        let k_lora = compute_lora_key(&[(0, 1.0)]);
+        let mut st_lora = PrefixKvReqState::default();
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, false, k_lora, &toks, 73, &mut st_lora).is_some());
+        // Duplicate pos 73 is deduplicated cleanly
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, false, k_lora, &toks, 73, &mut st_lora).is_none());
+        // Second distinct pos 75 succeeds; third pos 78 hits max_anchors_per_req=2 cap
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, false, k_lora, &toks, 75, &mut st_lora).is_some());
+        assert!(pkv.snapshot_anchor_now(&mut backend, 0, false, k_lora, &toks, 78, &mut st_lora).is_none());
+
+        // Base request (lora_key = 0) must NOT hit LoRA anchor; matching LoRA request hits 75!
+        let (mut p0, mut h0, mut s0) = (0, Vec::new(), PrefixKvReqState::default());
+        assert_eq!(pkv.admit(&mut backend, 10, 1, false, 0, &toks, &mut p0, &mut h0, &mut s0, &[]).0, 0);
+        let (mut p1, mut h1, mut s1) = (0, Vec::new(), PrefixKvReqState::default());
+        assert_eq!(pkv.admit(&mut backend, 11, 1, false, k_lora, &toks, &mut p1, &mut h1, &mut s1, &[]).0, 75);
     }
 }
