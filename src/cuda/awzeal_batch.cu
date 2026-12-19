@@ -1457,9 +1457,9 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
                     m->yarn, m->y_fs, m->y_ext, m->y_attn, m->y_corr0, m->y_corr1, m->y_mscale,
                     m->llama4_beta, (uint32_t)m->llama4_orig_ctx
                 );
-                k_gqa_attn_chunk_f16<<<dim3(H, T, 1u), D, 0, gm->stream>>>(
-                    gm->d_big, kc_f16, vc_f16, gm->d_o,
-                    H, HK, D, QS, QW, OW, pos, m->dense
+                gpu_launch_gqa_attn_f16_prefill(
+                    gm->stream, gm->d_big, kc_f16, vc_f16, gm->d_o,
+                    H, HK, D, QS, QW, OW, pos, T, m->dense
                 );
             } else {
                 size_t lq_off = (size_t)L->slot * (size_t)m->ctx * (size_t)(HK * (D >> 2));

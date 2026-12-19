@@ -2350,8 +2350,9 @@ float *bz_eval(const i32 *ids, i64 n, i64 pos, i64 want_logits) {
         if (ids[i] < 0 || (i64)ids[i] >= M.n_vocab) return 0;
     }
     g_eval_err = 0;
-    for (i64 i = 0; i < n; i += BZ_TMAX) {
-        i64 T = n - i < BZ_TMAX ? n - i : BZ_TMAX;
+    const i64 step = (g_gpu_hooks.gpu_forward && !g_has_nonresident) ? BZ_GPU_TMAX : BZ_TMAX;
+    for (i64 i = 0; i < n; i += step) {
+        i64 T = n - i < step ? n - i : step;
         forward_chunk(ids + i, T, pos + i, want_logits && i + T == n);
         if (g_eval_err) return 0;
     }
@@ -2359,7 +2360,7 @@ float *bz_eval(const i32 *ids, i64 n, i64 pos, i64 want_logits) {
 }
 
 i64 bz_eval_batch_argmax(const i32 *ids, i64 n, i64 pos, i32 *out_ids) {
-    if (!g_init_ok || !ids || !out_ids || n <= 0 || n > BZ_TMAX || pos < 0 || pos > g_ctx - n) return -1;
+    if (!g_init_ok || !ids || !out_ids || n <= 0 || n > BZ_GPU_TMAX || n > M.n_vocab || pos < 0 || pos > g_ctx - n) return -1;
     if (!g_gpu_hooks.gpu_forward || g_has_nonresident) return -2;
     const i64 E = M.n_embd;
     g_eval_err = 0;
@@ -2397,8 +2398,8 @@ i64 bz_eval_subset(const i32 *ids, i64 n, i64 pos,
     }
     g_eval_err = 0;
     if (g_gpu_hooks.gpu_forward && !g_has_nonresident) {
-        for (i64 i = 0; i < n; i += BZ_TMAX) {
-            i64 T = n - i < BZ_TMAX ? n - i : BZ_TMAX;
+        for (i64 i = 0; i < n; i += BZ_GPU_TMAX) {
+            i64 T = n - i < BZ_GPU_TMAX ? n - i : BZ_GPU_TMAX;
             int is_last = (i + T == n);
             for (i64 t = 0; t < T; t++) {
                 embed(ids[i + t], b_x + t * M.n_embd);
@@ -3260,11 +3261,12 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     }
     g_logits = (float *)ar_alloc(4ull * (u64)M.n_vocab);
     const i64 TM = BZ_TMAX;
+    const i64 TM_X = (BZ_GPU_TMAX > BZ_TMAX) ? BZ_GPU_TMAX : BZ_TMAX;
     i64 big = QW > M.conv_ch ? QW : M.conv_ch;
     i64 wide = F > M.v_dim ? F : M.v_dim;
     if (wide < H * D) wide = H * D;
     if (wide < E) wide = E;
-    b_x = (float *)ar_alloc(4ull * (u64)(TM * E));
+    b_x = (float *)ar_alloc(4ull * (u64)(TM_X * E));
     b_xn = (float *)ar_alloc(4ull * (u64)(TM * E));
     b_h = (float *)ar_alloc(4ull * (u64)(wide > 16384 ? wide : 16384));
     b_big = (float *)ar_alloc(4ull * (u64)(TM * big));

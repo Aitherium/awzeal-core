@@ -801,6 +801,36 @@ def test_mistral3_cpu_and_cuda_parity(tmp_path: Path, linear_type: int) -> None:
         gpu_base2 = np.ctypeslib.as_array(gpu_base2_ptr, shape=(256,)).copy()
         assert np.allclose(gpu_base2, gpu_base, atol=1e-5), "Deactivating LoRA must restore base logits"
 
+        # Large-chunk T=65 (> BZ_TMAX=32) multi-tile FlashAttention-2 + TensorCore LoRA parity
+        long_prompt = [1] + [((i * 19 + 7) % 240) + 5 for i in range(64)]
+        c_long = (ctypes.c_int32 * len(long_prompt))(*long_prompt)
+        lib.bz_reset()
+        gpu_long_ptr = lib.bz_eval(c_long, len(long_prompt), 0, 1)
+        assert gpu_long_ptr
+        gpu_long = np.ctypeslib.as_array(gpu_long_ptr, shape=(256,)).copy()
+        ref_long = _ref_forward(
+            deq, long_prompt, 0,
+            n_layer=2, n_head=4, n_head_kv=2, head_dim=128,
+            orig_ctx=16, llama4_beta=0.1,
+        )
+        sim_long = _cos_sim(gpu_long, ref_long)
+        assert sim_long > 0.998, f"GPU T=65 FlashAttn2 base cos_sim={sim_long:.6f} (type={linear_type})"
+        assert int(np.argmax(gpu_long)) == int(np.argmax(ref_long))
+
+        assert clib.awzeal_cuda_lora_set_scale(0, ctypes.c_float(1.0)) == 0
+        lib.bz_reset()
+        gpu_long_lora_ptr = lib.bz_eval(c_long, len(long_prompt), 0, 1)
+        assert gpu_long_lora_ptr
+        gpu_long_lora = np.ctypeslib.as_array(gpu_long_lora_ptr, shape=(256,)).copy()
+        ref_long_lora = _ref_forward(
+            deq, long_prompt, 0,
+            n_layer=2, n_head=4, n_head_kv=2, head_dim=128,
+            orig_ctx=16, llama4_beta=0.1, lora_deltas=lora_deltas,
+        )
+        sim_long_lora = _cos_sim(gpu_long_lora, ref_long_lora)
+        assert sim_long_lora > 0.998, f"GPU T=65 FlashAttn2 + TensorCore LoRA cos_sim={sim_long_lora:.6f} (type={linear_type})"
+        assert int(np.argmax(gpu_long_lora)) == int(np.argmax(ref_long_lora))
+
         clib.awzeal_cuda_lora_clear()
         lib.bz_set_gpu_hooks(None)
 

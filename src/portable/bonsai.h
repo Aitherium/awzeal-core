@@ -17,7 +17,8 @@
 #define BONSAI_H
 #include <stdint.h>
 
-#define BZ_TMAX 32               /* tokens per batched forward pass (prefill chunk) */
+#define BZ_TMAX 32               /* tokens per CPU batched forward pass (stack buffers) */
+#define BZ_GPU_TMAX 256          /* tokens per GPU-resident prefill chunk (matches AWZEAL_PREFILL_TMAX) */
 
 int64_t bz_init(const uint8_t *model, uint64_t size, uint8_t *arena, uint64_t arena_size, int64_t ctx);
 void    bz_set_gpu_only_kv(int on);                       /* skip CPU FP16 KV alloc when GPU-resident TurboQuant KV is used */

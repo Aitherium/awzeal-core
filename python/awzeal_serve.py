@@ -3405,7 +3405,7 @@ class AwzealBonsaiEngine:
         probe_id = (ctypes.c_int32 * 1)(0)
         probe_x = (ctypes.c_float * 8192)()
         E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
-        x_prefill = (ctypes.c_float * (128 * E))()
+        x_prefill = (ctypes.c_float * (256 * E))()
         x_batch = (ctypes.c_float * (8 * E))()
         ids_batch = (ctypes.c_int32 * 8)()
         slots_u32 = (ctypes.c_uint32 * 8)()
@@ -3560,7 +3560,7 @@ class AwzealBonsaiEngine:
         probe_id = (ctypes.c_int32 * 1)(0)
         probe_x = (ctypes.c_float * 8192)()
         E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
-        x_prefill = (ctypes.c_float * (128 * E))()
+        x_prefill = (ctypes.c_float * (256 * E))()
         x_one = (ctypes.c_float * E)()
         id_one = (ctypes.c_int32 * 1)()
         slot_one = (ctypes.c_uint32 * 1)(src_slot)
@@ -3643,7 +3643,7 @@ class AwzealBonsaiEngine:
         in_use_slots: set[int] = set()
         active: list[dict[str, Any]] = []
         paused_prefill: list[dict[str, Any]] = []
-        x_prefill = (ctypes.c_float * (128 * E))()
+        x_prefill = (ctypes.c_float * (256 * E))()
         x_batch = (ctypes.c_float * (8 * E))()
         ids_batch = (ctypes.c_int32 * 8)()
         slots_u32 = (ctypes.c_uint32 * 8)()
@@ -4033,7 +4033,7 @@ class AwzealBonsaiEngine:
                         _evict_req(req, abort_reason, now_chk, commit_cache=False)
                         slot = -1
                         break
-                    # Preempt background prefill between 128-token chunks if an interactive request arrives!
+                    # Preempt background prefill between 256-token chunks if an interactive request arrives!
                     if preempt_on and not req.get("is_interactive") and _has_pending_interactive():
                         req["prefill_pos"] = pos
                         paused_prefill.append(req)
@@ -4042,7 +4042,7 @@ class AwzealBonsaiEngine:
                         bg_paused_cnt = len(paused_prefill) + sum(1 for r in active if not r.get("is_interactive"))
                         _notify_preempt(paused_bg=bg_paused_cnt, prefill_preempt=True)
                         break
-                    cn = min(128, n_p - pos)
+                    cn = min(256, n_p - pos)
                     last_cn = cn
                     want = 1 if (pos + cn == n_p) else 0
                     if pembds is not None:
@@ -4784,7 +4784,7 @@ class AwzealBonsaiEngine:
             logits = None
             pos = 0
             while pos < n_prompt:
-                chunk_n = min(32, n_prompt - pos)
+                chunk_n = min(256, n_prompt - pos)
                 want = 1 if (pos + chunk_n == n_prompt) else 0
                 logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
                 pos += chunk_n
