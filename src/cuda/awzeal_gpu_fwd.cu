@@ -779,13 +779,13 @@ __global__ void k_gqa_attn_f16(
     o_buf[(size_t)h * D + i] = out_v;
 }
 
-/* ── Pre-Hadamard GPU LoRA Kernels (unrotated activation space) ─────────── */
+/* ── Pre-Hadamard GPU LoRA Kernels (unrotated activation space, FP16 weights) ── */
 
 #define BZ_GPU_LORA_MAX_RANK 256u
 
 typedef struct {
-    float *d_a;   /* [rank, in_dim] FP32 */
-    float *d_b;   /* [out_dim, rank] FP32 */
+    __half *d_a;   /* [rank, in_dim] FP16 (2x less VRAM & 2x decode bandwidth vs FP32) */
+    __half *d_b;   /* [out_dim, rank] FP16 */
     int in_dim, out_dim, rank;
 } GpuLoraMat;
 
@@ -798,18 +798,32 @@ typedef struct {
 } GpuLoraAdapter;
 
 __global__ void k_bz_lora_a(
-    const float * __restrict__ A,   /* [rank, in_dim] */
-    const float * __restrict__ X,   /* [T, in_dim] */
-    float * __restrict__ H,         /* [T, rank] */
+    const __half * __restrict__ A,  /* [rank, in_dim] FP16 */
+    const float * __restrict__ X,   /* [T, in_dim] FP32 */
+    float * __restrict__ H,         /* [T, rank] FP32 */
     float eff_scale, uint32_t in_dim, uint32_t rank
 ) {
     const uint32_t r = blockIdx.x;
     const uint32_t t = blockIdx.y;
     if (r >= rank) return;
-    const float *ar = A + (size_t)r * in_dim;
+    const __half *ar = A + (size_t)r * in_dim;
     const float *xt = X + (size_t)t * in_dim;
     float acc = 0.0f;
-    for (uint32_t k = threadIdx.x; k < in_dim; k += blockDim.x) acc = fmaf(ar[k], xt[k], acc);
+    if ((in_dim & 1u) == 0u && (((uintptr_t)ar & 3u) == 0u) && (((uintptr_t)xt & 7u) == 0u)) {
+        const __half2 *ar2 = (const __half2 *)ar;
+        const float2 *xt2 = (const float2 *)xt;
+        const uint32_t half_dim = in_dim >> 1;
+        for (uint32_t k = threadIdx.x; k < half_dim; k += blockDim.x) {
+            float2 av = __half22float2(ar2[k]);
+            float2 xv = xt2[k];
+            acc = fmaf(av.x, xv.x, acc);
+            acc = fmaf(av.y, xv.y, acc);
+        }
+    } else {
+        for (uint32_t k = threadIdx.x; k < in_dim; k += blockDim.x) {
+            acc = fmaf(__half2float(ar[k]), xt[k], acc);
+        }
+    }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
     __shared__ float sw[8];
     uint32_t lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
@@ -823,18 +837,32 @@ __global__ void k_bz_lora_a(
 }
 
 __global__ void k_bz_lora_b(
-    const float * __restrict__ B,   /* [out_dim, rank] */
-    const float * __restrict__ H,   /* [T, rank] */
-    float * __restrict__ Y,         /* [T, out_dim] */
+    const __half * __restrict__ B,  /* [out_dim, rank] FP16 */
+    const float * __restrict__ H,   /* [T, rank] FP32 */
+    float * __restrict__ Y,         /* [T, out_dim] FP32 */
     uint32_t out_dim, uint32_t rank
 ) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t = blockIdx.y;
     if (i >= out_dim) return;
-    const float *br = B + (size_t)i * rank;
+    const __half *br = B + (size_t)i * rank;
     const float *ht = H + (size_t)t * rank;
     float acc = 0.0f;
-    for (uint32_t r = 0u; r < rank; r++) acc = fmaf(br[r], ht[r], acc);
+    if ((rank & 1u) == 0u && (((uintptr_t)br & 3u) == 0u) && (((uintptr_t)ht & 7u) == 0u)) {
+        const __half2 *br2 = (const __half2 *)br;
+        const float2 *ht2 = (const float2 *)ht;
+        const uint32_t half_r = rank >> 1;
+        for (uint32_t r = 0u; r < half_r; r++) {
+            float2 bv = __half22float2(br2[r]);
+            float2 hv = ht2[r];
+            acc = fmaf(bv.x, hv.x, acc);
+            acc = fmaf(bv.y, hv.y, acc);
+        }
+    } else {
+        for (uint32_t r = 0u; r < rank; r++) {
+            acc = fmaf(__half2float(br[r]), ht[r], acc);
+        }
+    }
     Y[(size_t)t * out_dim + i] += acc;
 }
 
@@ -1033,6 +1061,31 @@ extern "C" int awzeal_cuda_lora_register(int adapter_id, float alpha, int rank) 
     return 0;
 }
 
+extern "C" int awzeal_cuda_lora_set_tensor_f16(
+    int adapter_id, int layer, int target,
+    const uint16_t *a_f16, const uint16_t *b_f16, int in_dim, int out_dim, int rank
+) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_gpu_model->lora[adapter_id].registered) return -2;
+    if (layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return -3;
+    if (!a_f16 || !b_f16 || in_dim <= 0 || out_dim <= 0 || rank <= 0 || (uint32_t)rank > BZ_GPU_LORA_MAX_RANK) return -4;
+    GpuModelCtx *gm = g_gpu_model;
+    GpuLoraMat *m = &gm->lora[adapter_id].mat[layer][target];
+    if (m->d_a) { cudaFree(m->d_a); m->d_a = NULL; }
+    if (m->d_b) { cudaFree(m->d_b); m->d_b = NULL; }
+    size_t ba = (size_t)rank * (size_t)in_dim * sizeof(__half);
+    size_t bb = (size_t)out_dim * (size_t)rank * sizeof(__half);
+    if (cudaMalloc(&m->d_a, ba) != cudaSuccess) return -5;
+    if (cudaMalloc(&m->d_b, bb) != cudaSuccess) { cudaFree(m->d_a); m->d_a = NULL; return -6; }
+    if (cudaMemcpy(m->d_a, a_f16, ba, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(m->d_b, b_f16, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(m->d_a); cudaFree(m->d_b); m->d_a = NULL; m->d_b = NULL;
+        return -7;
+    }
+    m->in_dim = in_dim; m->out_dim = out_dim; m->rank = rank;
+    return 0;
+}
+
 extern "C" int awzeal_cuda_lora_set_tensor(
     int adapter_id, int layer, int target,
     const float *a, const float *b, int in_dim, int out_dim, int rank
@@ -1041,27 +1094,53 @@ extern "C" int awzeal_cuda_lora_set_tensor(
     if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_gpu_model->lora[adapter_id].registered) return -2;
     if (layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return -3;
     if (!a || !b || in_dim <= 0 || out_dim <= 0 || rank <= 0 || (uint32_t)rank > BZ_GPU_LORA_MAX_RANK) return -4;
-    GpuModelCtx *gm = g_gpu_model;
-    GpuLoraMat *m = &gm->lora[adapter_id].mat[layer][target];
-    if (m->d_a) { cudaFree(m->d_a); m->d_a = NULL; }
-    if (m->d_b) { cudaFree(m->d_b); m->d_b = NULL; }
-    size_t ba = (size_t)rank * (size_t)in_dim * sizeof(float);
-    size_t bb = (size_t)out_dim * (size_t)rank * sizeof(float);
-    if (cudaMalloc(&m->d_a, ba) != cudaSuccess) return -5;
-    if (cudaMalloc(&m->d_b, bb) != cudaSuccess) { cudaFree(m->d_a); m->d_a = NULL; return -6; }
-    if (cudaMemcpy(m->d_a, a, ba, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(m->d_b, b, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(m->d_a); cudaFree(m->d_b); m->d_a = NULL; m->d_b = NULL;
-        return -7;
+    size_t na = (size_t)rank * (size_t)in_dim;
+    size_t nb = (size_t)out_dim * (size_t)rank;
+    __half *ha = (__half *)malloc(na * sizeof(__half));
+    __half *hb = (__half *)malloc(nb * sizeof(__half));
+    if (!ha || !hb) {
+        free(ha); free(hb);
+        return -5;
     }
-    m->in_dim = in_dim; m->out_dim = out_dim; m->rank = rank;
-    return 0;
+    for (size_t i = 0; i < na; i++) ha[i] = __float2half(a[i]);
+    for (size_t i = 0; i < nb; i++) hb[i] = __float2half(b[i]);
+    int rc = awzeal_cuda_lora_set_tensor_f16(
+        adapter_id, layer, target,
+        (const uint16_t *)ha, (const uint16_t *)hb,
+        in_dim, out_dim, rank
+    );
+    free(ha);
+    free(hb);
+    return rc;
+}
+
+extern "C" uint64_t awzeal_cuda_lora_vram_bytes(int adapter_id) {
+    if (!g_gpu_model || !g_gpu_model->ready) return 0u;
+    const GpuModelCtx *gm = g_gpu_model;
+    uint64_t total = 0u;
+    int start = (adapter_id < 0) ? 0 : adapter_id;
+    int end = (adapter_id < 0) ? BZ_LORA_MAX_ADAPTERS : (adapter_id + 1);
+    if (start < 0 || end > BZ_LORA_MAX_ADAPTERS) return 0u;
+    for (int aid = start; aid < end; aid++) {
+        if (!gm->lora[aid].registered) continue;
+        for (int l = 0; l < 64; l++) {
+            for (int tg = 0; tg < BZ_LORA_N_TARGETS; tg++) {
+                const GpuLoraMat *m = &gm->lora[aid].mat[l][tg];
+                if (m->d_a && m->d_b && m->rank > 0 && m->in_dim > 0 && m->out_dim > 0) {
+                    total += ((uint64_t)m->rank * (uint64_t)m->in_dim +
+                              (uint64_t)m->out_dim * (uint64_t)m->rank) * (uint64_t)sizeof(__half);
+                }
+            }
+        }
+    }
+    return total;
 }
 
 extern "C" int awzeal_cuda_lora_set_scale(int adapter_id, float scale) {
     if (!g_gpu_model || !g_gpu_model->ready) return -1;
     if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_gpu_model->lora[adapter_id].registered) return -2;
     GpuModelCtx *gm = g_gpu_model;
+    if (gm->lora[adapter_id].scale == scale) return 0;
     cudaStreamSynchronize(gm->stream);
     gm->lora[adapter_id].scale = scale;
     int any = 0;

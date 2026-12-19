@@ -2351,10 +2351,32 @@ class AwzealBonsaiEngine:
             self.lib.bz_tokenize.restype = ctypes.c_int64
         self.lib.bonsai_set_gpu_hooks.argtypes = [ctypes.c_void_p]
         self.lib.bonsai_set_gpu_hooks.restype = None
+        if hasattr(self.lib, "bz_lora_register"):
+            self.lib.bz_lora_register.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_int]
+            self.lib.bz_lora_register.restype = ctypes.c_int
+        if hasattr(self.lib, "bz_lora_set_tensor"):
+            self.lib.bz_lora_set_tensor.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            self.lib.bz_lora_set_tensor.restype = ctypes.c_int
+        if hasattr(self.lib, "bz_lora_set_scale"):
+            self.lib.bz_lora_set_scale.argtypes = [ctypes.c_int, ctypes.c_float]
+            self.lib.bz_lora_set_scale.restype = ctypes.c_int
+        if hasattr(self.lib, "bz_lora_clear_all"):
+            self.lib.bz_lora_clear_all.argtypes = []
+            self.lib.bz_lora_clear_all.restype = None
         self._special_ids: dict[str, int] = {}
         self._slot_cache_lock = threading.Lock()
         self._slot_cached_ids: dict[int, list[int]] = {}
+        self._slot_cached_lora: dict[int, tuple[tuple[int, float], ...]] = {}
         self._slot_last_reused: dict[int, int] = {}
+        self._lora_adapters: list[dict[str, Any]] = []
+        self._lora_keepalive: list[Any] = []
+        self._lora_default_scales: dict[int, float] = {}
+        self._lora_active_scales: dict[int, float] = {}
+        self._is_mistral3: bool = False
         self._turn_replay_cache = _AssistantTurnReplayCache(max_entries=128)
         self.interactive_preempt: bool = True
         self._on_bg_preempt = None
@@ -2427,7 +2449,11 @@ class AwzealBonsaiEngine:
         self.load_ms = round((time.monotonic() - t0) * 1000, 1)
         self.vocab_size = int(self.lib.bz_stat(3))
         self.arena_used_mb = round(self.lib.bz_stat(2) / (1024 * 1024), 1)
-        for tok_s in (b"<|im_end|>", b"<|endoftext|>"):
+        _inst_id = int(self.lib.bz_token_id(b"[INST]"))
+        _im_start_id = int(self.lib.bz_token_id(b"<|im_start|>"))
+        self._is_mistral3 = (_inst_id >= 0 and _im_start_id < 0)
+        eos_candidates = (b"<|im_end|>", b"<|endoftext|>", b"</s>") if self._is_mistral3 else (b"<|im_end|>", b"<|endoftext|>")
+        for tok_s in eos_candidates:
             tid = int(self.lib.bz_token_id(tok_s))
             if tid >= 0:
                 self._eos_ids.add(tid)
@@ -2562,6 +2588,32 @@ class AwzealBonsaiEngine:
                     ctypes.c_uint32, ctypes.c_int
                 ]
                 self._cuda_lib.awzeal_cuda_slot_fork_slice.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_register"):
+                self._cuda_lib.awzeal_cuda_lora_register.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_int]
+                self._cuda_lib.awzeal_cuda_lora_register.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_set_tensor"):
+                self._cuda_lib.awzeal_cuda_lora_set_tensor.argtypes = [
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ]
+                self._cuda_lib.awzeal_cuda_lora_set_tensor.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_set_tensor_f16"):
+                self._cuda_lib.awzeal_cuda_lora_set_tensor_f16.argtypes = [
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ]
+                self._cuda_lib.awzeal_cuda_lora_set_tensor_f16.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"):
+                self._cuda_lib.awzeal_cuda_lora_set_scale.argtypes = [ctypes.c_int, ctypes.c_float]
+                self._cuda_lib.awzeal_cuda_lora_set_scale.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_clear"):
+                self._cuda_lib.awzeal_cuda_lora_clear.argtypes = []
+                self._cuda_lib.awzeal_cuda_lora_clear.restype = None
+            if hasattr(self._cuda_lib, "awzeal_cuda_lora_vram_bytes"):
+                self._cuda_lib.awzeal_cuda_lora_vram_bytes.argtypes = [ctypes.c_int]
+                self._cuda_lib.awzeal_cuda_lora_vram_bytes.restype = ctypes.c_uint64
             ns = int(self._cuda_lib.awzeal_cuda_num_slots())
             if ns >= 1:
                 self.num_slots = ns
@@ -2569,6 +2621,237 @@ class AwzealBonsaiEngine:
                 self._mux_sessions: dict[int, dict[str, Any]] = {}
                 self._start_batch_scheduler()
                 self._batch_ready = True
+
+    def attach_lora(self, spec: str) -> dict[str, Any]:
+        """Attach a pre-Hadamard LoRA adapter GGUF into the next free slot (0..7).
+
+        `spec` may be either `/path/to/adapter.gguf` or `alias=/path/to/adapter.gguf`.
+        Default scale is 0.0 (bit-identical base model until activated per request or via POST /lora-adapters).
+        """
+        import numpy as np
+        from awzeal_lora_gguf import load_lora_gguf
+
+        raw_spec = str(spec or "").strip()
+        if not raw_spec:
+            raise ValueError("empty --lora spec")
+        explicit_alias: str | None = None
+        if "=" in raw_spec and not os.path.exists(raw_spec):
+            left, right = raw_spec.split("=", 1)
+            if left.strip() and right.strip():
+                explicit_alias = left.strip()
+                path_str = right.strip()
+            else:
+                path_str = raw_spec
+        else:
+            path_str = raw_spec
+        p = Path(path_str)
+        if not p.is_file():
+            raise FileNotFoundError(f"LoRA adapter GGUF not found: {p}")
+
+        ad = load_lora_gguf(p)
+        with self._lock:
+            aid = len(self._lora_adapters)
+            if aid >= 8:
+                raise ValueError("Maximum 8 pre-Hadamard LoRA adapters reached (BZ_LORA_MAX_ADAPTERS=8)")
+            use_cuda = bool(self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_register"))
+            use_cuda_f16 = bool(use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_tensor_f16"))
+            use_cpu = hasattr(self.lib, "bz_lora_register")
+            if not use_cuda and not use_cpu:
+                raise RuntimeError("Neither CUDA nor CPU library exports pre-Hadamard LoRA symbols")
+
+            if use_cuda:
+                rc = int(self._cuda_lib.awzeal_cuda_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
+                if rc != 0:
+                    raise RuntimeError(f"awzeal_cuda_lora_register(aid={aid}) failed rc={rc}")
+            if use_cpu:
+                rc = int(self.lib.bz_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
+                if rc != 0:
+                    raise RuntimeError(f"bz_lora_register(aid={aid}) failed rc={rc}")
+
+            keep_arrays: list[Any] = []
+            for pair in ad.pairs:
+                if use_cuda_f16:
+                    a_h = np.ascontiguousarray(pair.lora_a, dtype=np.float16)
+                    b_h = np.ascontiguousarray(pair.lora_b, dtype=np.float16)
+                    rc = int(self._cuda_lib.awzeal_cuda_lora_set_tensor_f16(
+                        aid, int(pair.layer), int(pair.target_id),
+                        a_h.ctypes.data, b_h.ctypes.data,
+                        int(pair.in_dim), int(pair.out_dim), int(pair.rank),
+                    ))
+                    if rc != 0:
+                        raise RuntimeError(f"awzeal_cuda_lora_set_tensor_f16 failed rc={rc} at L{pair.layer}.{pair.target_name}")
+                elif use_cuda:
+                    a_f = np.ascontiguousarray(pair.lora_a, dtype=np.float32)
+                    b_f = np.ascontiguousarray(pair.lora_b, dtype=np.float32)
+                    rc = int(self._cuda_lib.awzeal_cuda_lora_set_tensor(
+                        aid, int(pair.layer), int(pair.target_id),
+                        a_f.ctypes.data, b_f.ctypes.data,
+                        int(pair.in_dim), int(pair.out_dim), int(pair.rank),
+                    ))
+                    if rc != 0:
+                        raise RuntimeError(f"awzeal_cuda_lora_set_tensor failed rc={rc} at L{pair.layer}.{pair.target_name}")
+                if use_cpu and not use_cuda:
+                    a_f = np.ascontiguousarray(pair.lora_a, dtype=np.float32)
+                    b_f = np.ascontiguousarray(pair.lora_b, dtype=np.float32)
+                    rc = int(self.lib.bz_lora_set_tensor(
+                        aid, int(pair.layer), int(pair.target_id),
+                        a_f.ctypes.data, b_f.ctypes.data,
+                        int(pair.in_dim), int(pair.out_dim), int(pair.rank),
+                    ))
+                    if rc != 0:
+                        raise RuntimeError(f"bz_lora_set_tensor failed rc={rc} at L{pair.layer}.{pair.target_name}")
+                    keep_arrays.append((a_f, b_f))
+
+            vram_bytes = 0
+            if use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_vram_bytes"):
+                vram_bytes = int(self._cuda_lib.awzeal_cuda_lora_vram_bytes(aid))
+            else:
+                vram_bytes = sum((int(pr.lora_a.size) + int(pr.lora_b.size)) * 2 for pr in ad.pairs)
+
+            stem = p.stem.lower()
+            alias = explicit_alias or stem
+            entry = {
+                "id": aid,
+                "name": alias,
+                "alias": alias,
+                "stem": stem,
+                "path": str(p.resolve()),
+                "architecture": ad.architecture,
+                "alpha": float(ad.alpha),
+                "rank": int(ad.rank),
+                "n_tensors": len(ad.pairs) * 2,
+                "vram_bytes": vram_bytes,
+                "scale": 0.0,
+                "default_scale": 0.0,
+            }
+            self._lora_adapters.append(entry)
+            if keep_arrays:
+                self._lora_keepalive.append(keep_arrays)
+            self._lora_default_scales[aid] = 0.0
+            self._lora_active_scales[aid] = 0.0
+            return dict(entry)
+
+    def list_lora_adapters(self) -> list[dict[str, Any]]:
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for ad in self._lora_adapters:
+                row = dict(ad)
+                aid = int(ad["id"])
+                row["default_scale"] = float(self._lora_default_scales.get(aid, 0.0))
+                row["scale"] = float(self._lora_active_scales.get(aid, 0.0))
+                out.append(row)
+            return out
+
+    def _match_lora_id(self, target: Any) -> int | None:
+        if isinstance(target, int) and not isinstance(target, bool):
+            return target if 0 <= target < len(self._lora_adapters) else None
+        s = str(target or "").strip()
+        if not s:
+            return None
+        if s.isdigit():
+            tid = int(s)
+            return tid if 0 <= tid < len(self._lora_adapters) else None
+        low = s.lower()
+        norm = low.replace("_", "-")
+        for ad in self._lora_adapters:
+            cands = {
+                str(ad.get("alias", "")).lower(),
+                str(ad.get("alias", "")).lower().replace("_", "-"),
+                str(ad.get("name", "")).lower(),
+                str(ad.get("name", "")).lower().replace("_", "-"),
+                str(ad.get("stem", "")).lower(),
+                str(ad.get("stem", "")).lower().replace("_", "-"),
+                Path(str(ad.get("path", ""))).name.lower(),
+            }
+            if low in cands or norm in cands:
+                return int(ad["id"])
+        return None
+
+    def set_default_lora_scales(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(updates, list):
+            raise ValueError("body must be a JSON array of {\"id\": int|str, \"scale\": float}")
+        parsed: list[tuple[int, float]] = []
+        for item in updates:
+            if not isinstance(item, dict):
+                raise ValueError("each lora update entry must be an object")
+            target = item.get("id")
+            if target is None:
+                target = item.get("name") or item.get("alias") or item.get("path")
+            aid = self._match_lora_id(target)
+            if aid is None:
+                raise ValueError(f"unknown LoRA adapter: {target!r}")
+            scale = float(item.get("scale", 0.0))
+            if not math.isfinite(scale):
+                raise ValueError(f"invalid scale {scale!r} for adapter {aid}")
+            parsed.append((aid, scale))
+        with self._lock:
+            for aid, scale in parsed:
+                self._lora_default_scales[aid] = scale
+            key = tuple(sorted((aid, sc) for aid, sc in self._lora_default_scales.items() if sc != 0.0))
+            self._apply_lora_key_locked(key)
+        return self.list_lora_adapters()
+
+    def resolve_request_lora(self, req_model: str, req_lora: Any = None) -> tuple[tuple[int, float], ...]:
+        """Resolve effective `(adapter_id, scale)` tuple for a chat request.
+
+        Priority:
+          1. Explicit `req["lora"]` array/object/string (matches `awzeal-d` / `awzeal_lora_router.py`).
+             Passing `lora: []` forces raw base weights (`()`).
+          2. `req["model"]` matching a loaded LoRA adapter's `alias`/`name`/`stem` -> `(aid, 1.0)`.
+          3. Server default scales (`POST /lora-adapters`, default `()`).
+        """
+        if not self._lora_adapters:
+            return ()
+        if req_lora is not None:
+            resolved: dict[int, float] = {}
+            items = req_lora if isinstance(req_lora, list) else [req_lora]
+            for item in items:
+                if isinstance(item, dict):
+                    target = item.get("id")
+                    if target is None:
+                        target = item.get("name") or item.get("alias") or item.get("path")
+                    aid = self._match_lora_id(target)
+                    if aid is None:
+                        raise ValueError(f"unknown LoRA adapter in request: {target!r}")
+                    sc = float(item.get("scale", 1.0))
+                    if not math.isfinite(sc):
+                        raise ValueError(f"invalid LoRA scale: {sc!r}")
+                    if sc != 0.0:
+                        resolved[aid] = round(sc, 6)
+                    else:
+                        resolved.pop(aid, None)
+                elif isinstance(item, (int, str)) and not isinstance(item, bool):
+                    aid = self._match_lora_id(item)
+                    if aid is None:
+                        raise ValueError(f"unknown LoRA adapter in request: {item!r}")
+                    resolved[aid] = 1.0
+            return tuple(sorted(resolved.items()))
+
+        if req_model:
+            aid = self._match_lora_id(req_model)
+            if aid is not None:
+                return ((aid, 1.0),)
+
+        return tuple(sorted((aid, round(sc, 6)) for aid, sc in self._lora_default_scales.items() if sc != 0.0))
+
+    def _apply_lora_key_locked(self, lora_key: tuple[tuple[int, float], ...]) -> None:
+        if not self._lora_adapters:
+            return
+        wanted = dict(lora_key)
+        for ad in self._lora_adapters:
+            aid = int(ad["id"])
+            target_scale = float(wanted.get(aid, 0.0))
+            if self._lora_active_scales.get(aid, 0.0) == target_scale:
+                continue
+            if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"):
+                rc = int(self._cuda_lib.awzeal_cuda_lora_set_scale(aid, ctypes.c_float(target_scale)))
+                if rc != 0:
+                    raise RuntimeError(f"awzeal_cuda_lora_set_scale(aid={aid}, scale={target_scale}) failed rc={rc}")
+            elif hasattr(self.lib, "bz_lora_set_scale"):
+                rc = int(self.lib.bz_lora_set_scale(aid, ctypes.c_float(target_scale)))
+                if rc != 0:
+                    raise RuntimeError(f"bz_lora_set_scale(aid={aid}, scale={target_scale}) failed rc={rc}")
+            self._lora_active_scales[aid] = target_scale
 
     def attach_mmproj(self, mmproj_path: str) -> None:
         if not self._cuda_lib or not hasattr(self._cuda_lib, "awzeal_mmproj_load"):
@@ -2933,6 +3216,57 @@ class AwzealBonsaiEngine:
                     out_ids.extend(int(arr[i]) for i in range(n))
         return out_ids
 
+    def _build_mistral3_chat_token_ids(
+        self,
+        messages: list[dict[str, Any]],
+    ) -> tuple[list[int], int]:
+        """Build native Mistral 3 / Tekken token IDs (<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST])."""
+        bos_id = self._get_special_id("<s>")
+        eos_id = self._get_special_id("</s>")
+        inst_s = self._get_special_id("[INST]")
+        inst_e = self._get_special_id("[/INST]")
+        sys_s = self._get_special_id("[SYSTEM_PROMPT]")
+        sys_e = self._get_special_id("[/SYSTEM_PROMPT]")
+        ids: list[int] = []
+        if bos_id >= 0:
+            ids.append(bos_id)
+        sys_parts: list[str] = []
+        convo: list[tuple[str, str]] = []
+        for m in messages:
+            role = str(m.get("role") or "user").strip().lower()
+            content = m.get("content")
+            if isinstance(content, list):
+                text = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            else:
+                text = str(content or "")
+            if role == "system":
+                if text:
+                    sys_parts.append(text)
+            else:
+                convo.append((role, text))
+        if sys_parts:
+            sys_txt = "\n\n".join(sys_parts)
+            if sys_s >= 0 and sys_e >= 0:
+                ids.append(sys_s)
+                ids.extend(self._tokenize_raw(sys_txt))
+                ids.append(sys_e)
+            elif convo and convo[0][0] == "user":
+                convo[0] = ("user", f"{sys_txt}\n\n{convo[0][1]}")
+            else:
+                convo.insert(0, ("user", sys_txt))
+        for role, text in convo:
+            if role == "assistant":
+                ids.extend(self._tokenize_raw(text))
+                if eos_id >= 0:
+                    ids.append(eos_id)
+            else:
+                if inst_s >= 0:
+                    ids.append(inst_s)
+                ids.extend(self._tokenize_raw(text))
+                if inst_e >= 0:
+                    ids.append(inst_e)
+        return ids, len(ids)
+
     def _build_chat_token_ids_ex(
         self,
         messages: list[dict[str, Any]],
@@ -2941,8 +3275,10 @@ class AwzealBonsaiEngine:
         tool_choice: Any = None,
         reasoning_effort: str | None = None,
     ) -> tuple[list[int], int]:
-        """Build native Qwen3.5 / Bonsai 2.5 token IDs with fail-closed assistant turn replay."""
+        """Build native Qwen3.5 / Bonsai 2.5 or Mistral 3 token IDs with fail-closed assistant turn replay."""
         with self._lock:
+            if getattr(self, "_is_mistral3", False):
+                return self._build_mistral3_chat_token_ids(messages)
             return _tokenize_chat_with_replay(
                 messages,
                 think=think,
@@ -3478,8 +3814,10 @@ class AwzealBonsaiEngine:
                     ev_toks = req_d.get("eval_tokens")
                     if commit_cache and isinstance(ev_toks, list) and ev_toks:
                         self._slot_cached_ids[sid_i] = ev_toks
+                        self._slot_cached_lora[sid_i] = tuple(req_d.get("lora_key") or ())
                     else:
                         self._slot_cached_ids[sid_i] = []
+                        self._slot_cached_lora.pop(sid_i, None)
                 in_use_slots.discard(sid_i)
             done_ev = req_d.get("done_event")
             if done_ev is not None:
@@ -3580,6 +3918,11 @@ class AwzealBonsaiEngine:
                     paused_prefill.clear()
 
                 now_loop = time.monotonic()
+                batch_lora_key: tuple[tuple[int, float], ...] | None = None
+                if active:
+                    batch_lora_key = tuple(active[0].get("lora_key") or ())
+                elif new_reqs:
+                    batch_lora_key = tuple(new_reqs[0].get("lora_key") or ())
                 remaining_pending: list[dict[str, Any]] = []
                 for req in self._sched_pending:
                     abort_reason = _check_req_abort(req, now_loop)
@@ -3589,12 +3932,19 @@ class AwzealBonsaiEngine:
                     if preempt_on and has_inter_active_or_pending and not req.get("is_interactive"):
                         remaining_pending.append(req)
                         continue
+                    req_lk = tuple(req.get("lora_key") or ())
+                    if self._lora_adapters and batch_lora_key is not None and req_lk != batch_lora_key:
+                        # Isolate distinct LoRA adapter sets at batch boundaries (zero cross-adapter bleed).
+                        remaining_pending.append(req)
+                        continue
                     aslot = req.get("assigned_slot")
                     if aslot is not None:
                         aslot_i = int(aslot)
                         if 0 <= aslot_i < max_b and aslot_i not in in_use_slots:
                             req["slot"] = aslot_i
                             in_use_slots.add(aslot_i)
+                            if batch_lora_key is None:
+                                batch_lora_key = req_lk
                             new_reqs.append(req)
                             continue
                         remaining_pending.append(req)
@@ -3603,10 +3953,16 @@ class AwzealBonsaiEngine:
                         if free_s is not None:
                             req["slot"] = free_s
                             in_use_slots.add(free_s)
+                            if batch_lora_key is None:
+                                batch_lora_key = req_lk
                             new_reqs.append(req)
                             continue
                         remaining_pending.append(req)
                 self._sched_pending = remaining_pending
+
+            if self._lora_adapters and batch_lora_key is not None:
+                with self._lock:
+                    self._apply_lora_key_locked(batch_lora_key)
 
             # 1. Prefill newly admitted or resumed requests (chunked <= 128 tokens, DeltaNet-safe KV reuse + chunk preemption)
             preempted_this_pass = False
@@ -3643,19 +3999,23 @@ class AwzealBonsaiEngine:
                     # 48/64 layers are recurrent DeltaNet SSM; continuation is 100% bit-exact iff
                     # the new prompt strictly extends the exact token sequence already evaluated in `slot`.
                     reuse_len = 0
+                    req_lk = tuple(req.get("lora_key") or ())
                     with self._slot_cache_lock:
                         cached = self._slot_cached_ids.get(slot)
+                        cached_lk = self._slot_cached_lora.get(slot, ())
                         if (
                             pembds is None
                             and rope_delta == 0
                             and pids
                             and cached
+                            and cached_lk == req_lk
                             and n_p > len(cached)
                             and pids[: len(cached)] == cached
                         ):
                             reuse_len = len(cached)
                         # Fail-closed: invalidate cache before mutating GPU KV/SSM state
                         self._slot_cached_ids[slot] = []
+                        self._slot_cached_lora.pop(slot, None)
                         self._slot_last_reused[slot] = reuse_len
 
                     req["cached_tokens"] = reuse_len
@@ -4209,6 +4569,7 @@ class AwzealBonsaiEngine:
         presence_penalty: float = 0.0,
         reasoning_budget: int = 0,
         reasoning_effort: str | None = None,
+        lora_key: tuple[tuple[int, float], ...] = (),
     ):
         has_images = _messages_have_images(messages)
         buf = ctypes.create_string_buffer(256)
@@ -4246,6 +4607,7 @@ class AwzealBonsaiEngine:
                 "rng_seed": rng_seed,
                 "in_think": bool(think),
                 "reasoning_budget": int(reasoning_budget or 0),
+                "lora_key": tuple(lora_key or ()),
             }
             with self._sched_cond:
                 self._sched_pending.append(req_obj)
@@ -4332,6 +4694,7 @@ class AwzealBonsaiEngine:
                 "rng_seed": rng_seed,
                 "in_think": bool(think),
                 "reasoning_budget": int(reasoning_budget or 0),
+                "lora_key": tuple(lora_key or ()),
             }
             with self._sched_cond:
                 self._sched_pending.append(req_obj)
@@ -4366,6 +4729,7 @@ class AwzealBonsaiEngine:
 
         prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
         with self._lock:
+            self._apply_lora_key_locked(tuple(lora_key or ()))
             self.lib.bz_reset()
             if temperature <= 0.0 and self.draft_url and hasattr(self.lib, "bz_eval_batch_argmax"):
                 yield from self._generate_speculative(
@@ -5540,6 +5904,27 @@ def make_handler(
                     }
                     for mid in all_ids
                 ]
+                if hasattr(engine, "list_lora_adapters"):
+                    for lad in engine.list_lora_adapters():
+                        lalias = str(lad.get("alias") or "").strip()
+                        if lalias and lalias not in all_ids:
+                            model_rows.append({
+                                "id": lalias,
+                                "object": "model",
+                                "owned_by": "aitherium-awzeal",
+                                "max_model_len": engine.ctx,
+                                "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
+                                "capabilities": {"vision": bool(engine.mmproj_ready), "audio": _audio_ready, "lora": True},
+                                "meta": {
+                                    "base_model": engine.alias,
+                                    "lora_adapter_id": lad["id"],
+                                    "lora_rank": lad["rank"],
+                                    "lora_alpha": lad["alpha"],
+                                    "lora_vram_bytes": lad.get("vram_bytes", 0),
+                                    "gguf": Path(engine.model_path).name,
+                                    "lora_gguf": Path(str(lad["path"])).name,
+                                },
+                            })
                 _emb = getattr(engine, "_embed_engine", None)
                 if _emb is not None and _emb.ready:
                     est = _emb.status()
@@ -5666,6 +6051,9 @@ def make_handler(
                         },
                     })
                 self._send_json(200, {"object": "list", "data": model_rows})
+            elif path_only == "/lora-adapters":
+                adapters = engine.list_lora_adapters() if hasattr(engine, "list_lora_adapters") else []
+                self._send_json(200, adapters)
             elif self.path.split("?", 1)[0] == "/v1/audio/music/loras":
                 acestep_eng = getattr(engine, "_acestep_engine", None)
                 if acestep_eng is None:
@@ -6006,6 +6394,22 @@ def make_handler(
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 except Exception as exc:
                     _maybe_note_audio_cuda_fault("/v1/audio/phonemes/verify", exc)
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
+            if path_only == "/lora-adapters":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (1 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "lora request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"[]"
+                try:
+                    updates = json.loads(raw.decode("utf-8")) if raw else []
+                    res = engine.set_default_lora_scales(updates)
+                    self._send_json(200, res)
+                except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
 
@@ -6979,6 +7383,14 @@ def make_handler(
             req_id = f"chatcmpl-awzeal-{uuid.uuid4().hex[:10]}"
             created = int(time.time())
             req_model = str(req.get("model") or engine.alias)
+            req_lora = req.get("lora")
+            lora_key: tuple[tuple[int, float], ...] = ()
+            if hasattr(engine, "resolve_request_lora"):
+                try:
+                    lora_key = engine.resolve_request_lora(req_model, req_lora)
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
             priority = parse_request_priority(self.headers, req)
             t_req_start = time.monotonic()
 
@@ -7214,6 +7626,7 @@ def make_handler(
                     presence_penalty=presence_penalty,
                     reasoning_budget=reasoning_budget,
                     reasoning_effort=reasoning_effort,
+                    **({"lora_key": lora_key} if hasattr(engine, "resolve_request_lora") else {}),
                 )
 
                 if stream:
@@ -7685,6 +8098,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--draft-url", default="", help="Draft server URL (e.g. http://127.0.0.1:8098) for lossless speculative decoding")
     ap.add_argument("--draft-k", type=int, default=4, help="Draft lookahead tokens K for speculative decoding")
     ap.add_argument("--cuda-lib", default=None, help="Path to libawzeal_cuda.so to enable Blackwell/Ada CUDA hooks")
+    ap.add_argument("--lora", action="append", default=[], help="Pre-Hadamard LoRA adapter GGUF (repeatable, up to 8): PATH or ALIAS=PATH")
     ap.add_argument("--mmproj", default=None, help="Path to Qwen3-VL mmproj GGUF to enable native CUDA multimodal vision")
     ap.add_argument("--embed-model", default=os.environ.get("AWZEAL_EMBED_MODEL") or None, help="Optional path to aither-omni-embed Q8_0 GGUF for co-resident /v1/embeddings (omitted = Bonsai-2.5-27B untouched)")
     ap.add_argument("--embed-port", type=int, default=int(os.environ.get("AWZEAL_EMBED_PORT") or 0), help="Optional secondary HTTP port (e.g. 8229) for drop-in aither-code-embed-gguf compatibility")
@@ -8096,6 +8510,13 @@ def main() -> int:
         print(f"[awzeal-serve] CUDA ATTACHED gpu_permille={a.gpu_permille}", flush=True)
         if eng._world_model.load_from_dir(eng._cuda_lib, eng._lock):
             print(f"[awzeal-serve] WORLD MODEL LOADED {eng._world_model.status()}", flush=True)
+    for lora_spec in getattr(a, "lora", None) or []:
+        lad = eng.attach_lora(lora_spec)
+        print(
+            f"[awzeal-serve] LORA ATTACHED id={lad['id']} alias={lad['alias']} rank={lad['rank']} "
+            f"alpha={lad['alpha']} tensors={lad['n_tensors']} vram_mib={lad['vram_bytes'] / (1024 * 1024):.1f}",
+            flush=True,
+        )
     if a.mmproj:
         eng.attach_mmproj(a.mmproj)
         print(f"[awzeal-serve] MMPROJ ATTACHED path={a.mmproj} patch={eng.mm_patch} merge={eng.mm_merge} proj_dim={eng.mm_proj_dim}", flush=True)
