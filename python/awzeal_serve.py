@@ -2376,6 +2376,10 @@ class AwzealBonsaiEngine:
         self._lora_keepalive: list[Any] = []
         self._lora_default_scales: dict[int, float] = {}
         self._lora_active_scales: dict[int, float] = {}
+        self._molora_router: dict[str, Any] | None = None
+        self._molora_active: bool = False
+        self._hf_tokenizer: Any = None
+        self._tokenizer_json_path: str | None = None
         self._is_mistral3: bool = False
         self._turn_replay_cache = _AssistantTurnReplayCache(max_entries=128)
         self.interactive_preempt: bool = True
@@ -2614,6 +2618,28 @@ class AwzealBonsaiEngine:
             if hasattr(self._cuda_lib, "awzeal_cuda_lora_vram_bytes"):
                 self._cuda_lib.awzeal_cuda_lora_vram_bytes.argtypes = [ctypes.c_int]
                 self._cuda_lib.awzeal_cuda_lora_vram_bytes.restype = ctypes.c_uint64
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_configure"):
+                self._cuda_lib.awzeal_cuda_molora_configure.argtypes = [
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                ]
+                self._cuda_lib.awzeal_cuda_molora_configure.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_set_layer"):
+                self._cuda_lib.awzeal_cuda_molora_set_layer.argtypes = [
+                    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ]
+                self._cuda_lib.awzeal_cuda_molora_set_layer.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_enable"):
+                self._cuda_lib.awzeal_cuda_molora_enable.argtypes = [ctypes.c_int]
+                self._cuda_lib.awzeal_cuda_molora_enable.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_clear"):
+                self._cuda_lib.awzeal_cuda_molora_clear.argtypes = []
+                self._cuda_lib.awzeal_cuda_molora_clear.restype = None
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_stats"):
+                self._cuda_lib.awzeal_cuda_molora_stats.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+                self._cuda_lib.awzeal_cuda_molora_stats.restype = ctypes.c_int
+            if hasattr(self._cuda_lib, "awzeal_cuda_molora_vram_bytes"):
+                self._cuda_lib.awzeal_cuda_molora_vram_bytes.argtypes = []
+                self._cuda_lib.awzeal_cuda_molora_vram_bytes.restype = ctypes.c_uint64
             ns = int(self._cuda_lib.awzeal_cuda_num_slots())
             if ns >= 1:
                 self.num_slots = ns
@@ -2791,18 +2817,167 @@ class AwzealBonsaiEngine:
             self._apply_lora_key_locked(key)
         return self.list_lora_adapters()
 
+    def attach_tokenizer_json(self, path: str) -> None:
+        """Attach an optional HuggingFace `tokenizer.json` for exact Tekken/BPE pre-tokenization."""
+        from tokenizers import Tokenizer
+
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f"tokenizer.json not found: {p}")
+        self._hf_tokenizer = Tokenizer.from_file(str(p))
+        self._tokenizer_json_path = str(p)
+
+    def attach_molora_router(self, spec: str, *, default_alias: str = "aithercore/auto") -> dict[str, Any]:
+        """Attach a Token-Level MoLoRA per-layer linear router GGUF across loaded LoRA experts."""
+        import numpy as np
+        from awzeal_lora_gguf import load_molora_router_gguf
+
+        raw_spec = str(spec or "").strip()
+        if not raw_spec:
+            raise ValueError("empty --molora-router spec")
+        alias = default_alias
+        path_str = raw_spec
+        if "=" in raw_spec and not Path(raw_spec).is_file():
+            lhs, rhs = raw_spec.split("=", 1)
+            if lhs.strip() and rhs.strip():
+                alias = lhs.strip()
+                path_str = rhs.strip()
+        p = Path(path_str)
+        if not p.is_file():
+            raise FileNotFoundError(f"MoLoRA router GGUF not found: {p}")
+        router = load_molora_router_gguf(p)
+        if router.n_experts > len(self._lora_adapters):
+            raise ValueError(
+                f"MoLoRA router requires {router.n_experts} loaded --lora experts, "
+                f"but only {len(self._lora_adapters)} are attached"
+            )
+        with self._lock:
+            use_cuda = bool(
+                self._cuda_lib is not None
+                and hasattr(self._cuda_lib, "awzeal_cuda_molora_configure")
+                and hasattr(self._cuda_lib, "awzeal_cuda_molora_set_layer")
+            )
+            vram_bytes = 0
+            if use_cuda:
+                rc = int(self._cuda_lib.awzeal_cuda_molora_configure(
+                    int(router.n_experts),
+                    1 if router.has_base_slot else 0,
+                    int(router.top_k),
+                    ctypes.c_float(float(router.temperature)),
+                ))
+                if rc != 0:
+                    raise RuntimeError(f"awzeal_cuda_molora_configure failed rc={rc}")
+                for il, (w_f16, b_f32) in sorted(router.layers.items()):
+                    w_c = np.ascontiguousarray(w_f16, dtype=np.float16)
+                    b_ptr = 0
+                    if b_f32 is not None:
+                        b_c = np.ascontiguousarray(b_f32, dtype=np.float32)
+                        b_ptr = b_c.ctypes.data
+                    rc = int(self._cuda_lib.awzeal_cuda_molora_set_layer(
+                        int(il),
+                        ctypes.c_void_p(w_c.ctypes.data),
+                        ctypes.c_void_p(b_ptr),
+                        int(router.n_rows),
+                        int(router.n_embd),
+                    ))
+                    if rc != 0:
+                        raise RuntimeError(f"awzeal_cuda_molora_set_layer(L{il}) failed rc={rc}")
+                if hasattr(self._cuda_lib, "awzeal_cuda_molora_vram_bytes"):
+                    vram_bytes = int(self._cuda_lib.awzeal_cuda_molora_vram_bytes())
+            if vram_bytes <= 0:
+                vram_bytes = sum(
+                    int(w.size) * 2 + (int(b.size) * 4 if b is not None else 0)
+                    for w, b in router.layers.values()
+                )
+            slot_labels = [
+                str(self._lora_adapters[i].get("alias") or f"expert_{i}")
+                for i in range(router.n_experts)
+            ]
+            if router.has_base_slot:
+                slot_labels.append("base")
+            entry = {
+                "loaded": True,
+                "alias": alias,
+                "path": str(p),
+                "architecture": router.architecture,
+                "n_experts": int(router.n_experts),
+                "has_base_slot": bool(router.has_base_slot),
+                "n_rows": int(router.n_rows),
+                "top_k": int(router.top_k),
+                "temperature": float(router.temperature),
+                "n_embd": int(router.n_embd),
+                "n_layers": len(router.layers),
+                "expert_aliases": slot_labels[: router.n_experts],
+                "slot_labels": slot_labels,
+                "vram_bytes": vram_bytes,
+            }
+            self._molora_router = entry
+            self._molora_active = False
+        return dict(entry)
+
+    def molora_router_status(self, *, reset_stats: bool = False) -> dict[str, Any]:
+        """Return MoLoRA router config plus live GPU hardware per-expert routing counts."""
+        import numpy as np
+
+        with self._lock:
+            if not getattr(self, "_molora_router", None):
+                return {"loaded": False}
+            out = dict(self._molora_router)
+            out["active"] = bool(getattr(self, "_molora_active", False))
+            n_layers = int(out.get("n_layers") or 64)
+            n_rows = int(out.get("n_rows") or 0)
+            labels = list(out.get("slot_labels") or [f"slot_{i}" for i in range(n_rows)])
+            totals = {lbl: 0 for lbl in labels}
+            per_layer: list[dict[str, int]] = []
+            if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_molora_stats"):
+                counts = np.zeros((max(1, n_layers), 9), dtype=np.uint64)
+                rc = int(self._cuda_lib.awzeal_cuda_molora_stats(
+                    ctypes.c_void_p(counts.ctypes.data),
+                    int(n_layers),
+                    1 if reset_stats else 0,
+                ))
+                if rc > 0:
+                    eff_rows = min(rc, len(labels), 9)
+                    for il in range(n_layers):
+                        row_dict: dict[str, int] = {}
+                        for r in range(eff_rows):
+                            c = int(counts[il, r])
+                            lbl = labels[r]
+                            totals[lbl] += c
+                            row_dict[lbl] = c
+                        per_layer.append(row_dict)
+            grand_total = sum(totals.values())
+            out["route_counts"] = totals
+            out["route_total_layer_tokens"] = grand_total
+            out["route_pct"] = {
+                lbl: round((100.0 * cnt / grand_total), 2) if grand_total > 0 else 0.0
+                for lbl, cnt in totals.items()
+            }
+            out["per_layer_counts"] = per_layer
+            return out
+
     def resolve_request_lora(self, req_model: str, req_lora: Any = None) -> tuple[tuple[int, float], ...]:
-        """Resolve effective `(adapter_id, scale)` tuple for a chat request.
+        """Resolve effective `(adapter_id, scale)` tuple for a chat request (sentinel `((-1, 1.0),)` for MoLoRA).
 
         Priority:
           1. Explicit `req["lora"]` array/object/string (matches `awzeal-d` / `awzeal_lora_router.py`).
-             Passing `lora: []` forces raw base weights (`()`).
-          2. `req["model"]` matching a loaded LoRA adapter's `alias`/`name`/`stem` -> `(aid, 1.0)`.
-          3. Server default scales (`POST /lora-adapters`, default `()`).
+             Passing `lora: []` forces raw base weights (`()`). Passing `lora: "auto"` enables MoLoRA.
+          2. `req["model"]` matching loaded MoLoRA router alias (e.g. `aithercore/auto`) -> `((-1, 1.0),)`.
+          3. `req["model"]` matching a loaded LoRA adapter's `alias`/`name`/`stem` -> `(aid, 1.0)`.
+          4. Server default scales (`POST /lora-adapters`, default `()`).
         """
         if not self._lora_adapters:
             return ()
+        molora = getattr(self, "_molora_router", None)
         if req_lora is not None:
+            if isinstance(req_lora, str) and req_lora.strip().lower() in ("auto", "molora"):
+                if molora is None:
+                    raise ValueError("MoLoRA requested but no --molora-router is loaded")
+                return ((-1, 1.0),)
+            if isinstance(req_lora, dict) and str(req_lora.get("mode") or "").strip().lower() in ("auto", "molora"):
+                if molora is None:
+                    raise ValueError("MoLoRA requested but no --molora-router is loaded")
+                return ((-1, 1.0),)
             resolved: dict[int, float] = {}
             items = req_lora if isinstance(req_lora, list) else [req_lora]
             for item in items:
@@ -2828,6 +3003,11 @@ class AwzealBonsaiEngine:
             return tuple(sorted(resolved.items()))
 
         if req_model:
+            if molora is not None:
+                rm = str(req_model).strip().lower()
+                malias = str(molora.get("alias") or "").strip().lower()
+                if rm and (rm == malias or rm == "molora"):
+                    return ((-1, 1.0),)
             aid = self._match_lora_id(req_model)
             if aid is not None:
                 return ((aid, 1.0),)
@@ -2837,6 +3017,35 @@ class AwzealBonsaiEngine:
     def _apply_lora_key_locked(self, lora_key: tuple[tuple[int, float], ...]) -> None:
         if not self._lora_adapters:
             return
+        want_molora = (len(lora_key) == 1 and int(lora_key[0][0]) == -1)
+        if want_molora:
+            for ad in self._lora_adapters:
+                aid = int(ad["id"])
+                if self._lora_active_scales.get(aid, 0.0) != 0.0:
+                    if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"):
+                        rc = int(self._cuda_lib.awzeal_cuda_lora_set_scale(aid, ctypes.c_float(0.0)))
+                        if rc != 0:
+                            raise RuntimeError(f"awzeal_cuda_lora_set_scale(aid={aid}, scale=0.0) failed rc={rc}")
+                    elif hasattr(self.lib, "bz_lora_set_scale"):
+                        rc = int(self.lib.bz_lora_set_scale(aid, ctypes.c_float(0.0)))
+                        if rc != 0:
+                            raise RuntimeError(f"bz_lora_set_scale(aid={aid}, scale=0.0) failed rc={rc}")
+                    self._lora_active_scales[aid] = 0.0
+            if not getattr(self, "_molora_active", False):
+                if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_molora_enable"):
+                    rc = int(self._cuda_lib.awzeal_cuda_molora_enable(1))
+                    if rc != 0:
+                        raise RuntimeError(f"awzeal_cuda_molora_enable(1) failed rc={rc}")
+                self._molora_active = True
+            return
+
+        if getattr(self, "_molora_active", False):
+            if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_molora_enable"):
+                rc = int(self._cuda_lib.awzeal_cuda_molora_enable(0))
+                if rc != 0:
+                    raise RuntimeError(f"awzeal_cuda_molora_enable(0) failed rc={rc}")
+            self._molora_active = False
+
         wanted = dict(lora_key)
         for ad in self._lora_adapters:
             aid = int(ad["id"])
@@ -3188,7 +3397,11 @@ class AwzealBonsaiEngine:
         return tid
 
     def _tokenize_raw(self, text: str) -> list[int]:
-        if not text or not hasattr(self.lib, "bz_tokenize"):
+        if not text:
+            return []
+        if getattr(self, "_hf_tokenizer", None) is not None:
+            return [int(i) for i in self._hf_tokenizer.encode(text, add_special_tokens=False).ids]
+        if not hasattr(self.lib, "bz_tokenize"):
             return []
         raw_bytes = text.encode("utf-8")
         # bz_tokenize truncates at MAX_PROMPT_BYTES (262144); chunk safely at UTF-8 char boundaries
@@ -5925,6 +6138,33 @@ def make_handler(
                                     "lora_gguf": Path(str(lad["path"])).name,
                                 },
                             })
+                _molora = getattr(engine, "_molora_router", None)
+                if _molora is not None:
+                    malias = str(_molora.get("alias") or "").strip()
+                    if malias and malias not in {r["id"] for r in model_rows}:
+                        model_rows.append({
+                            "id": malias,
+                            "object": "model",
+                            "owned_by": "aitherium-awzeal",
+                            "max_model_len": engine.ctx,
+                            "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
+                            "capabilities": {
+                                "vision": bool(engine.mmproj_ready),
+                                "audio": _audio_ready,
+                                "lora": True,
+                                "molora": True,
+                            },
+                            "meta": {
+                                "base_model": engine.alias,
+                                "n_experts": _molora["n_experts"],
+                                "has_base_slot": _molora["has_base_slot"],
+                                "top_k": _molora["top_k"],
+                                "expert_aliases": _molora["expert_aliases"],
+                                "router_vram_bytes": _molora.get("vram_bytes", 0),
+                                "router_gguf": Path(str(_molora["path"])).name,
+                                "gguf": Path(engine.model_path).name,
+                            },
+                        })
                 _emb = getattr(engine, "_embed_engine", None)
                 if _emb is not None and _emb.ready:
                     est = _emb.status()
@@ -6054,6 +6294,11 @@ def make_handler(
             elif path_only == "/lora-adapters":
                 adapters = engine.list_lora_adapters() if hasattr(engine, "list_lora_adapters") else []
                 self._send_json(200, adapters)
+            elif path_only == "/molora-router":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                reset_flag = str((qs.get("reset") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                st = engine.molora_router_status(reset_stats=reset_flag) if hasattr(engine, "molora_router_status") else {"loaded": False}
+                self._send_json(200, st)
             elif self.path.split("?", 1)[0] == "/v1/audio/music/loras":
                 acestep_eng = getattr(engine, "_acestep_engine", None)
                 if acestep_eng is None:
@@ -8099,6 +8344,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--draft-k", type=int, default=4, help="Draft lookahead tokens K for speculative decoding")
     ap.add_argument("--cuda-lib", default=None, help="Path to libawzeal_cuda.so to enable Blackwell/Ada CUDA hooks")
     ap.add_argument("--lora", action="append", default=[], help="Pre-Hadamard LoRA adapter GGUF (repeatable, up to 8): PATH or ALIAS=PATH")
+    ap.add_argument("--molora-router", default=None, help="Token-Level MoLoRA per-layer router GGUF: PATH or ALIAS=PATH (requires --lora experts)")
+    ap.add_argument("--molora-alias", default="aithercore/auto", help="Default OpenAI model alias for --molora-router when ALIAS= is omitted")
+    ap.add_argument("--tokenizer-json", default=None, help="Optional HuggingFace tokenizer.json for exact Tekken/BPE pre-tokenization")
     ap.add_argument("--mmproj", default=None, help="Path to Qwen3-VL mmproj GGUF to enable native CUDA multimodal vision")
     ap.add_argument("--embed-model", default=os.environ.get("AWZEAL_EMBED_MODEL") or None, help="Optional path to aither-omni-embed Q8_0 GGUF for co-resident /v1/embeddings (omitted = Bonsai-2.5-27B untouched)")
     ap.add_argument("--embed-port", type=int, default=int(os.environ.get("AWZEAL_EMBED_PORT") or 0), help="Optional secondary HTTP port (e.g. 8229) for drop-in aither-code-embed-gguf compatibility")
@@ -8517,6 +8765,17 @@ def main() -> int:
             f"alpha={lad['alpha']} tensors={lad['n_tensors']} vram_mib={lad['vram_bytes'] / (1024 * 1024):.1f}",
             flush=True,
         )
+    if getattr(a, "molora_router", None):
+        mr = eng.attach_molora_router(a.molora_router, default_alias=getattr(a, "molora_alias", "aithercore/auto"))
+        print(
+            f"[awzeal-serve] MOLORA ROUTER ATTACHED alias={mr['alias']} experts={mr['expert_aliases']} "
+            f"base_slot={mr['has_base_slot']} top_k={mr['top_k']} layers={mr['n_layers']} "
+            f"vram_mib={mr['vram_bytes'] / (1024 * 1024):.2f}",
+            flush=True,
+        )
+    if getattr(a, "tokenizer_json", None):
+        eng.attach_tokenizer_json(a.tokenizer_json)
+        print(f"[awzeal-serve] HF TOKENIZER ATTACHED path={a.tokenizer_json}", flush=True)
     if a.mmproj:
         eng.attach_mmproj(a.mmproj)
         print(f"[awzeal-serve] MMPROJ ATTACHED path={a.mmproj} patch={eng.mm_patch} merge={eng.mm_merge} proj_dim={eng.mm_proj_dim}", flush=True)
