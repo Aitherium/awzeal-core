@@ -1,0 +1,68 @@
+name: Publish AitherCore Docker Images (GHCR)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "Makefile"
+      - "src/portable/**"
+      - "src/cuda/awzeal_cuda_hooks.cu"
+      - "src/cuda/awzeal_gpu_fwd.cu"
+      - "src/cuda/awzeal_batch.cu"
+      - "src/cuda/awzeal_mmproj.cu"
+      - "src/cuda/awzeal_worldmodel.cu"
+      - "python/awzeal_serve.py"
+      - "python/aithercore_docker_entrypoint.py"
+      - ".github/workflows/docker-aithercore.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-aithercore-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build & Push ghcr.io/aitherium/aithercore (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: cuda
+            tags: |
+              ghcr.io/aitherium/aithercore:latest
+              ghcr.io/aitherium/aithercore:cuda
+              ghcr.io/aitherium/aithercore:cuda-${{ github.sha }}
+          - target: cpu
+            tags: |
+              ghcr.io/aitherium/aithercore:cpu
+              ghcr.io/aitherium/aithercore:cpu-${{ github.sha }}
+    steps:
+      - name: Checkout awzeal-core
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, smoke-test & push ${{ matrix.target }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: true
+          tags: ${{ matrix.tags }}
+          cache-from: type=gha,scope=aithercore-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=aithercore-${{ matrix.target }}
+          provenance: false
