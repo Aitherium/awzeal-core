@@ -26,6 +26,7 @@ Qwen4-35B-A3B `qwen4exp`) and dense `qwen3` models:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import struct
@@ -397,3 +398,217 @@ def write_lora_gguf(
             if tpad:
                 f.write(b"\x00" * tpad)
     return out
+
+
+_MOLORA_ROUTER_TENSOR_RE = re.compile(
+    r"^blk\.(?P<layer>\d+)\.molora_router\.(?P<part>weight|bias)$"
+)
+
+
+@dataclass
+class MoLoraRouterGGUF:
+    path: str
+    architecture: str
+    n_experts: int
+    has_base_slot: bool
+    top_k: int
+    temperature: float
+    n_embd: int
+    expert_aliases: List[str] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    layers: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = field(default_factory=dict)
+
+    @property
+    def n_rows(self) -> int:
+        return int(self.n_experts) + (1 if self.has_base_slot else 0)
+
+
+def _decode_tensor_1d_f32(raw: memoryview, ggml_type: int, ne: Tuple[int, ...]) -> np.ndarray:
+    if len(ne) != 1:
+        raise ValueError(f"Expected 1D tensor, got dims {ne}")
+    n = int(ne[0])
+    if ggml_type == GGML_TYPE_F32:
+        return np.frombuffer(raw[: n * 4], dtype="<f4").reshape(n).copy()
+    if ggml_type == GGML_TYPE_F16:
+        return np.frombuffer(raw[: n * 2], dtype="<f2").reshape(n).astype(np.float32)
+    raise ValueError(f"Unsupported 1D router tensor dtype {ggml_type}")
+
+
+def write_molora_router_gguf(
+    out_path: str | os.PathLike[str],
+    layers: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]],
+    *,
+    n_experts: int,
+    has_base_slot: bool = True,
+    top_k: int = 1,
+    temperature: float = 1.0,
+    architecture: str = "mistral3",
+    expert_aliases: Optional[List[str]] = None,
+    extra_metadata: Optional[Dict[str, str]] = None,
+) -> Path:
+    """Write a Token-Level MoLoRA per-layer linear router GGUF v3 file (~1.6 MiB for 40L x 4 x 5120)."""
+    if n_experts <= 0 or n_experts > 8:
+        raise ValueError(f"n_experts must be in 1..8, got {n_experts}")
+    n_rows = int(n_experts) + (1 if has_base_slot else 0)
+    if top_k <= 0 or top_k > n_rows:
+        raise ValueError(f"top_k must be in 1..{n_rows}, got {top_k}")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not layers:
+        raise ValueError("layers must be non-empty")
+
+    n_embd = 0
+    tensors: List[Tuple[str, Tuple[int, ...], int, bytes]] = []
+    for il in sorted(layers.keys()):
+        w_in, b_in = layers[il]
+        w = np.ascontiguousarray(w_in, dtype="<f2")
+        if w.ndim != 2 or w.shape[0] != n_rows:
+            raise ValueError(f"blk.{il}.molora_router.weight must have shape ({n_rows}, n_embd), got {w.shape}")
+        if n_embd == 0:
+            n_embd = int(w.shape[1])
+        elif int(w.shape[1]) != n_embd:
+            raise ValueError(f"blk.{il}.molora_router.weight n_embd mismatch: {w.shape[1]} != {n_embd}")
+        tensors.append((f"blk.{il}.molora_router.weight", (w.shape[1], w.shape[0]), GGML_TYPE_F16, w.tobytes()))
+        if b_in is not None:
+            b = np.ascontiguousarray(b_in, dtype="<f4").reshape(-1)
+            if b.shape[0] != n_rows:
+                raise ValueError(f"blk.{il}.molora_router.bias must have length {n_rows}, got {b.shape}")
+            tensors.append((f"blk.{il}.molora_router.bias", (b.shape[0],), GGML_TYPE_F32, b.tobytes()))
+
+    aliases = [str(a) for a in (expert_aliases or [f"expert_{i}" for i in range(n_experts)])]
+    kvs: List[Tuple[str, int, Any]] = [
+        ("general.type", GGUF_TYPE_STRING, "molora_router"),
+        ("general.architecture", GGUF_TYPE_STRING, architecture),
+        ("molora.n_experts", GGUF_TYPE_UINT32, int(n_experts)),
+        ("molora.has_base_slot", GGUF_TYPE_UINT32, 1 if has_base_slot else 0),
+        ("molora.top_k", GGUF_TYPE_UINT32, int(top_k)),
+        ("molora.temperature", GGUF_TYPE_FLOAT32, float(temperature)),
+        ("molora.n_embd", GGUF_TYPE_UINT32, int(n_embd)),
+        ("molora.expert_aliases", GGUF_TYPE_STRING, json.dumps(aliases)),
+        ("general.alignment", GGUF_TYPE_UINT32, GGUF_DEFAULT_ALIGNMENT),
+    ]
+    for k, v in sorted((extra_metadata or {}).items()):
+        kvs.append((k, GGUF_TYPE_STRING, str(v)))
+
+    header = bytearray()
+    header += GGUF_MAGIC
+    header += struct.pack("<IQQ", GGUF_VERSION, len(tensors), len(kvs))
+    for k, vt, val in kvs:
+        header += _pack_kv(k, vt, val)
+
+    rel_offset = 0
+    for name, dims, ggml_t, raw in tensors:
+        header += _pack_str(name)
+        header += struct.pack("<I", len(dims))
+        for d in dims:
+            header += struct.pack("<Q", int(d))
+        header += struct.pack("<IQ", ggml_t, rel_offset)
+        rel_offset = _align(rel_offset + len(raw), GGUF_DEFAULT_ALIGNMENT)
+
+    pad_len = _align(len(header), GGUF_DEFAULT_ALIGNMENT) - len(header)
+    header += b"\x00" * pad_len
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("wb") as f:
+        f.write(header)
+        for _name, _dims, _gt, raw in tensors:
+            f.write(raw)
+            tpad = _align(len(raw), GGUF_DEFAULT_ALIGNMENT) - len(raw)
+            if tpad:
+                f.write(b"\x00" * tpad)
+    return out
+
+
+def load_molora_router_gguf(path: str | os.PathLike[str]) -> MoLoraRouterGGUF:
+    """Read and validate a Token-Level MoLoRA router GGUF v3 file."""
+    p = Path(path)
+    data = p.read_bytes()
+    mv = memoryview(data)
+    if len(mv) < 24 or bytes(mv[:4]) != GGUF_MAGIC:
+        raise ValueError(f"{p}: not a GGUF file (bad magic)")
+    version, pos = _read_u32(mv, 4)
+    if version not in (2, 3):
+        raise ValueError(f"{p}: unsupported GGUF version {version}")
+    n_tensors, pos = _read_u64(mv, pos)
+    n_kv, pos = _read_u64(mv, pos)
+
+    meta: Dict[str, Any] = {}
+    for _ in range(n_kv):
+        k, pos = _read_str(mv, pos)
+        vtype, pos = _read_u32(mv, pos)
+        val, pos = _read_meta_value(mv, pos, vtype)
+        meta[k] = val
+
+    gtype = str(meta.get("general.type") or "").strip().lower()
+    if gtype != "molora_router":
+        raise ValueError(f"{p}: expected general.type='molora_router', got {gtype!r}")
+    arch = str(meta.get("general.architecture") or "mistral3").strip()
+    n_experts = int(meta.get("molora.n_experts", 0))
+    has_base_slot = bool(int(meta.get("molora.has_base_slot", 1)))
+    top_k = int(meta.get("molora.top_k", 1))
+    temperature = float(meta.get("molora.temperature", 1.0))
+    n_embd = int(meta.get("molora.n_embd", 0))
+    alignment = int(meta.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+    raw_aliases = meta.get("molora.expert_aliases", "[]")
+    try:
+        aliases = [str(x) for x in json.loads(raw_aliases)] if isinstance(raw_aliases, str) else []
+    except Exception:
+        aliases = []
+
+    tensor_infos: List[Tuple[str, Tuple[int, ...], int, int]] = []
+    for _ in range(n_tensors):
+        name, pos = _read_str(mv, pos)
+        ndims, pos = _read_u32(mv, pos)
+        dims = []
+        for _ in range(ndims):
+            d, pos = _read_u64(mv, pos)
+            dims.append(d)
+        ttype, pos = _read_u32(mv, pos)
+        offset, pos = _read_u64(mv, pos)
+        tensor_infos.append((name, tuple(dims), ttype, offset))
+
+    data_start = _align(pos, alignment)
+    grouped: Dict[int, Dict[str, np.ndarray]] = {}
+    for name, dims, ttype, rel_off in tensor_infos:
+        m = _MOLORA_ROUTER_TENSOR_RE.match(name)
+        if not m:
+            raise ValueError(f"{p}: unrecognized molora_router tensor {name!r}")
+        il = int(m.group("layer"))
+        part = m.group("part")
+        if part == "weight":
+            arr = _decode_tensor_f32(mv[data_start + rel_off :], ttype, dims).astype(np.float16)
+            grouped.setdefault(il, {})["weight"] = np.ascontiguousarray(arr, dtype=np.float16)
+        else:
+            arr = _decode_tensor_1d_f32(mv[data_start + rel_off :], ttype, dims)
+            grouped.setdefault(il, {})["bias"] = np.ascontiguousarray(arr, dtype=np.float32)
+
+    n_rows = n_experts + (1 if has_base_slot else 0)
+    layers: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
+    for il, parts in sorted(grouped.items()):
+        if "weight" not in parts:
+            raise ValueError(f"{p}: missing weight tensor for layer {il}")
+        w = parts["weight"]
+        b = parts.get("bias")
+        if w.shape[0] != n_rows:
+            raise ValueError(f"{p}: layer {il} weight rows {w.shape[0]} != expected {n_rows}")
+        if n_embd == 0:
+            n_embd = int(w.shape[1])
+        elif int(w.shape[1]) != n_embd:
+            raise ValueError(f"{p}: layer {il} n_embd {w.shape[1]} != {n_embd}")
+        if b is not None and b.shape[0] != n_rows:
+            raise ValueError(f"{p}: layer {il} bias len {b.shape[0]} != {n_rows}")
+        layers[il] = (w, b)
+
+    return MoLoraRouterGGUF(
+        path=str(p),
+        architecture=arch,
+        n_experts=n_experts,
+        has_base_slot=has_base_slot,
+        top_k=top_k,
+        temperature=temperature,
+        n_embd=n_embd,
+        expert_aliases=aliases,
+        metadata=meta,
+        layers=layers,
+    )

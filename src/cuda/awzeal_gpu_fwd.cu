@@ -1212,6 +1212,7 @@ __global__ void k_gqa_attn_batch(
 /* ── Pre-Hadamard GPU LoRA Kernels (unrotated activation space, FP16 weights) ── */
 
 #define BZ_GPU_LORA_MAX_RANK 256u
+#define BZ_MOLORA_MAX_ROWS   (BZ_LORA_MAX_ADAPTERS + 1)
 
 typedef struct {
     __half *d_a;   /* [rank, in_dim] FP16 (2x less VRAM & 2x decode bandwidth vs FP32) */
@@ -1226,6 +1227,21 @@ typedef struct {
     float scale;
     GpuLoraMat mat[64][BZ_LORA_N_TARGETS];
 } GpuLoraAdapter;
+
+typedef struct {
+    int enabled;
+    int n_experts;          /* 1..BZ_LORA_MAX_ADAPTERS */
+    int has_base_slot;      /* 0 or 1; row n_experts is implicit identity base (delta = 0) */
+    int top_k;              /* 1..n_rows */
+    float temperature;      /* softmax temperature > 0 */
+    int n_embd;
+    __half *d_w[64];        /* [n_rows, n_embd] FP16 per layer */
+    float  *d_b[64];        /* [n_rows] FP32 optional bias per layer */
+    float  *d_gates;        /* [AWZEAL_PREFILL_TMAX * BZ_LORA_MAX_ADAPTERS] active gates */
+    uint64_t *d_route_counts; /* [64 * BZ_MOLORA_MAX_ROWS] top-1 hardware route telemetry */
+    int capture_xn_enabled;
+    float  *d_capture_xn;   /* [64 * n_embd] FP32 captured last-token pre-attn d_xn */
+} GpuMoLoraRouter;
 
 __global__ void k_bz_lora_a(
     const __half * __restrict__ A,  /* [rank, in_dim] FP16 */
@@ -1275,6 +1291,192 @@ __global__ void k_bz_lora_b(
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t = blockIdx.y;
     if (i >= out_dim) return;
+    const __half *br = B + (size_t)i * rank;
+    const float *ht = H + (size_t)t * rank;
+    float acc = 0.0f;
+    if ((rank & 1u) == 0u && (((uintptr_t)br & 3u) == 0u) && (((uintptr_t)ht & 7u) == 0u)) {
+        const __half2 *br2 = (const __half2 *)br;
+        const float2 *ht2 = (const float2 *)ht;
+        const uint32_t half_r = rank >> 1;
+        for (uint32_t r = 0u; r < half_r; r++) {
+            float2 bv = __half22float2(br2[r]);
+            float2 hv = ht2[r];
+            acc = fmaf(bv.x, hv.x, acc);
+            acc = fmaf(bv.y, hv.y, acc);
+        }
+    } else {
+        for (uint32_t r = 0u; r < rank; r++) {
+            acc = fmaf(__half2float(br[r]), ht[r], acc);
+        }
+    }
+    Y[(size_t)t * out_dim + i] += acc;
+}
+
+__global__ void k_bz_capture_last_xn(
+    const float * __restrict__ X,   /* [T, E] FP32 */
+    float * __restrict__ dst,       /* [64, E] FP32 */
+    uint32_t layer, uint32_t E, uint32_t T
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= E || T == 0u) return;
+    dst[(size_t)layer * E + i] = X[(size_t)(T - 1u) * E + i];
+}
+
+__global__ void k_bz_molora_route(
+    const __half * __restrict__ W,      /* [n_rows, E] FP16 */
+    const float  * __restrict__ b,      /* [n_rows] FP32 (nullable) */
+    const float  * __restrict__ X,      /* [T, E] FP32 */
+    float        * __restrict__ gates,  /* [T, BZ_LORA_MAX_ADAPTERS] FP32 */
+    uint64_t     * __restrict__ counts, /* [64, BZ_MOLORA_MAX_ROWS] */
+    uint32_t E, int n_experts, int has_base, int top_k, float inv_temp, int layer
+) {
+    const uint32_t t = blockIdx.x;
+    const int n_rows = n_experts + (has_base ? 1 : 0);
+    const float *xt = X + (size_t)t * E;
+
+    float acc[BZ_MOLORA_MAX_ROWS];
+    #pragma unroll
+    for (int r = 0; r < BZ_MOLORA_MAX_ROWS; r++) acc[r] = 0.0f;
+    float x_sq = 0.0f;
+
+    for (uint32_t k = threadIdx.x; k < E; k += blockDim.x) {
+        float xv = xt[k];
+        x_sq = fmaf(xv, xv, x_sq);
+        for (int r = 0; r < n_rows; r++) {
+            acc[r] = fmaf(__half2float(W[(size_t)r * E + k]), xv, acc[r]);
+        }
+    }
+
+    __shared__ float s_buf[(BZ_MOLORA_MAX_ROWS + 1) * 8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t nw   = blockDim.x >> 5;
+
+    for (int off = 16; off > 0; off >>= 1) x_sq += __shfl_down_sync(0xFFFFFFFFu, x_sq, off);
+    if (lane == 0u) s_buf[BZ_MOLORA_MAX_ROWS * 8 + wid] = x_sq;
+    for (int r = 0; r < n_rows; r++) {
+        float v = acc[r];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) s_buf[r * 8 + wid] = v;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        float tot_xsq = 0.0f;
+        for (uint32_t w = 0; w < nw; w++) tot_xsq += s_buf[BZ_MOLORA_MAX_ROWS * 8 + w];
+        float *gt = gates + (size_t)t * BZ_LORA_MAX_ADAPTERS;
+        if (tot_xsq <= 1e-20f) {
+            for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) gt[aid] = 0.0f;
+            return;
+        }
+        float logits[BZ_MOLORA_MAX_ROWS];
+        float mx = -1e30f;
+        for (int r = 0; r < n_rows; r++) {
+            float sum = 0.0f;
+            for (uint32_t w = 0; w < nw; w++) sum += s_buf[r * 8 + w];
+            if (b) sum += b[r];
+            float z = sum * inv_temp;
+            logits[r] = z;
+            if (z > mx) mx = z;
+        }
+        float probs[BZ_MOLORA_MAX_ROWS];
+        float zsum = 0.0f;
+        for (int r = 0; r < n_rows; r++) {
+            float e = expf(logits[r] - mx);
+            probs[r] = e;
+            zsum += e;
+        }
+        float inv_zsum = (zsum > 1e-30f) ? (1.0f / zsum) : 0.0f;
+        for (int r = 0; r < n_rows; r++) probs[r] *= inv_zsum;
+
+        int chosen[BZ_MOLORA_MAX_ROWS];
+        for (int r = 0; r < n_rows; r++) chosen[r] = 0;
+        int k_eff = (top_k < 1) ? 1 : (top_k > n_rows ? n_rows : top_k);
+        int top1 = 0;
+        float renorm = 0.0f;
+        for (int ki = 0; ki < k_eff; ki++) {
+            int best_r = -1;
+            float best_p = -1.0f;
+            for (int r = 0; r < n_rows; r++) {
+                if (!chosen[r] && probs[r] > best_p) {
+                    best_p = probs[r];
+                    best_r = r;
+                }
+            }
+            if (best_r >= 0) {
+                chosen[best_r] = 1;
+                if (ki == 0) top1 = best_r;
+                renorm += best_p;
+            }
+        }
+        float inv_renorm = (renorm > 1e-12f) ? (1.0f / renorm) : 0.0f;
+        for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) {
+            if (aid < n_experts && chosen[aid]) {
+                gt[aid] = probs[aid] * inv_renorm;
+            } else {
+                gt[aid] = 0.0f;
+            }
+        }
+        if (counts && layer >= 0 && layer < 64) {
+            atomicAdd((unsigned long long *)&counts[(size_t)layer * BZ_MOLORA_MAX_ROWS + (size_t)top1], 1ULL);
+        }
+    }
+}
+
+__global__ void k_bz_lora_a_gated(
+    const __half * __restrict__ A,     /* [rank, in_dim] FP16 */
+    const float  * __restrict__ X,     /* [T, in_dim] FP32 */
+    float        * __restrict__ H,     /* [T, rank] FP32 */
+    const float  * __restrict__ gates, /* [T, BZ_LORA_MAX_ADAPTERS] FP32 */
+    int adapter_id, float eff_base, uint32_t in_dim, uint32_t rank
+) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (r >= rank) return;
+    const float g = gates[(size_t)t * BZ_LORA_MAX_ADAPTERS + (size_t)adapter_id];
+    if (g == 0.0f) return;
+    const __half *ar = A + (size_t)r * in_dim;
+    const float *xt = X + (size_t)t * in_dim;
+    float acc = 0.0f;
+    if ((in_dim & 1u) == 0u && (((uintptr_t)ar & 3u) == 0u) && (((uintptr_t)xt & 7u) == 0u)) {
+        const __half2 *ar2 = (const __half2 *)ar;
+        const float2 *xt2 = (const float2 *)xt;
+        const uint32_t half_dim = in_dim >> 1;
+        for (uint32_t k = threadIdx.x; k < half_dim; k += blockDim.x) {
+            float2 av = __half22float2(ar2[k]);
+            float2 xv = xt2[k];
+            acc = fmaf(av.x, xv.x, acc);
+            acc = fmaf(av.y, xv.y, acc);
+        }
+    } else {
+        for (uint32_t k = threadIdx.x; k < in_dim; k += blockDim.x) {
+            acc = fmaf(__half2float(ar[k]), xt[k], acc);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ float sw[8];
+    uint32_t lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    if (lane == 0u) sw[wid] = acc;
+    __syncthreads();
+    if (wid == 0u) {
+        float v = (lane < (blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) H[(size_t)t * rank + r] = v * (eff_base * g);
+    }
+}
+
+__global__ void k_bz_lora_b_gated(
+    const __half * __restrict__ B,     /* [out_dim, rank] FP16 */
+    const float  * __restrict__ H,     /* [T, rank] FP32 */
+    float        * __restrict__ Y,     /* [T, out_dim] FP32 */
+    const float  * __restrict__ gates, /* [T, BZ_LORA_MAX_ADAPTERS] FP32 */
+    int adapter_id, uint32_t out_dim, uint32_t rank
+) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (i >= out_dim) return;
+    const float g = gates[(size_t)t * BZ_LORA_MAX_ADAPTERS + (size_t)adapter_id];
+    if (g == 0.0f) return;
     const __half *br = B + (size_t)i * rank;
     const float *ht = H + (size_t)t * rank;
     float acc = 0.0f;
@@ -1417,6 +1619,8 @@ typedef struct {
     __half *d_lora_x_f16; /* [AWZEAL_PREFILL_TMAX * max_k] unrotated FP16 input (T >= 16 TensorCore) */
     __half *d_lora_h_f16; /* [AWZEAL_PREFILL_TMAX * BZ_GPU_LORA_MAX_RANK] FP16 mid (T >= 16 TensorCore) */
     int lora_any_active;
+    /* Token-Level MoLoRA per-layer router (0 overhead when molora.enabled == 0) */
+    GpuMoLoraRouter molora;
 } GpuModelCtx;
 
 static GpuModelCtx *g_gpu_model = NULL;
@@ -1445,11 +1649,52 @@ static size_t wt_bytes(const bz_wt_desc_t *w) {
     return (size_t)w->ne1 * (size_t)(w->ne0 >> 7) * bb;
 }
 
+static void gpu_molora_step(GpuModelCtx *gm, int layer, uint32_t E, uint32_t T) {
+    if (layer < 0 || layer >= 64 || T == 0u) return;
+    if (gm->molora.capture_xn_enabled && gm->molora.d_capture_xn) {
+        k_bz_capture_last_xn<<<(E + 255u) / 256u, 256, 0, gm->stream>>>(
+            gm->d_xn, gm->molora.d_capture_xn, (uint32_t)layer, E, T
+        );
+    }
+    if (!gm->molora.enabled || !gm->molora.d_gates) return;
+    if (gm->molora.d_w[layer] && gm->molora.n_experts > 0 && gm->molora.n_embd == (int)E) {
+        float inv_temp = (gm->molora.temperature > 1e-6f) ? (1.0f / gm->molora.temperature) : 1.0f;
+        k_bz_molora_route<<<T, 256, 0, gm->stream>>>(
+            gm->molora.d_w[layer], gm->molora.d_b[layer], gm->d_xn,
+            gm->molora.d_gates, gm->molora.d_route_counts,
+            E, gm->molora.n_experts, gm->molora.has_base_slot, gm->molora.top_k, inv_temp, layer
+        );
+    } else {
+        cudaMemsetAsync(gm->molora.d_gates, 0, (size_t)T * BZ_LORA_MAX_ADAPTERS * sizeof(float), gm->stream);
+    }
+}
+
 static void gpu_lora_apply(
     GpuModelCtx *gm, int layer, int target,
     const float *d_x, uint32_t in_dim, uint32_t out_dim, uint32_t T, float *d_y
 ) {
-    if (!gm->lora_any_active || !gm->d_lora_tmp || layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return;
+    if ((!gm->lora_any_active && !gm->molora.enabled) || !gm->d_lora_tmp || layer < 0 || layer >= 64 || target < 0 || target >= BZ_LORA_N_TARGETS) return;
+    if (gm->molora.enabled && gm->molora.d_gates) {
+        int n_exp = gm->molora.n_experts;
+        if (n_exp > BZ_LORA_MAX_ADAPTERS) n_exp = BZ_LORA_MAX_ADAPTERS;
+        for (int aid = 0; aid < n_exp; aid++) {
+            const GpuLoraAdapter *ad = &gm->lora[aid];
+            if (!ad->registered) continue;
+            const GpuLoraMat *m = &ad->mat[layer][target];
+            if (!m->d_a || !m->d_b || m->rank <= 0 || (uint32_t)m->rank > BZ_GPU_LORA_MAX_RANK) continue;
+            if ((uint32_t)m->in_dim != in_dim || (uint32_t)m->out_dim != out_dim) continue;
+            float eff_base = ad->alpha / (float)m->rank;
+            dim3 ga((uint32_t)m->rank, T, 1u);
+            k_bz_lora_a_gated<<<ga, 256, 0, gm->stream>>>(
+                m->d_a, d_x, gm->d_lora_tmp, gm->molora.d_gates, aid, eff_base, in_dim, (uint32_t)m->rank
+            );
+            dim3 gb((out_dim + 255u) / 256u, T, 1u);
+            k_bz_lora_b_gated<<<gb, 256, 0, gm->stream>>>(
+                m->d_b, gm->d_lora_tmp, d_y, gm->molora.d_gates, aid, out_dim, (uint32_t)m->rank
+            );
+        }
+        return;
+    }
     const int use_tc = (T >= 16u && gm->cublas && gm->d_lora_x_f16 && gm->d_lora_h_f16);
     int converted_x = 0;
     for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) {
@@ -1636,6 +1881,165 @@ extern "C" void awzeal_cuda_lora_clear(void) {
     gpu_invalidate_decode_graphs(gm);
 }
 
+/* ── Token-Level MoLoRA Router C API ────────────────────────────────────── */
+
+extern "C" void awzeal_cuda_molora_clear(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    for (int l = 0; l < 64; l++) {
+        if (gm->molora.d_w[l]) { cudaFree(gm->molora.d_w[l]); gm->molora.d_w[l] = NULL; }
+        if (gm->molora.d_b[l]) { cudaFree(gm->molora.d_b[l]); gm->molora.d_b[l] = NULL; }
+    }
+    gm->molora.enabled = 0;
+    gm->molora.n_experts = 0;
+    gm->molora.has_base_slot = 0;
+    gm->molora.top_k = 1;
+    gm->molora.temperature = 1.0f;
+    gm->molora.n_embd = 0;
+    if (gm->molora.d_route_counts) {
+        cudaMemset(gm->molora.d_route_counts, 0, 64u * BZ_MOLORA_MAX_ROWS * sizeof(uint64_t));
+    }
+    gpu_invalidate_decode_graphs(gm);
+}
+
+extern "C" int awzeal_cuda_molora_configure(int n_experts, int has_base_slot, int top_k, float temperature) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (n_experts <= 0 || n_experts > BZ_LORA_MAX_ADAPTERS) return -2;
+    int hb = has_base_slot ? 1 : 0;
+    int n_rows = n_experts + hb;
+    if (top_k <= 0 || top_k > n_rows) return -3;
+    if (temperature <= 0.0f) return -4;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    for (int l = 0; l < 64; l++) {
+        if (gm->molora.d_w[l]) { cudaFree(gm->molora.d_w[l]); gm->molora.d_w[l] = NULL; }
+        if (gm->molora.d_b[l]) { cudaFree(gm->molora.d_b[l]); gm->molora.d_b[l] = NULL; }
+    }
+    gm->molora.enabled = 0;
+    gm->molora.n_experts = n_experts;
+    gm->molora.has_base_slot = hb;
+    gm->molora.top_k = top_k;
+    gm->molora.temperature = temperature;
+    gm->molora.n_embd = (int)gm->desc.n_embd;
+    if (gm->molora.d_route_counts) {
+        cudaMemset(gm->molora.d_route_counts, 0, 64u * BZ_MOLORA_MAX_ROWS * sizeof(uint64_t));
+    }
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" int awzeal_cuda_molora_set_layer(
+    int layer, const uint16_t *w_f16, const float *b_f32, int n_rows, int n_embd
+) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    if (layer < 0 || layer >= 64) return -2;
+    int expected_rows = gm->molora.n_experts + gm->molora.has_base_slot;
+    if (expected_rows <= 0 || n_rows != expected_rows || n_embd != (int)gm->desc.n_embd || !w_f16) return -3;
+    cudaStreamSynchronize(gm->stream);
+    if (gm->molora.d_w[layer]) { cudaFree(gm->molora.d_w[layer]); gm->molora.d_w[layer] = NULL; }
+    if (gm->molora.d_b[layer]) { cudaFree(gm->molora.d_b[layer]); gm->molora.d_b[layer] = NULL; }
+    size_t wb = (size_t)n_rows * (size_t)n_embd * sizeof(__half);
+    if (cudaMalloc(&gm->molora.d_w[layer], wb) != cudaSuccess) return -4;
+    if (cudaMemcpy(gm->molora.d_w[layer], w_f16, wb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(gm->molora.d_w[layer]); gm->molora.d_w[layer] = NULL;
+        return -5;
+    }
+    if (b_f32) {
+        size_t bb = (size_t)n_rows * sizeof(float);
+        if (cudaMalloc(&gm->molora.d_b[layer], bb) != cudaSuccess) {
+            cudaFree(gm->molora.d_w[layer]); gm->molora.d_w[layer] = NULL;
+            return -6;
+        }
+        if (cudaMemcpy(gm->molora.d_b[layer], b_f32, bb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(gm->molora.d_w[layer]); gm->molora.d_w[layer] = NULL;
+            cudaFree(gm->molora.d_b[layer]); gm->molora.d_b[layer] = NULL;
+            return -7;
+        }
+    }
+    gm->molora.n_embd = n_embd;
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" int awzeal_cuda_molora_enable(int on) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    int flag = on ? 1 : 0;
+    if (flag && gm->molora.n_experts <= 0) return -2;
+    if (gm->molora.enabled == flag) return 0;
+    cudaStreamSynchronize(gm->stream);
+    gm->molora.enabled = flag;
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" int awzeal_cuda_molora_stats(uint64_t *out_counts, int max_layers, int reset) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    if (!gm->molora.d_route_counts) return -2;
+    cudaStreamSynchronize(gm->stream);
+    int n_layers = (int)gm->desc.n_layer;
+    if (n_layers > 64) n_layers = 64;
+    int copy_layers = (max_layers > 0 && max_layers < n_layers) ? max_layers : n_layers;
+    if (out_counts && copy_layers > 0) {
+        if (cudaMemcpy(
+                out_counts, gm->molora.d_route_counts,
+                (size_t)copy_layers * BZ_MOLORA_MAX_ROWS * sizeof(uint64_t),
+                cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return -3;
+        }
+    }
+    if (reset) {
+        cudaMemset(gm->molora.d_route_counts, 0, 64u * BZ_MOLORA_MAX_ROWS * sizeof(uint64_t));
+    }
+    return gm->molora.n_experts + gm->molora.has_base_slot;
+}
+
+extern "C" uint64_t awzeal_cuda_molora_vram_bytes(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return 0u;
+    const GpuModelCtx *gm = g_gpu_model;
+    int n_rows = gm->molora.n_experts + gm->molora.has_base_slot;
+    if (n_rows <= 0 || gm->molora.n_embd <= 0) return 0u;
+    uint64_t total = 0u;
+    for (int l = 0; l < 64; l++) {
+        if (gm->molora.d_w[l]) total += (uint64_t)n_rows * (uint64_t)gm->molora.n_embd * (uint64_t)sizeof(__half);
+        if (gm->molora.d_b[l]) total += (uint64_t)n_rows * (uint64_t)sizeof(float);
+    }
+    return total;
+}
+
+extern "C" int awzeal_cuda_molora_capture_enable(int on) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    int flag = on ? 1 : 0;
+    if (gm->molora.capture_xn_enabled == flag) return 0;
+    cudaStreamSynchronize(gm->stream);
+    if (flag && !gm->molora.d_capture_xn) {
+        size_t bytes = 64u * (size_t)gm->desc.n_embd * sizeof(float);
+        if (cudaMalloc(&gm->molora.d_capture_xn, bytes) != cudaSuccess) return -2;
+        cudaMemset(gm->molora.d_capture_xn, 0, bytes);
+    }
+    gm->molora.capture_xn_enabled = flag;
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" int awzeal_cuda_molora_read_captured_xn(float *host_out, int max_layers) {
+    if (!g_gpu_model || !g_gpu_model->ready || !host_out) return -1;
+    GpuModelCtx *gm = g_gpu_model;
+    if (!gm->molora.d_capture_xn) return -2;
+    cudaStreamSynchronize(gm->stream);
+    int n_layers = (int)gm->desc.n_layer;
+    if (n_layers > 64) n_layers = 64;
+    int copy_layers = (max_layers > 0 && max_layers < n_layers) ? max_layers : n_layers;
+    if (copy_layers <= 0) return 0;
+    size_t bytes = (size_t)copy_layers * (size_t)gm->desc.n_embd * sizeof(float);
+    if (cudaMemcpy(host_out, gm->molora.d_capture_xn, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
+    return copy_layers;
+}
+
 static const float *gpu_sign_for(const GpuModelCtx *gm, int64_t width) {
     for (int64_t i = 0; i < gm->desc.n_sign; i++) {
         if (gm->desc.sign_w[i] == width) return gm->d_sign[i];
@@ -1784,6 +2188,7 @@ static int gpu_forward_full(
     }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
+        gpu_molora_step(gm, (int)il, E, T);
 
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
@@ -1990,6 +2395,7 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
     }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
+        gpu_molora_step(gm, (int)il, E, 1u);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, 1u, gm->d_big);
@@ -2097,6 +2503,11 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     if (!g_gpu_model) {
         g_gpu_model = (GpuModelCtx *)calloc(1, sizeof(GpuModelCtx));
         if (!g_gpu_model) return -2;
+    } else {
+        gpu_invalidate_decode_graphs(g_gpu_model);
+        g_gpu_model->molora.enabled = 0;
+        g_gpu_model->molora.capture_xn_enabled = 0;
+        g_gpu_model->lora_any_active = 0;
     }
     GpuModelCtx *gm = g_gpu_model;
     gm->desc = *desc;
@@ -2228,6 +2639,10 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     cudaMalloc(&gm->d_lora_tmp,   Tmax * (size_t)BZ_GPU_LORA_MAX_RANK * sizeof(float));
     cudaMalloc(&gm->d_lora_x_f16, Tmax * max_k * sizeof(__half));
     cudaMalloc(&gm->d_lora_h_f16, Tmax * (size_t)BZ_GPU_LORA_MAX_RANK * sizeof(__half));
+    cudaMalloc(&gm->molora.d_gates, Tmax * (size_t)BZ_LORA_MAX_ADAPTERS * sizeof(float));
+    cudaMemset(gm->molora.d_gates, 0, Tmax * (size_t)BZ_LORA_MAX_ADAPTERS * sizeof(float));
+    cudaMalloc(&gm->molora.d_route_counts, 64u * (size_t)BZ_MOLORA_MAX_ROWS * sizeof(uint64_t));
+    cudaMemset(gm->molora.d_route_counts, 0, 64u * (size_t)BZ_MOLORA_MAX_ROWS * sizeof(uint64_t));
     if (cublasCreate(&gm->cublas) == CUBLAS_STATUS_SUCCESS) {
         cublasSetStream(gm->cublas, gm->stream);
     } else {

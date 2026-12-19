@@ -1415,6 +1415,7 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
     }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
+        gpu_molora_step(gm, (int)il, E, T);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, T, gm->d_big);
@@ -1579,6 +1580,7 @@ static int _awzeal_batch_step_enqueue(
     }
     for (int64_t il = 0; il < m->n_layer; il++) {
         const GpuLayer *L = &gm->L[il];
+        gpu_molora_step(gm, (int)il, E, Bp);
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, Bp, gm->d_big);

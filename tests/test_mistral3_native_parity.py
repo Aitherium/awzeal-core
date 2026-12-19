@@ -831,6 +831,118 @@ def test_mistral3_cpu_and_cuda_parity(tmp_path: Path, linear_type: int) -> None:
         assert sim_long_lora > 0.998, f"GPU T=65 FlashAttn2 + TensorCore LoRA cos_sim={sim_long_lora:.6f} (type={linear_type})"
         assert int(np.argmax(gpu_long_lora)) == int(np.argmax(ref_long_lora))
 
+        # 4. Token-Level MoLoRA CUDA parity + capture_xn + top-k blending + hardware telemetry
+        assert clib.awzeal_cuda_lora_set_scale(0, ctypes.c_float(0.0)) == 0
+        assert clib.awzeal_cuda_lora_set_scale(1, ctypes.c_float(0.0)) == 0
+        clib.awzeal_cuda_molora_configure.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        clib.awzeal_cuda_molora_configure.restype = ctypes.c_int
+        clib.awzeal_cuda_molora_set_layer.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        clib.awzeal_cuda_molora_set_layer.restype = ctypes.c_int
+        clib.awzeal_cuda_molora_enable.argtypes = [ctypes.c_int]
+        clib.awzeal_cuda_molora_enable.restype = ctypes.c_int
+        clib.awzeal_cuda_molora_clear.argtypes = []
+        clib.awzeal_cuda_molora_clear.restype = None
+        clib.awzeal_cuda_molora_stats.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        clib.awzeal_cuda_molora_stats.restype = ctypes.c_int
+        clib.awzeal_cuda_molora_vram_bytes.argtypes = []
+        clib.awzeal_cuda_molora_vram_bytes.restype = ctypes.c_uint64
+        clib.awzeal_cuda_molora_capture_enable.argtypes = [ctypes.c_int]
+        clib.awzeal_cuda_molora_capture_enable.restype = ctypes.c_int
+        clib.awzeal_cuda_molora_read_captured_xn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        clib.awzeal_cuda_molora_read_captured_xn.restype = ctypes.c_int
+
+        # 4a. Capture pre-attn d_xn on base forward and verify exact Layer 0 RMSNorm parity
+        assert clib.awzeal_cuda_molora_capture_enable(1) == 0
+        lib.bz_reset()
+        assert lib.bz_eval(c_ids, len(prompt), 0, 1) is not None
+        cap_xn = np.zeros((2, 512), dtype=np.float32)
+        assert clib.awzeal_cuda_molora_read_captured_xn(cap_xn.ctypes.data, 2) == 2
+        ref_xn0 = _ref_rmsnorm(deq["token_embd.weight"][prompt[-1]], deq["blk.0.attn_norm.weight"])
+        assert _cos_sim(cap_xn[0], ref_xn0) > 0.9999, "Captured Layer 0 d_xn must match exact RMSNorm"
+        assert clib.awzeal_cuda_molora_capture_enable(0) == 0
+
+        # 4b. Configure top_k=1 MoLoRA with 2 experts (+delta, -delta) + 1 implicit base slot (row 2)
+        assert clib.awzeal_cuda_molora_configure(2, 1, 1, ctypes.c_float(0.05)) == 0
+        w_zero = np.zeros((3, 512), dtype=np.float16)
+
+        def _set_router_bias(b_vec: list[float]) -> None:
+            b_arr = np.asarray(b_vec, dtype=np.float32)
+            for il in range(2):
+                assert clib.awzeal_cuda_molora_set_layer(
+                    il, w_zero.ctypes.data, b_arr.ctypes.data, 3, 512
+                ) == 0
+
+        _set_router_bias([20.0, 0.0, 0.0])
+        assert int(clib.awzeal_cuda_molora_vram_bytes()) == 2 * (3 * 512 * 2 + 3 * 4)
+        assert clib.awzeal_cuda_molora_enable(1) == 0
+
+        counts = np.zeros((2, 9), dtype=np.uint64)
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+
+        # Route all tokens to Expert 0 (+delta) -> matches ref_lora inside T=17 prefill + T=1 CUDA Graph
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        ml_s0 = np.ctypeslib.as_array(lib.bz_eval(c_last, 1, 17, 1), shape=(256,)).copy()
+        assert _cos_sim(ml_s0, ref_lora) > 0.998
+        assert int(np.argmax(ml_s0)) == int(np.argmax(ref_lora))
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+        assert counts[0, 0] == 18 and counts[0, 1] == 0 and counts[0, 2] == 0
+        assert counts[1, 0] == 18 and counts[1, 1] == 0 and counts[1, 2] == 0
+
+        # Route all tokens to Expert 1 (-delta) -> matches ref_slot1
+        _set_router_bias([0.0, 20.0, 0.0])
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        ml_s1 = np.ctypeslib.as_array(lib.bz_eval(c_last, 1, 17, 1), shape=(256,)).copy()
+        assert _cos_sim(ml_s1, ref_slot1) > 0.998
+        assert int(np.argmax(ml_s1)) == int(np.argmax(ref_slot1))
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+        assert counts[0, 1] == 18 and counts[1, 1] == 18
+
+        # Route all tokens to Implicit Base (slot 2) -> bit-close to gpu_base (0 VRAM delta reads!)
+        _set_router_bias([0.0, 0.0, 20.0])
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        ml_base = np.ctypeslib.as_array(lib.bz_eval(c_last, 1, 17, 1), shape=(256,)).copy()
+        assert np.allclose(ml_base, gpu_base, atol=1e-4), "MoLoRA base slot must reproduce base logits"
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+        assert counts[0, 2] == 18 and counts[1, 2] == 18
+
+        # 4c. top_k=2 symmetric blending: 0.5*(+delta) + 0.5*(-delta) == 0 -> recovers exact base!
+        assert clib.awzeal_cuda_molora_configure(2, 1, 2, ctypes.c_float(1.0)) == 0
+        _set_router_bias([0.0, 0.0, -50.0])
+        assert clib.awzeal_cuda_molora_enable(1) == 0
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        ml_blend = np.ctypeslib.as_array(lib.bz_eval(c_last, 1, 17, 1), shape=(256,)).copy()
+        assert _cos_sim(ml_blend, gpu_base) > 0.9998, "top_k=2 equal +delta/-delta must cancel back to base"
+
+        # 4d. True token-dependent linear routing (W != 0): token A -> slot 0, token B -> slot 1 in ONE router!
+        assert clib.awzeal_cuda_molora_configure(2, 1, 1, ctypes.c_float(0.1)) == 0
+        xn_tok_a = _ref_rmsnorm(deq["token_embd.weight"][5], deq["blk.0.attn_norm.weight"])
+        xn_tok_b = _ref_rmsnorm(deq["token_embd.weight"][19], deq["blk.0.attn_norm.weight"])
+        w_dyn = np.zeros((3, 512), dtype=np.float16)
+        w_dyn[0] = (xn_tok_a / (np.linalg.norm(xn_tok_a) + 1e-6)).astype(np.float16)
+        w_dyn[1] = (xn_tok_b / (np.linalg.norm(xn_tok_b) + 1e-6)).astype(np.float16)
+        b_dyn = np.array([0.0, 0.0, -5.0], dtype=np.float32)
+        for il in range(2):
+            assert clib.awzeal_cuda_molora_set_layer(
+                il, w_dyn.ctypes.data, b_dyn.ctypes.data, 3, 512
+            ) == 0
+        assert clib.awzeal_cuda_molora_enable(1) == 0
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+        c_mix = (ctypes.c_int32 * 2)(5, 19)
+        lib.bz_reset()
+        assert lib.bz_eval(c_mix, 2, 0, 1) is not None
+        assert clib.awzeal_cuda_molora_stats(counts.ctypes.data, 2, 1) == 3
+        assert counts[0, 0] == 1 and counts[0, 1] == 1 and counts[0, 2] == 0, (
+            f"Expected Layer 0 to split 2 tokens 1->slot0, 1->slot1 in one forward pass, got {counts[0, :3]}"
+        )
+
+        assert clib.awzeal_cuda_molora_enable(0) == 0
+        clib.awzeal_cuda_molora_clear()
         clib.awzeal_cuda_lora_clear()
         lib.bz_set_gpu_hooks(None)
 
@@ -938,6 +1050,165 @@ def test_awzeal_serve_multislot_lora_routing(tmp_path: Path) -> None:
         models = json.loads(urllib.request.urlopen(f"{base}/v1/models", timeout=5).read())
         mids = {m["id"] for m in models["data"]}
         assert {"aithercore-14b", "aithercore/scout", "aithercore/aither"}.issubset(mids)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_molora_router_gguf_and_serve_auto_endpoint(tmp_path: Path) -> None:
+    """Verify MoLoRA router GGUF round-trip + awzeal_serve aithercore/auto + GET /molora-router."""
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    import awzeal_serve
+    from awzeal_lora_gguf import (
+        load_molora_router_gguf,
+        write_lora_gguf,
+        write_molora_router_gguf,
+    )
+
+    rng = np.random.default_rng(42)
+    p0 = write_lora_gguf(
+        tmp_path / "scout.gguf",
+        [(0, "attn_q", rng.standard_normal((4, 32)).astype(np.float32), rng.standard_normal((32, 4)).astype(np.float32))],
+        alpha=8.0,
+        architecture="mistral3",
+        dtype="f16",
+    )
+    p1 = write_lora_gguf(
+        tmp_path / "ignis.gguf",
+        [(0, "attn_q", rng.standard_normal((4, 32)).astype(np.float32), rng.standard_normal((32, 4)).astype(np.float32))],
+        alpha=8.0,
+        architecture="mistral3",
+        dtype="f16",
+    )
+
+    w0 = rng.standard_normal((3, 32)).astype(np.float16)
+    b0 = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    w1 = rng.standard_normal((3, 32)).astype(np.float16)
+    b1 = np.array([-0.1, 0.25, 0.0], dtype=np.float32)
+    router_path = write_molora_router_gguf(
+        tmp_path / "router.gguf",
+        {0: (w0, b0), 1: (w1, b1)},
+        n_experts=2,
+        has_base_slot=True,
+        top_k=1,
+        temperature=0.5,
+        architecture="mistral3",
+        expert_aliases=["aithercore/scout", "aithercore/ignis"],
+    )
+    loaded = load_molora_router_gguf(router_path)
+    assert loaded.n_experts == 2 and loaded.has_base_slot is True and loaded.n_rows == 3
+    assert loaded.top_k == 1 and abs(loaded.temperature - 0.5) < 1e-6
+    assert loaded.n_embd == 32 and loaded.expert_aliases == ["aithercore/scout", "aithercore/ignis"]
+    assert np.array_equal(loaded.layers[0][0], w0)
+    assert np.allclose(loaded.layers[1][1], b1, atol=1e-6)
+
+    class _FakeCuda:
+        def __init__(self) -> None:
+            self.enabled = 0
+            self.scales: dict[int, float] = {}
+            self.configured: tuple[int, int, int, float] | None = None
+            self.layers_set: list[int] = []
+        def awzeal_cuda_lora_register(self, aid: int, alpha: Any, rank: int) -> int:
+            self.scales[aid] = 0.0
+            return 0
+        def awzeal_cuda_lora_set_tensor_f16(self, *args: Any) -> int:
+            return 0
+        def awzeal_cuda_lora_set_scale(self, aid: int, scale: Any) -> int:
+            self.scales[aid] = float(scale.value if hasattr(scale, "value") else scale)
+            return 0
+        def awzeal_cuda_lora_vram_bytes(self, aid: int) -> int:
+            return 512
+        def awzeal_cuda_molora_configure(self, ne: int, hb: int, tk: int, temp: Any) -> int:
+            self.configured = (ne, hb, tk, float(temp.value if hasattr(temp, "value") else temp))
+            return 0
+        def awzeal_cuda_molora_set_layer(self, il: int, *args: Any) -> int:
+            self.layers_set.append(il)
+            return 0
+        def awzeal_cuda_molora_enable(self, on: int) -> int:
+            self.enabled = int(on)
+            return 0
+        def awzeal_cuda_molora_vram_bytes(self) -> int:
+            return 2 * (3 * 32 * 2 + 3 * 4)
+        def awzeal_cuda_molora_stats(self, ptr: Any, max_layers: int, reset: int) -> int:
+            addr = ptr.value if hasattr(ptr, "value") else int(ptr)
+            arr = np.ctypeslib.as_array((ctypes.c_uint64 * (max_layers * 9)).from_address(addr)).reshape(max_layers, 9)
+            arr[0, 0] = 10
+            arr[0, 1] = 4
+            arr[0, 2] = 6
+            arr[1, 0] = 8
+            arr[1, 1] = 2
+            arr[1, 2] = 10
+            return 3
+
+    eng = object.__new__(awzeal_serve.AwzealBonsaiEngine)
+    eng.lib = object()
+    eng._cuda_lib = _FakeCuda()
+    eng._lock = threading.RLock()
+    eng._lora_adapters = []
+    eng._lora_keepalive = []
+    eng._lora_default_scales = {}
+    eng._lora_active_scales = {}
+    eng._molora_router = None
+    eng._molora_active = False
+    eng._hf_tokenizer = None
+    eng._tokenizer_json_path = None
+    eng.alias = "aithercore-14b"
+    eng.extra_aliases = []
+    eng.compat_aliases = []
+    eng.ctx = 4096
+    eng.vocab_size = 131072
+    eng.model_path = str(tmp_path / "AitherCore-14B-Hadamard-PTQ2_A32.gguf")
+    eng.mmproj_ready = False
+    eng.mmproj_path = None
+    eng.num_slots = 1
+    eng._embed_engine = None
+    eng._whisper_engine = None
+    eng._phoneme_engine = None
+    eng._kokoro_engine = None
+    eng._chatterbox_engine = None
+    eng._sana_engine = None
+    eng._acestep_engine = None
+
+    eng.attach_lora(f"aithercore/scout={p0}")
+    eng.attach_lora(f"aithercore/ignis={p1}")
+    mr = eng.attach_molora_router(str(router_path))
+    assert mr["alias"] == "aithercore/auto"
+    assert mr["slot_labels"] == ["aithercore/scout", "aithercore/ignis", "base"]
+    assert eng._cuda_lib.layers_set == [0, 1]
+
+    # Routing resolution: aithercore/auto -> ((-1, 1.0),), explicit base -> (), static -> ((0, 1.0),)
+    assert eng.resolve_request_lora("aithercore/auto", None) == ((-1, 1.0),)
+    assert eng.resolve_request_lora("aithercore-14b", "auto") == ((-1, 1.0),)
+    assert eng.resolve_request_lora("aithercore/auto", []) == ()
+    assert eng.resolve_request_lora("aithercore/scout", None) == ((0, 1.0),)
+
+    # Verify _apply_lora_key_locked toggles CUDA molora cleanly without scale leaks
+    eng._apply_lora_key_locked(((0, 1.0),))
+    assert eng._cuda_lib.scales[0] == 1.0 and eng._cuda_lib.enabled == 0
+    eng._apply_lora_key_locked(((-1, 1.0),))
+    assert eng._cuda_lib.scales[0] == 0.0 and eng._cuda_lib.enabled == 1
+    eng._apply_lora_key_locked(())
+    assert eng._cuda_lib.enabled == 0
+
+    plane = awzeal_serve.AwzealControlPlane(eng)
+    handler_cls = awzeal_serve.make_handler(eng, control_plane=plane, bind_host="127.0.0.1")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        models = json.loads(urllib.request.urlopen(f"{base}/v1/models", timeout=5).read())
+        mids = {m["id"] for m in models["data"]}
+        assert "aithercore/auto" in mids
+        st = json.loads(urllib.request.urlopen(f"{base}/molora-router", timeout=5).read())
+        assert st["loaded"] is True
+        assert st["route_counts"] == {"aithercore/scout": 18, "aithercore/ignis": 6, "base": 16}
+        assert st["route_total_layer_tokens"] == 40
+        assert st["route_pct"]["aithercore/scout"] == 45.0
     finally:
         srv.shutdown()
         srv.server_close()
