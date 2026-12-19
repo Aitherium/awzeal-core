@@ -731,22 +731,183 @@ def test_mistral3_cpu_and_cuda_parity(tmp_path: Path, linear_type: int) -> None:
         assert sim_gpu > 0.998, f"GPU base cos_sim={sim_gpu:.6f} (type={linear_type})"
         assert int(np.argmax(gpu_base)) == int(np.argmax(ref_base))
 
-        # GPU LoRA parity
+        # GPU LoRA parity: Slot 0 via FP32 ABI (auto-converted to FP16 on device)
+        clib.awzeal_cuda_lora_set_tensor_f16.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        clib.awzeal_cuda_lora_set_tensor_f16.restype = ctypes.c_int
+        clib.awzeal_cuda_lora_vram_bytes.argtypes = [ctypes.c_int]
+        clib.awzeal_cuda_lora_vram_bytes.restype = ctypes.c_uint64
+
         assert clib.awzeal_cuda_lora_register(0, ctypes.c_float(ad.alpha), ad.rank) == 0
+        expected_f16_bytes = 0
         for pair in ad.pairs:
             a_c = np.ascontiguousarray(pair.lora_a, dtype=np.float32)
             b_c = np.ascontiguousarray(pair.lora_b, dtype=np.float32)
+            expected_f16_bytes += (pair.lora_a.size + pair.lora_b.size) * 2
             assert clib.awzeal_cuda_lora_set_tensor(
                 0, pair.layer, pair.target_id,
                 a_c.ctypes.data, b_c.ctypes.data, pair.in_dim, pair.out_dim, pair.rank,
             ) == 0
+        assert int(clib.awzeal_cuda_lora_vram_bytes(0)) == expected_f16_bytes
+
+        # Slot 1 via direct FP16 zero-conversion ABI (inverted sign delta -> distinct logits)
+        assert clib.awzeal_cuda_lora_register(1, ctypes.c_float(ad.alpha), ad.rank) == 0
+        neg_deltas: Dict[Tuple[int, str], np.ndarray] = {}
+        for pair in ad.pairs:
+            a_h = np.ascontiguousarray(pair.lora_a, dtype=np.float16)
+            b_h = np.ascontiguousarray(-pair.lora_b, dtype=np.float16)
+            assert clib.awzeal_cuda_lora_set_tensor_f16(
+                1, pair.layer, pair.target_id,
+                a_h.ctypes.data, b_h.ctypes.data, pair.in_dim, pair.out_dim, pair.rank,
+            ) == 0
+            neg_deltas[(pair.layer, pair.target_name)] = -(ad.alpha / ad.rank) * (pair.lora_b @ pair.lora_a)
+        assert int(clib.awzeal_cuda_lora_vram_bytes(1)) == expected_f16_bytes
+        assert int(clib.awzeal_cuda_lora_vram_bytes(-1)) == expected_f16_bytes * 2
+
+        # Activate Slot 0 -> matches ref_lora
         assert clib.awzeal_cuda_lora_set_scale(0, ctypes.c_float(1.0)) == 0
         lib.bz_reset()
         assert lib.bz_eval(c_pf, 17, 0, 0) is not None
         gpu_lora_ptr = lib.bz_eval(c_last, 1, 17, 1)
         gpu_lora = np.ctypeslib.as_array(gpu_lora_ptr, shape=(256,)).copy()
         sim_gpu_lora = _cos_sim(gpu_lora, ref_lora)
-        assert sim_gpu_lora > 0.998, f"GPU LoRA cos_sim={sim_gpu_lora:.6f} (type={linear_type})"
+        assert sim_gpu_lora > 0.998, f"GPU FP16 LoRA slot0 cos_sim={sim_gpu_lora:.6f} (type={linear_type})"
         assert int(np.argmax(gpu_lora)) == int(np.argmax(ref_lora))
+
+        # Hot-swap to Slot 1 (slot 0 -> 0.0, slot 1 -> 1.0) -> matches neg_deltas with zero bleed
+        assert clib.awzeal_cuda_lora_set_scale(0, ctypes.c_float(0.0)) == 0
+        assert clib.awzeal_cuda_lora_set_scale(1, ctypes.c_float(1.0)) == 0
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        gpu_slot1_ptr = lib.bz_eval(c_last, 1, 17, 1)
+        gpu_slot1 = np.ctypeslib.as_array(gpu_slot1_ptr, shape=(256,)).copy()
+        ref_slot1 = _ref_forward(
+            deq, prompt, 0,
+            n_layer=2, n_head=4, n_head_kv=2, head_dim=128,
+            orig_ctx=16, llama4_beta=0.1, lora_deltas=neg_deltas,
+        )
+        sim_gpu_s1 = _cos_sim(gpu_slot1, ref_slot1)
+        assert sim_gpu_s1 > 0.998, f"GPU FP16 LoRA slot1 cos_sim={sim_gpu_s1:.6f} (type={linear_type})"
+        assert int(np.argmax(gpu_slot1)) == int(np.argmax(ref_slot1))
+        assert float(np.max(np.abs(gpu_slot1 - gpu_lora))) > 1e-2, "Slot 1 hot-swap must differ from Slot 0"
+
+        # Deactivate all -> bit-identical base logits restored
+        assert clib.awzeal_cuda_lora_set_scale(1, ctypes.c_float(0.0)) == 0
+        lib.bz_reset()
+        assert lib.bz_eval(c_pf, 17, 0, 0) is not None
+        gpu_base2_ptr = lib.bz_eval(c_last, 1, 17, 1)
+        gpu_base2 = np.ctypeslib.as_array(gpu_base2_ptr, shape=(256,)).copy()
+        assert np.allclose(gpu_base2, gpu_base, atol=1e-5), "Deactivating LoRA must restore base logits"
+
         clib.awzeal_cuda_lora_clear()
         lib.bz_set_gpu_hooks(None)
+
+
+def test_awzeal_serve_multislot_lora_routing(tmp_path: Path) -> None:
+    """Verify awzeal_serve multi-slot LoRA alias resolution, /lora-adapters, and /v1/models."""
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    import awzeal_serve
+    from awzeal_lora_gguf import write_lora_gguf
+
+    # Build two tiny FP16 LoRA GGUFs
+    rng = np.random.default_rng(7)
+    p0 = write_lora_gguf(
+        tmp_path / "scout.gguf",
+        [(0, "attn_q", rng.standard_normal((4, 32)).astype(np.float32), rng.standard_normal((32, 4)).astype(np.float32))],
+        alpha=8.0,
+        architecture="mistral3",
+        dtype="f16",
+    )
+    p1 = write_lora_gguf(
+        tmp_path / "aither.gguf",
+        [(0, "attn_q", rng.standard_normal((4, 32)).astype(np.float32), rng.standard_normal((32, 4)).astype(np.float32))],
+        alpha=8.0,
+        architecture="mistral3",
+        dtype="f16",
+    )
+
+    # Exercise AwzealBonsaiEngine LoRA resolution + HTTP endpoints via lightweight stub lib
+    class _FakeLib:
+        def __init__(self) -> None:
+            self.scales: dict[int, float] = {}
+        def bz_lora_register(self, aid: int, alpha: Any, rank: int) -> int:
+            self.scales[aid] = 0.0
+            return 0
+        def bz_lora_set_tensor(self, *args: Any) -> int:
+            return 0
+        def bz_lora_set_scale(self, aid: int, scale: Any) -> int:
+            self.scales[aid] = float(scale.value if hasattr(scale, "value") else scale)
+            return 0
+
+    eng = object.__new__(awzeal_serve.AwzealBonsaiEngine)
+    eng.lib = _FakeLib()
+    eng._cuda_lib = None
+    eng._lock = threading.RLock()
+    eng._lora_adapters = []
+    eng._lora_keepalive = []
+    eng._lora_default_scales = {}
+    eng._lora_active_scales = {}
+    eng.alias = "aithercore-14b"
+    eng.extra_aliases = []
+    eng.compat_aliases = []
+    eng.ctx = 4096
+    eng.vocab_size = 131072
+    eng.model_path = str(tmp_path / "AitherCore-14B-Hadamard-PTQ2_A32.gguf")
+    eng.mmproj_ready = False
+    eng.mmproj_path = None
+    eng.num_slots = 1
+    eng._embed_engine = None
+    eng._whisper_engine = None
+    eng._phoneme_engine = None
+    eng._kokoro_engine = None
+    eng._chatterbox_engine = None
+    eng._sana_engine = None
+    eng._acestep_engine = None
+
+    ad0 = eng.attach_lora(f"aithercore/scout={p0}")
+    ad1 = eng.attach_lora(f"aithercore/aither={p1}")
+    assert ad0["id"] == 0 and ad0["alias"] == "aithercore/scout"
+    assert ad1["id"] == 1 and ad1["alias"] == "aithercore/aither"
+    assert ad0["vram_bytes"] == (4 * 32 + 32 * 4) * 2
+
+    # Model-alias routing vs explicit payload routing vs base fallback
+    assert eng.resolve_request_lora("aithercore-14b", None) == ()
+    assert eng.resolve_request_lora("aithercore/scout", None) == ((0, 1.0),)
+    assert eng.resolve_request_lora("aithercore/aither", None) == ((1, 1.0),)
+    assert eng.resolve_request_lora("aithercore-14b", [{"id": 1, "scale": 0.75}]) == ((1, 0.75),)
+    assert eng.resolve_request_lora("aithercore/scout", []) == ()
+
+    # Live HTTP /lora-adapters + /v1/models check
+    plane = awzeal_serve.AwzealControlPlane(eng)
+    handler_cls = awzeal_serve.make_handler(eng, control_plane=plane, bind_host="127.0.0.1")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        adapters = json.loads(urllib.request.urlopen(f"{base}/lora-adapters", timeout=5).read())
+        assert [a["alias"] for a in adapters] == ["aithercore/scout", "aithercore/aither"]
+        assert all(a["scale"] == 0.0 for a in adapters)
+
+        req = urllib.request.Request(
+            f"{base}/lora-adapters",
+            data=json.dumps([{"id": 1, "scale": 1.0}]).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        updated = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        assert updated[0]["scale"] == 0.0 and updated[1]["scale"] == 1.0
+        assert eng.lib.scales[1] == 1.0
+
+        models = json.loads(urllib.request.urlopen(f"{base}/v1/models", timeout=5).read())
+        mids = {m["id"] for m in models["data"]}
+        assert {"aithercore-14b", "aithercore/scout", "aithercore/aither"}.issubset(mids)
+    finally:
+        srv.shutdown()
+        srv.server_close()
