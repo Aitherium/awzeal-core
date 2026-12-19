@@ -21,11 +21,11 @@ WORKDIR /src
 COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
-COPY python ./python
 RUN make build/libawzeal_bonsai.so build/bz_cli build/awzeal-bench \
     && install -d /opt/awzeal/out-bonsai \
-    && install -m 0755 build/libawzeal_bonsai.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/ \
-    && install -m 0644 python/*.py /opt/awzeal/ \
+    && install -m 0755 build/libawzeal_bonsai.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/
+COPY python ./python
+RUN install -m 0644 python/*.py /opt/awzeal/ \
     && chmod 0755 /opt/awzeal/aithercore_docker_entrypoint.py
 
 # ── Target: cpu ──────────────────────────────────────────────────────────────
@@ -66,12 +66,12 @@ WORKDIR /src
 COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
-COPY python ./python
 RUN make build/libawzeal_bonsai.so build/libawzeal_cuda.so build/bz_cli build/awzeal-bench \
       CUDA_ARCHS="${CUDA_ARCHS}" \
     && install -d /opt/awzeal/out-bonsai \
-    && install -m 0755 build/libawzeal_bonsai.so build/libawzeal_cuda.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/ \
-    && install -m 0644 python/*.py /opt/awzeal/ \
+    && install -m 0755 build/libawzeal_bonsai.so build/libawzeal_cuda.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/
+COPY python ./python
+RUN install -m 0644 python/*.py /opt/awzeal/ \
     && chmod 0755 /opt/awzeal/aithercore_docker_entrypoint.py
 
 # ── Target: cuda (default) ───────────────────────────────────────────────────

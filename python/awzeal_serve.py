@@ -5598,9 +5598,14 @@ def make_handler(
     api_token: str | None = None,
     bind_host: str = "127.0.0.1",
     allowed_origins: set[str] | None = None,
+    no_auth: bool = False,
 ):
     plane = control_plane if control_plane is not None else AwzealControlPlane(engine)
-    resolved_token = _resolve_api_token(bind_host=bind_host, explicit_token=api_token)
+    explicit_tok = (api_token or "").strip() or os.environ.get("AWZEAL_API_TOKEN", "").strip()
+    if no_auth and not explicit_tok:
+        resolved_token = None
+    else:
+        resolved_token = _resolve_api_token(bind_host=bind_host, explicit_token=api_token)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30.0
@@ -8402,6 +8407,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--edits-dir", default="/var/lib/awzeal/edits", help="Directory for persistent training-free hidden-state Edit Layer records")
     ap.add_argument("--world-model-dir", default="/var/lib/awzeal/worldmodel", help="Directory for persistent World Model Engram tables + AgentConditionedDynamics weights")
     ap.add_argument("--gpu-permille", type=int, default=1000, help="Fraction of matmul rows offloaded to GPU (0-1000)")
+    ap.add_argument("--no-auth", action="store_true", help="Disable auto-generated Bearer auth on non-loopback binds (e.g., local Docker -p 127.0.0.1:8000:8000)")
     ap.add_argument("--self-test", action="store_true", help="Run live HTTP + SSE self-test and exit")
     return ap
 
@@ -8809,7 +8815,12 @@ def main() -> int:
         f"max_slot_age_s={plane.scheduler.max_slot_age_s}",
         flush=True,
     )
-    handler_cls = make_handler(eng, control_plane=plane, bind_host=a.host)
+    handler_cls = make_handler(
+        eng,
+        control_plane=plane,
+        bind_host=a.host,
+        no_auth=bool(getattr(a, "no_auth", False)),
+    )
     if getattr(handler_cls, "_required_api_token", None):
         print("[awzeal-serve] API Bearer authentication ENABLED", flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), handler_cls)

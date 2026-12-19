@@ -86,7 +86,10 @@ def _verify_or_stamp(path: Path, expected_sha: str) -> None:
             f"SHA-256 mismatch for {path}: got {actual}, expected {expected_sha}. "
             "Delete the partial file and re-run."
         )
-    stamp.write_text(sig + "\n", encoding="utf-8")
+    try:
+        stamp.write_text(sig + "\n", encoding="utf-8")
+    except OSError:
+        pass
     print(f"[aithercore] SHA-256 verified OK ({actual[:16]}...)", flush=True)
 
 
@@ -188,6 +191,13 @@ def main() -> int:
         backend = f"CUDA (gpu_permille={gpu_permille})"
     else:
         backend = f"CPU ({threads} threads)"
+
+    api_key = (os.environ.get("API_KEY") or os.environ.get("AWZEAL_API_TOKEN") or "").strip()
+    require_auth = os.environ.get("REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes")
+    if api_key:
+        os.environ["AWZEAL_API_TOKEN"] = api_key
+    elif not require_auth:
+        cmd.append("--no-auth")
 
     extra = os.environ.get("EXTRA_ARGS", "").strip()
     if extra:
