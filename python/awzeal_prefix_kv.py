@@ -162,11 +162,26 @@ class PrefixKV:
         tokenizer: Any = None,
         anchor_token_ids: Optional[Sequence[int]] = None,
         max_anchors_per_req: int = DEFAULT_MAX_ANCHORS_PER_REQ,
+        l2_store: Any = None,
+        model_fp: str = "",
     ) -> None:
         self.lib = lib
         self.handle = handle
         self.min_tokens = int(min_tokens if min_tokens is not None else os.environ.get("AWZEAL_PKV_MIN_TOKENS", "256"))
         self.max_anchors_per_req = max(1, int(max_anchors_per_req))
+        self.model_fp = str(model_fp or "")
+        self.l2_store = l2_store
+        self._owns_l2_store = False
+        if self.l2_store is None:
+            env_dir = os.environ.get("AWZEAL_3FS_KV_DIR", "").strip()
+            if env_dir:
+                try:
+                    from awzeal_3fs_kv import Awzeal3FSKVStore
+                    max_mb = int(os.environ.get("AWZEAL_3FS_KV_MAX_MB", "4096"))
+                    self.l2_store = Awzeal3FSKVStore(env_dir, max_disk_bytes=max(64, max_mb) * 1024 * 1024)
+                    self._owns_l2_store = True
+                except Exception:
+                    self.l2_store = None
         self.enabled = False
         self._has_keyed_lookup = False
         self._has_keyed_insert = False
@@ -174,6 +189,7 @@ class PrefixKV:
         self._has_native_snapshot_anchor = False
         self._has_native_snapshot_anchor_keyed = False
         self._has_native_anchor_stats = False
+        self._has_l2_export_import = False
         self._anchor_entries: set[int] = set()
 
         if hasattr(lib, "q4_pkv_enabled"):
@@ -264,6 +280,28 @@ class PrefixKV:
                 lib.awzeal_prefix_kv_anchor_stats.restype = None
                 self._has_native_anchor_stats = True
 
+            if (
+                hasattr(lib, "q4_pkv_export_entry_size")
+                and hasattr(lib, "q4_pkv_export_entry")
+                and hasattr(lib, "q4_pkv_import_entry")
+            ):
+                lib.q4_pkv_export_entry_size.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.q4_pkv_export_entry_size.restype = ctypes.c_size_t
+                lib.q4_pkv_export_entry.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                lib.q4_pkv_export_entry.restype = ctypes.c_longlong
+                lib.q4_pkv_import_entry.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                lib.q4_pkv_import_entry.restype = ctypes.c_int
+                self._has_l2_export_import = True
+
             self.enabled = bool(lib.q4_pkv_enabled(handle))
 
         self.anchor_token_ids: List[int] = []
@@ -285,6 +323,11 @@ class PrefixKV:
             "anchor_insert_fail": 0,
             "anchor_hits": 0,
             "anchor_hit_tokens": 0,
+            "l2_3fs_spills": 0,
+            "l2_3fs_spill_bytes": 0,
+            "l2_3fs_spill_fail": 0,
+            "l2_3fs_hits": 0,
+            "l2_3fs_hit_tokens": 0,
         }
 
     @property
@@ -342,6 +385,7 @@ class PrefixKV:
         if rc >= 0:
             self._anchor_entries.discard(rc)
             self.stats["inserts"] += 1
+            self.spill_entry_to_l2(rc, ids, p, lora_key=lora_key)
         else:
             self.stats["insert_fail"] += 1
         return rc
@@ -379,9 +423,76 @@ class PrefixKV:
         if rc >= 0:
             self._anchor_entries.add(rc)
             self.stats["anchor_inserts"] += 1
+            self.spill_entry_to_l2(rc, ids, p, lora_key=lora_key)
         else:
             self.stats["anchor_insert_fail"] += 1
         return rc
+
+    def spill_entry_to_l2(self, entry: int, ids: Sequence[int], p: int, lora_key: int = 0) -> bool:
+        """Spill a live GPU L1 Prefix-KV entry to the L2 3FS-KV chunk store."""
+        if self.l2_store is None or not self._has_l2_export_import or entry < 0 or p <= 0:
+            return False
+        try:
+            from awzeal_3fs_kv import make_prefix_blob_key
+            sz = int(self.lib.q4_pkv_export_entry_size(self.handle, int(entry)))
+            if sz <= 0:
+                return False
+            buf = ctypes.create_string_buffer(sz)
+            written = int(self.lib.q4_pkv_export_entry(self.handle, int(entry), buf, sz))
+            if written <= 0:
+                self.stats["l2_3fs_spill_fail"] += 1
+                return False
+            key_b, root_b, depth = make_prefix_blob_key(ids, p, lora_key=lora_key, model_fp=self.model_fp)
+            self.l2_store.put(key_b, buf.raw[:written], root=root_b, depth=depth, lora_key=lora_key)
+            self.stats["l2_3fs_spills"] += 1
+            self.stats["l2_3fs_spill_bytes"] += written
+            return True
+        except Exception:
+            self.stats["l2_3fs_spill_fail"] += 1
+            return False
+
+    def lookup_l2_and_import(
+        self,
+        ids: Sequence[int],
+        max_p: int,
+        lora_key: int = 0,
+        *,
+        min_p: int = 0,
+        without_touch: bool = False,
+    ) -> tuple[int, int]:
+        """Search L2 3FS-KV from longest 64-token boundary down and import into GPU L1."""
+        if self.l2_store is None or not self._has_l2_export_import or max_p < PAGE:
+            return 0, -1
+        try:
+            from awzeal_3fs_kv import ReadMode, make_prefix_blob_key
+            bound = (min(len(ids), max_p) // PAGE) * PAGE
+            floor_p = max(self.min_tokens, min_p + 1, PAGE)
+            mode = ReadMode.WITHOUT_TOUCH if without_touch else ReadMode.NORMAL
+            p = bound
+            while p >= floor_p:
+                key_b, _, _ = make_prefix_blob_key(ids, p, lora_key=lora_key, model_fp=self.model_fp)
+                ok, _, _ = self.l2_store.exists(key_b, lora_key=lora_key)
+                if ok:
+                    blob = self.l2_store.get(key_b, lora_key=lora_key, mode=mode)
+                    if blob:
+                        ent = int(self.lib.q4_pkv_import_entry(self.handle, blob, len(blob)))
+                        if ent >= 0:
+                            self.stats["l2_3fs_hits"] += 1
+                            self.stats["l2_3fs_hit_tokens"] += p
+                            return p, ent
+                p -= PAGE
+        except Exception:
+            return 0, -1
+        return 0, -1
+
+    def close(self) -> None:
+        if self._owns_l2_store and self.l2_store is not None:
+            try:
+                self.l2_store.close()
+            except Exception:
+                pass
+            self.l2_store = None
+            self._owns_l2_store = False
 
     def engine_stats(self) -> dict[str, Any]:
         if not self.enabled:
@@ -405,6 +516,11 @@ class PrefixKV:
         out["anchors_enabled"] = self.anchors_enabled
         out["anchor_token_ids"] = list(self.anchor_token_ids)
         out["min_tokens"] = self.min_tokens
+        if self.l2_store is not None:
+            try:
+                out["l2_3fs"] = self.l2_store.stats()
+            except Exception:
+                out["l2_3fs"] = {"enabled": True}
         return out
 
     # ------------------------------------------------------------------ scheduler hooks
@@ -469,7 +585,18 @@ class PrefixKV:
 
     def try_restore(self, req: Any) -> int:
         lora_key = int(getattr(req, "lora_key", 0))
-        p, ent = self.lookup(req.prompt_ids, len(req.prompt_ids) - 1, lora_key=lora_key)
+        max_p = len(req.prompt_ids) - 1
+        p, ent = self.lookup(req.prompt_ids, max_p, lora_key=lora_key)
+        if self.l2_store is not None and self._has_l2_export_import:
+            l2_p, l2_ent = self.lookup_l2_and_import(
+                req.prompt_ids,
+                max_p,
+                lora_key=lora_key,
+                min_p=max(p, req.prefill_pos),
+                without_touch=bool(getattr(req, "kv_without_touch", False)),
+            )
+            if l2_p > p and l2_ent >= 0:
+                p, ent = l2_p, l2_ent
         if p <= req.prefill_pos:
             return 0
         rp = int(self.lib.q4_pkv_restore(self.handle, ent, req.slot))

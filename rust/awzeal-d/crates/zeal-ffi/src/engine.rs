@@ -1308,6 +1308,61 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    pub fn pkv_l2_export_supported(&self) -> bool {
+        self.lib.q4_pkv_export_entry_size.is_some()
+            && self.lib.q4_pkv_export_entry.is_some()
+            && self.lib.q4_pkv_import_entry.is_some()
+    }
+
+    pub fn pkv_export_entry(&self, entry: i32) -> Result<Vec<u8>> {
+        let f_sz = self
+            .lib
+            .q4_pkv_export_entry_size
+            .ok_or(ZealError::MissingSymbol("q4_pkv_export_entry_size"))?;
+        let f_exp = self
+            .lib
+            .q4_pkv_export_entry
+            .ok_or(ZealError::MissingSymbol("q4_pkv_export_entry"))?;
+        let sz = unsafe { f_sz(self.handle, entry as c_int) };
+        if sz == 0 {
+            return Err(ZealError::InvalidArgument(format!(
+                "pkv entry {entry} is empty or out of range"
+            )));
+        }
+        let mut buf = vec![0u8; sz];
+        let written = unsafe {
+            f_exp(
+                self.handle,
+                entry as c_int,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+            )
+        };
+        if written < 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_pkv_export_entry",
+                rc: written as i64,
+            });
+        }
+        buf.truncate(written as usize);
+        Ok(buf)
+    }
+
+    pub fn pkv_import_entry(&self, blob: &[u8]) -> Result<i32> {
+        let f_imp = self
+            .lib
+            .q4_pkv_import_entry
+            .ok_or(ZealError::MissingSymbol("q4_pkv_import_entry"))?;
+        let rc = unsafe { f_imp(self.handle, blob.as_ptr() as *const c_void, blob.len()) };
+        if rc < 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_pkv_import_entry",
+                rc: rc as i64,
+            });
+        }
+        Ok(rc)
+    }
+
     pub fn pkv_stats(&self) -> PkvEngineStats {
         if let Some(f) = self.lib.q4_pkv_stats {
             let mut buf = [0 as c_longlong; 16];

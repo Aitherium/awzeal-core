@@ -235,6 +235,22 @@ pub type FnQ4PkvSlotPages = unsafe extern "C" fn(
 pub type FnQ4PkvPageRefs = unsafe extern "C" fn(handle: *mut c_void, phys: c_int) -> c_int;
 pub type FnQ4PkvCowWritePages = unsafe extern "C" fn(handle: *mut c_void) -> c_longlong;
 pub type FnQ4PkvPageHash = unsafe extern "C" fn(handle: *mut c_void, phys: c_int) -> c_ulonglong;
+pub type FnQ4PkvExportEntrySize = unsafe extern "C" fn(handle: *mut c_void, entry: c_int) -> usize;
+pub type FnQ4PkvEntryMeta = unsafe extern "C" fn(
+    handle: *mut c_void,
+    entry: c_int,
+    out_p: *mut c_int,
+    out_lora_key: *mut u64,
+    out_hash: *mut u64,
+) -> c_int;
+pub type FnQ4PkvExportEntry = unsafe extern "C" fn(
+    handle: *mut c_void,
+    entry: c_int,
+    dst: *mut c_void,
+    cap: usize,
+) -> c_longlong;
+pub type FnQ4PkvImportEntry =
+    unsafe extern "C" fn(handle: *mut c_void, src: *const c_void, len: usize) -> c_int;
 
 // DFlash2 (`q4_df2_*`)
 pub type FnQ4Df2Init = unsafe extern "C" fn(
@@ -780,6 +796,10 @@ pub struct AwzealLib {
     pub q4_pkv_page_refs: Option<FnQ4PkvPageRefs>,
     pub q4_pkv_cow_write_pages: Option<FnQ4PkvCowWritePages>,
     pub q4_pkv_page_hash: Option<FnQ4PkvPageHash>,
+    pub q4_pkv_export_entry_size: Option<FnQ4PkvExportEntrySize>,
+    pub q4_pkv_entry_meta: Option<FnQ4PkvEntryMeta>,
+    pub q4_pkv_export_entry: Option<FnQ4PkvExportEntry>,
+    pub q4_pkv_import_entry: Option<FnQ4PkvImportEntry>,
 
     // DFlash2 (`q4_df2_*`)
     pub q4_df2_init: Option<FnQ4Df2Init>,
@@ -972,6 +992,10 @@ impl AwzealLib {
                 q4_pkv_page_refs: load_opt(&lib, b"q4_pkv_page_refs\0"),
                 q4_pkv_cow_write_pages: load_opt(&lib, b"q4_pkv_cow_write_pages\0"),
                 q4_pkv_page_hash: load_opt(&lib, b"q4_pkv_page_hash\0"),
+                q4_pkv_export_entry_size: load_opt(&lib, b"q4_pkv_export_entry_size\0"),
+                q4_pkv_entry_meta: load_opt(&lib, b"q4_pkv_entry_meta\0"),
+                q4_pkv_export_entry: load_opt(&lib, b"q4_pkv_export_entry\0"),
+                q4_pkv_import_entry: load_opt(&lib, b"q4_pkv_import_entry\0"),
 
                 q4_df2_init: load_opt(&lib, b"q4_df2_init\0"),
                 q4_df2_set_cap_layers: load_opt(&lib, b"q4_df2_set_cap_layers\0"),

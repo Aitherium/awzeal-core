@@ -1038,7 +1038,7 @@ class _ContinuousBatchScheduler:
         self._prefilling: List[_GenRequest] = []
         self._decoding: List[_GenRequest] = []
         self._stop_ev = threading.Event()
-        self._pkv = PrefixKV(engine.lib, engine.handle)
+        self._pkv = PrefixKV(engine.lib, engine.handle, model_fp=f"{model_id}:{engine.kv_quant_str}")
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
@@ -2002,6 +2002,10 @@ def main() -> int:
                     help="PLE residency mode: ram, ssd-lru, mmap, or auto (env AWZEAL_PLE_MODE)")
     ap.add_argument("--ple-cache-mb", type=int, default=int(os.environ.get("AWZEAL_PLE_CACHE_MB", "384")),
                     help="SSD-LRU PLE cache budget in MiB when --ple-mode=ssd-lru (env AWZEAL_PLE_CACHE_MB)")
+    ap.add_argument("--kv-3fs-dir", dest="kv_3fs_dir", default=os.environ.get("AWZEAL_3FS_KV_DIR", ""),
+                    help="Optional L2 3FS-compatible Chunk KV tier directory (env AWZEAL_3FS_KV_DIR)")
+    ap.add_argument("--kv-3fs-max-mb", dest="kv_3fs_max_mb", type=int, default=int(os.environ.get("AWZEAL_3FS_KV_MAX_MB", "4096")),
+                    help="L2 3FS-KV slab capacity in MiB (env AWZEAL_3FS_KV_MAX_MB)")
     ap.add_argument("--mtp-gguf", default=os.environ.get("AWZEAL_MTP_GGUF", ""),
                     help="Optional .mtp.gguf 1-layer PTQ1_0 Eagle/MTP draft head (~0.25 GiB) for drafter=mtp")
     ap.add_argument("--dflash2-path", default=os.environ.get("AWZEAL_DFLASH2_PATH", ""),
@@ -2026,6 +2030,9 @@ def main() -> int:
     ap.add_argument("--lora-init-without-apply", action="store_true",
                     help="Compatibility flag with llama.cpp (awzeal always defaults LoRA scale to 0.0)")
     args = ap.parse_args()
+    if args.kv_3fs_dir:
+        os.environ["AWZEAL_3FS_KV_DIR"] = args.kv_3fs_dir
+        os.environ["AWZEAL_3FS_KV_MAX_MB"] = str(args.kv_3fs_max_mb)
 
     engine = AwzealQwen4V2Engine(
         args.gguf,
@@ -2078,6 +2085,8 @@ def main() -> int:
         pass
     finally:
         sched._stop_ev.set()
+        if hasattr(sched, "_pkv") and hasattr(sched._pkv, "close"):
+            sched._pkv.close()
         srv.server_close()
     return 0
 
