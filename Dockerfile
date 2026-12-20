@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# Multi-target zero-PyTorch container for AitherCore (3B / 8B / 14B) on awzeal-core.
+# Multi-target zero-PyTorch container for the Aither Model Family
+# (AitherCore-3B/8B/14B, AitherBits-4B, AitherZeal-35B) on awzeal-core.
 #
 # Targets:
 #   - cuda (default): NVIDIA Turing/Ampere/Ada/Hopper/Blackwell (sm_75..sm_120)
@@ -66,10 +67,10 @@ WORKDIR /src
 COPY Makefile ./
 COPY src ./src
 COPY tests ./tests
-RUN make build/libawzeal_bonsai.so build/libawzeal_cuda.so build/bz_cli build/awzeal-bench \
+RUN make build/libawzeal_bonsai.so build/libawzeal_cuda.so build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so build/bz_cli build/awzeal-bench \
       CUDA_ARCHS="${CUDA_ARCHS}" \
     && install -d /opt/awzeal/out-bonsai \
-    && install -m 0755 build/libawzeal_bonsai.so build/libawzeal_cuda.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/
+    && install -m 0755 build/libawzeal_bonsai.so build/libawzeal_cuda.so build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so build/bz_cli build/awzeal-bench /opt/awzeal/out-bonsai/
 COPY python ./python
 RUN install -m 0644 python/*.py /opt/awzeal/ \
     && chmod 0755 /opt/awzeal/aithercore_docker_entrypoint.py
@@ -93,6 +94,7 @@ RUN apt-get update -qq && apt-get install -y --no-install-recommends \
     && mkdir -p /models
 COPY --from=build-cuda /opt/awzeal /opt/awzeal
 RUN ldd /opt/awzeal/out-bonsai/libawzeal_cuda.so && ! ldd /opt/awzeal/out-bonsai/libawzeal_cuda.so | grep "not found" \
+    && ldd /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so && ! ldd /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so | grep "not found" \
     && python3 /opt/awzeal/aithercore_docker_entrypoint.py --smoke-test
 EXPOSE 8000
 VOLUME ["/models"]
