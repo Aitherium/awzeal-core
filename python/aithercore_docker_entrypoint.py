@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Turnkey Docker entrypoint for AitherCore (3B / 8B / 14B) on awzeal-core.
+"""Turnkey Docker entrypoint for the Aither Model Family on awzeal-core.
 
-Resolves short model presets (`3b`, `8b`, `14b`, `3b-ptq2`, `8b-ptq2`, `14b-ptq2`)
-or a custom local `.gguf` path, downloads from HuggingFace into `/models` with
-SHA-256 verification, auto-detects NVIDIA CUDA vs. CPU, and execs `awzeal_serve.py`
-as an OpenAI-compatible API server on `http://0.0.0.0:${PORT}/v1`.
+Resolves built-in presets across AitherCore (3B / 8B / 14B), AitherBits (4B v2 / v3-Omni),
+and AitherZeal-35B (LB2 / 128E / v2.1 / Orchestrator / Engineer) — or a custom local
+``.gguf`` path — downloads from HuggingFace into ``/models`` with SHA-256 verification,
+selects the matching native C/CUDA engine (``awzeal_serve.py`` or ``awzeal_qwen4_v2_serve.py``),
+and execs an OpenAI-compatible API server on ``http://0.0.0.0:${PORT}/v1``.
 """
 from __future__ import annotations
 
@@ -17,48 +18,123 @@ from pathlib import Path
 from typing import Dict
 
 CATALOG: Dict[str, Dict[str, str]] = {
+    # ── AitherCore (Dense Hadamard — CPU & CUDA) ─────────────────────────────
     "3b": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-3B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-3B-Hadamard-Mixed.gguf",
         "sha256": "df367e4b25dd40097839ec0be6e8077c6d4a2c165440201fafe8c62aef3c9a71",
         "alias": "aithercore-3b-mixed",
-        "desc": "1.77 GiB · Q8_0-Attn + H_128 PTQ2_A32 · ~103 tok/s b=1",
+        "desc": "1.77 GiB · AitherCore-3B Q8_0-Attn + H_128 PTQ2_A32 · ~103 tok/s b=1",
     },
     "3b-ptq2": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-3B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-3B-Hadamard-PTQ2_A32.gguf",
         "sha256": "b90a25a543821a8748bd8a15696be3f21eed513aba167fbe91127bcfa889b473",
         "alias": "aithercore-3b-ptq2",
-        "desc": "1.20 GiB · Pure H_128 PTQ2_A32 · ~117 tok/s b=1",
+        "desc": "1.20 GiB · AitherCore-3B Pure H_128 PTQ2_A32 · ~117 tok/s b=1",
     },
     "8b": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-8B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-8B-Hadamard-Mixed.gguf",
         "sha256": "6185f9e1a0775dcd8f537785f86a84616aad15f754429d560e81cdbf132f175c",
         "alias": "aithercore-8b-mixed",
-        "desc": "3.98 GiB · Q8_0-Attn + H_128 PTQ2_A32 · 0.6397 AitherBench · ~46 tok/s b=1",
+        "desc": "3.98 GiB · AitherCore-8B Q8_0-Attn + H_128 PTQ2_A32 · 0.6397 AitherBench · ~46 tok/s b=1",
     },
     "8b-ptq2": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-8B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-8B-Hadamard-PTQ2_A32.gguf",
         "sha256": "43139a25fe52381a1c2b9a461d94e7748771c74dd2d1c66883b10208ed1087b3",
         "alias": "aithercore-8b-ptq2",
-        "desc": "2.99 GiB · Pure H_128 PTQ2_A32 · ~58 tok/s b=1",
+        "desc": "2.99 GiB · AitherCore-8B Pure H_128 PTQ2_A32 · ~58 tok/s b=1",
     },
     "14b": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-14B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-14B-Hadamard-Mixed.gguf",
         "sha256": "4c8774d3fad7a75957283eec70d3f52ceed1a304aedc445adf854ebe7ecb34b6",
         "alias": "aithercore-14b-mixed",
-        "desc": "6.04 GiB · Q8_0-Attn + H_128 PTQ2_A32 Flagship · 0.6636 AitherBench · ~31 tok/s b=1",
+        "desc": "6.04 GiB · AitherCore-14B Q8_0-Attn + H_128 PTQ2_A32 Flagship · 0.6636 AitherBench · ~31 tok/s b=1",
     },
     "14b-ptq2": {
+        "engine": "bonsai",
         "repo": "Aitherium/AitherCore-14B-Hadamard-PTQ2_A32",
         "filename": "AitherCore-14B-Hadamard-PTQ2_A32.gguf",
         "sha256": "8eec4ed82bb5e1e0196c641ab946499a0d7a3fe028b00a908e875ff227fba24d",
         "alias": "aithercore-14b-ptq2",
-        "desc": "4.57 GiB · Pure H_128 PTQ2_A32 · ~32 tok/s b=1",
+        "desc": "4.57 GiB · AitherCore-14B Pure H_128 PTQ2_A32 · ~32 tok/s b=1",
     },
+    # ── AitherBits (4B Edge / Omni — CPU & CUDA) ─────────────────────────────
+    "aitherbits-4b-omni": {
+        "engine": "bonsai",
+        "repo": "Aitherium/AitherBits-4B-v3-Omni",
+        "filename": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf",
+        "sha256": "475215361d12bd5661977426f3c5d2839916cee3aab791e8cc64036e645d3125",
+        "alias": "aitherbits-4b-v3-omni",
+        "desc": "1.40 GiB · AitherBits-4B-v3-Omni Hadamard PTQ2_A32 (CPU or GPU)",
+    },
+    "aitherbits-4b": {
+        "engine": "bonsai",
+        "repo": "Aitherium/AitherBits-4B-v2-PTQ1_0",
+        "filename": "AitherBits-4B-v2-Qwen35-PTQ1_0.gguf",
+        "sha256": "3b50ace7772c2f734a830ea460130c45f2d2ef26c703a49fd9d247cdfc6e5b48",
+        "alias": "aitherbits-4b-v2",
+        "desc": "2.39 GiB · AitherBits-4B-v2 Qwen3.5 Ternary PTQ1_0 (CPU or GPU)",
+    },
+    # ── AitherZeal-35B (Qwen4 35B-A3B MoE — NVIDIA CUDA, PLE streaming) ─────
+    "aitherzeal-35b-lb2": {
+        "engine": "qwen4_v2",
+        "repo": "Aitherium/AitherZeal-35B-v2-LB2-v2",
+        "filename": "AitherZeal-35B-v2-LB2-v2.gguf",
+        "sha256": "53b1cc51655e4080f90eda69f98c4a35583608b947bc0af53e259da7e3346327",
+        "alias": "aitherzeal-35b-lb2",
+        "desc": "5.21 GiB · AitherZeal-35B-LB2 sub-1-bit 35B MoE (3B active, 8 GB+ GPU)",
+    },
+    "aitherzeal-35b-128e": {
+        "engine": "qwen4_v2",
+        "repo": "Aitherium/AitherZeal-35B-Orchestrator-v2-PTQ1_0-MoTE",
+        "filename": "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf",
+        "sha256": "15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd",
+        "alias": "aitherzeal-35b-128e",
+        "desc": "18.61 GiB disk (~5.5 GiB VRAM via PLE) · AitherZeal-35B 128E MoTE (12 GB+ GPU)",
+    },
+    "aitherzeal-35b": {
+        "engine": "qwen4_v2",
+        "repo": "Aitherium/AitherZeal-35B-v2.1-PTQ1_0-MoTE",
+        "filename": "AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf",
+        "sha256": "803c874467dad2fce052e506d6e9902158dabe9e75a5de6ba4dd8c20cf112d1d",
+        "alias": "aitherzeal-35b-v2.1",
+        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B-v2.1 256E MoTE (16 GB+ GPU)",
+    },
+    "aitherzeal-35b-orchestrator": {
+        "engine": "qwen4_v2",
+        "repo": "Aitherium/AitherZeal-35B-Orchestrator-v2-PTQ1_0-MoTE",
+        "filename": "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf",
+        "sha256": "100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637",
+        "alias": "aitherzeal-35b-orchestrator",
+        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B Orchestrator v2 MoTE (16 GB+ GPU)",
+    },
+    "aitherzeal-35b-engineer": {
+        "engine": "qwen4_v2",
+        "repo": "Aitherium/AitherZeal-35B-Engineer-v1-Mixed",
+        "filename": "AitherZeal-35B-Engineer-v1-Mixed.gguf",
+        "sha256": "2c9662b3b254eaf6d72f273c469d0a968c683d5a4f7e2c152f6931c91da11d99",
+        "alias": "aitherzeal-35b-engineer",
+        "desc": "27.43 GiB disk (~14.3 GiB VRAM body) · AitherZeal-35B Engineer v1 Mixed (24 GB+ GPU)",
+    },
+}
+
+PRESET_ALIASES: Dict[str, str] = {
+    "aithercore-3b": "3b",
+    "aithercore-8b": "8b",
+    "aithercore-14b": "14b",
+    "bits": "aitherbits-4b-omni",
+    "zeal": "aitherzeal-35b",
+    "zeal-lb2": "aitherzeal-35b-lb2",
+    "zeal-128e": "aitherzeal-35b-128e",
 }
 
 
@@ -93,8 +169,9 @@ def _verify_or_stamp(path: Path, expected_sha: str) -> None:
     print(f"[aithercore] SHA-256 verified OK ({actual[:16]}...)", flush=True)
 
 
-def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str]:
-    key = model_spec.strip().lower()
+def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str, str]:
+    raw_key = model_spec.strip().lower()
+    key = PRESET_ALIASES.get(raw_key, raw_key)
     if key in CATALOG:
         entry = CATALOG[key]
         models_dir.mkdir(parents=True, exist_ok=True)
@@ -115,7 +192,7 @@ def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str]:
             )
         _verify_or_stamp(dest, entry["sha256"])
         alias = os.environ.get("MODEL_ALIAS", "").strip() or entry["alias"]
-        return dest, alias
+        return dest, alias, entry.get("engine", "bonsai")
 
     custom = Path(model_spec)
     if not custom.is_file():
@@ -125,7 +202,8 @@ def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str]:
             "or mount a local GGUF file path (e.g. /models/my-model.gguf)."
         )
     alias = os.environ.get("MODEL_ALIAS", "").strip() or custom.stem.lower()
-    return custom, alias
+    engine = os.environ.get("ENGINE", "bonsai").strip().lower()
+    return custom, alias, engine
 
 
 def _has_nvidia_gpu() -> bool:
@@ -138,20 +216,23 @@ def main() -> int:
     prefix = Path(os.environ.get("AWZEAL_PREFIX", "/opt/awzeal"))
     bonsai_so = prefix / "out-bonsai" / "libawzeal_bonsai.so"
     cuda_so = prefix / "out-bonsai" / "libawzeal_cuda.so"
+    qwen4_so = prefix / "out-bonsai" / "libawzeal_qwen4_v2.so"
     serve_py = prefix / "awzeal_serve.py"
+    qwen4_serve_py = prefix / "awzeal_qwen4_v2_serve.py"
 
     if "--smoke-test" in sys.argv:
         ctypes.CDLL(str(bonsai_so))
         print(
             f"[aithercore] SMOKE OK: libawzeal_bonsai.so loaded, "
-            f"cuda_so_present={cuda_so.is_file()}, presets={sorted(CATALOG.keys())}",
+            f"cuda_so={cuda_so.is_file()}, qwen4_v2_so={qwen4_so.is_file()}, "
+            f"presets={len(CATALOG)}",
             flush=True,
         )
         return 0
 
     if "--list-models" in sys.argv:
         for k, v in CATALOG.items():
-            print(f"  {k:10s} -> {v['filename']} ({v['desc']})")
+            print(f"  {k:28s} [{v['engine']:8s}] -> {v['filename']} ({v['desc']})")
         return 0
 
     model_spec = os.environ.get("MODEL", "8b").strip()
@@ -163,41 +244,69 @@ def main() -> int:
     threads = int(os.environ.get("THREADS", str(min(8, os.cpu_count() or 4))))
     gpu_permille = int(os.environ.get("GPU_PERMILLE", "1000"))
 
-    model_path, alias = _ensure_model(model_spec, models_dir)
+    model_path, alias, engine = _ensure_model(model_spec, models_dir)
 
-    cmd = [
-        sys.executable,
-        str(serve_py),
-        "--model",
-        str(model_path),
-        "--lib",
-        str(bonsai_so),
-        "--alias",
-        alias,
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--ctx",
-        str(ctx),
-        "--slots",
-        str(slots),
-        "--threads",
-        str(threads),
-    ]
-
-    if cuda_so.is_file() and _has_nvidia_gpu():
-        cmd.extend(["--cuda-lib", str(cuda_so), "--gpu-permille", str(gpu_permille)])
-        backend = f"CUDA (gpu_permille={gpu_permille})"
+    if engine == "qwen4_v2":
+        if not (qwen4_so.is_file() and _has_nvidia_gpu()):
+            raise RuntimeError(
+                f"Model {alias!r} requires the NVIDIA CUDA image (ghcr.io/aitherium/aithercore:latest) "
+                "with --gpus all (libawzeal_qwen4_v2.so)."
+            )
+        kv_quant = os.environ.get("KV_QUANT", "tq2").strip() or "tq2"
+        cmd = [
+            sys.executable,
+            str(qwen4_serve_py),
+            "--gguf",
+            str(model_path),
+            "--lib",
+            str(qwen4_so),
+            "--model-id",
+            alias,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--max-ctx",
+            str(max(ctx, 8192)),
+            "--n-slots",
+            str(slots),
+            "--kv-quant",
+            kv_quant,
+        ]
+        backend = f"CUDA Qwen4-v2 MoE (kv={kv_quant})"
     else:
-        backend = f"CPU ({threads} threads)"
+        cmd = [
+            sys.executable,
+            str(serve_py),
+            "--model",
+            str(model_path),
+            "--lib",
+            str(bonsai_so),
+            "--alias",
+            alias,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--ctx",
+            str(ctx),
+            "--slots",
+            str(slots),
+            "--threads",
+            str(threads),
+        ]
+        if cuda_so.is_file() and _has_nvidia_gpu():
+            cmd.extend(["--cuda-lib", str(cuda_so), "--gpu-permille", str(gpu_permille)])
+            backend = f"CUDA (gpu_permille={gpu_permille})"
+        else:
+            backend = f"CPU ({threads} threads)"
 
-    api_key = (os.environ.get("API_KEY") or os.environ.get("AWZEAL_API_TOKEN") or "").strip()
-    require_auth = os.environ.get("REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes")
-    if api_key:
-        os.environ["AWZEAL_API_TOKEN"] = api_key
-    elif not require_auth:
-        cmd.append("--no-auth")
+        api_key = (os.environ.get("API_KEY") or os.environ.get("AWZEAL_API_TOKEN") or "").strip()
+        require_auth = os.environ.get("REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes")
+        if api_key:
+            os.environ["AWZEAL_API_TOKEN"] = api_key
+        elif not require_auth:
+            cmd.append("--no-auth")
 
     extra = os.environ.get("EXTRA_ARGS", "").strip()
     if extra:
@@ -206,7 +315,7 @@ def main() -> int:
         cmd.extend(sys.argv[1:])
 
     print("=" * 72, flush=True)
-    print(f"  AitherCore on awzeal-core | {alias} ({backend})", flush=True)
+    print(f"  Aither Model Family on awzeal-core | {alias} ({backend})", flush=True)
     print(f"  Model:   {model_path} ({model_path.stat().st_size:,} B)", flush=True)
     print(f"  OpenAI:  http://localhost:{port}/v1/chat/completions", flush=True)
     print(f"  Health:  http://localhost:{port}/health", flush=True)
