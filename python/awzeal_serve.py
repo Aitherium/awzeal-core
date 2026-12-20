@@ -1353,6 +1353,8 @@ def _normalize_tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
 def _resolve_tool_choice(
     tools: list[dict[str, Any]] | None,
     tool_choice: Any = None,
+    *,
+    tool_format: str = "qwen35",
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Resolve OpenAI `tools` + `tool_choice` into (active_tools, system_directive)."""
     valid_tools = [_normalize_tool_schema(t) for t in (tools or []) if isinstance(t, dict)]
@@ -1371,10 +1373,13 @@ def _resolve_tool_choice(
         if target:
             matched = [t for t in valid_tools if t["function"]["name"] == target]
             chosen = matched if matched else valid_tools
-            directive = (
-                f'You MUST call the function "{target}" in this turn using the '
-                f"<tool_call><function={target}>...</function></tool_call> format."
-            )
+            if tool_format == "mistral3":
+                directive = f'You MUST call the function "{target}" in this turn.'
+            else:
+                directive = (
+                    f'You MUST call the function "{target}" in this turn using the '
+                    f"<tool_call><function={target}>...</function></tool_call> format."
+                )
             return chosen, directive
     return valid_tools, None
 
@@ -1944,6 +1949,121 @@ def _build_chat_segments(
     return segs
 
 
+_MISTRAL3_TOOL_CALL_INSTRUCTIONS = (
+    "You have access to tools that you can use to fetch information or perform actions. "
+    "When a user request requires live or external information covered by an available tool, "
+    "do NOT answer from memory — respond ONLY with a JSON tool call inside <tool_call> tags:\n"
+    '<tool_call>\n{"name": "function_name", "arguments": {"arg": "value"}}\n</tool_call>'
+)
+
+
+def _build_mistral3_chat_segments(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+) -> list[tuple[str, str]]:
+    """Render OpenAI chat messages + tools into native Mistral 3 / Tekken segments.
+
+    Follows the exact Ministral-3 / Mistral 3 GGUF chat template:
+      <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]
+      [INST]user[/INST]assistant[TOOL_CALLS]name[ARGS]{...}</s>[TOOL_RESULTS]...[/TOOL_RESULTS]
+    """
+    active_tools, tool_directive = _resolve_tool_choice(tools, tool_choice, tool_format="mistral3")
+    segs: list[tuple[str, str]] = [("special", "<s>")]
+
+    raw_msgs: list[dict[str, Any]] = []
+    for raw in messages or []:
+        if not isinstance(raw, dict):
+            continue
+        m = dict(raw)
+        role = str(m.get("role") or "user").strip().lower()
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            role = "user"
+        m["role"] = role
+        raw_msgs.append(m)
+
+    leading_sys_parts: list[str] = []
+    idx = 0
+    while idx < len(raw_msgs) and raw_msgs[idx]["role"] == "system":
+        txt = _extract_text_content(raw_msgs[idx].get("content")).strip()
+        if txt:
+            leading_sys_parts.append(txt)
+        idx += 1
+
+    if active_tools:
+        leading_sys_parts.append(_MISTRAL3_TOOL_CALL_INSTRUCTIONS)
+    if tool_directive:
+        leading_sys_parts.append(tool_directive)
+    if leading_sys_parts:
+        segs.extend([
+            ("special", "[SYSTEM_PROMPT]"),
+            ("text", "\n\n".join(leading_sys_parts)),
+            ("special", "[/SYSTEM_PROMPT]"),
+        ])
+
+    avail_emitted = False
+
+    def _emit_available_tools() -> None:
+        nonlocal avail_emitted
+        if active_tools and not avail_emitted:
+            segs.append(("special", "[AVAILABLE_TOOLS]"))
+            segs.append(("text", json.dumps(active_tools, ensure_ascii=False)))
+            segs.append(("special", "[/AVAILABLE_TOOLS]"))
+            avail_emitted = True
+
+    for m in raw_msgs[idx:]:
+        role = m["role"]
+        content = _extract_text_content(m.get("content"))
+        if role == "user":
+            _emit_available_tools()
+            segs.extend([
+                ("special", "[INST]"),
+                ("text", content),
+                ("special", "[/INST]"),
+            ])
+        elif role == "assistant":
+            if content:
+                segs.append(("text", content))
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    fn_name = str(fn.get("name") or "").strip()
+                    if not fn_name:
+                        continue
+                    args_obj = _parse_assistant_tc_args(fn.get("arguments"))
+                    args_json = json.dumps(args_obj, ensure_ascii=False)
+                    segs.extend([
+                        ("special", "[TOOL_CALLS]"),
+                        ("text", fn_name),
+                        ("special", "[ARGS]"),
+                        ("text", args_json),
+                    ])
+            segs.append(("special", "</s>"))
+        elif role == "tool":
+            segs.extend([
+                ("special", "[TOOL_RESULTS]"),
+                ("text", content),
+                ("special", "[/TOOL_RESULTS]"),
+            ])
+        elif role == "system":
+            if content.strip():
+                segs.extend([
+                    ("special", "[SYSTEM_PROMPT]"),
+                    ("text", content.strip()),
+                    ("special", "[/SYSTEM_PROMPT]"),
+                ])
+
+    if active_tools and not avail_emitted:
+        _emit_available_tools()
+
+    return segs
+
+
 def _format_tool_call_item(name: str, args_obj: Any) -> dict[str, Any]:
     if isinstance(args_obj, str):
         s = args_obj.strip()
@@ -2049,11 +2169,67 @@ def _parse_json_tool_objects(raw_body: str) -> list[dict[str, Any]]:
     return calls
 
 
+def _parse_mistral_tool_calls(
+    text: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract Mistral 3 Tekken `[TOOL_CALLS]name[ARGS]{...}` and `[TOOL_CALLS][{...}]` blocks."""
+    if not text or "[TOOL_CALLS]" not in text:
+        return text, []
+    first_idx = text.find("[TOOL_CALLS]")
+    prefix = text[:first_idx].strip()
+    segments = text[first_idx:].split("[TOOL_CALLS]")[1:]
+    calls: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder(strict=False)
+
+    for seg in segments:
+        s = seg.strip()
+        if not s:
+            continue
+        if "[ARGS]" in s:
+            head, raw_args = s.split("[ARGS]", 1)
+            call_id = ""
+            if "[CALL_ID]" in head:
+                fn_name, call_id = head.split("[CALL_ID]", 1)
+                fn_name = fn_name.strip()
+                call_id = call_id.strip()
+            else:
+                fn_name = head.strip()
+            if not fn_name:
+                continue
+            args_s = raw_args.strip()
+            for stop_tok in ("</s>", "[/TOOL_CALLS]"):
+                if stop_tok in args_s:
+                    args_s = args_s.split(stop_tok, 1)[0].strip()
+            if not args_s:
+                args_obj: Any = {}
+            else:
+                try:
+                    val, _ = decoder.raw_decode(args_s)
+                    args_obj = val
+                except Exception:
+                    args_obj = _parse_assistant_tc_args(args_s)
+            item = _format_tool_call_item(fn_name, args_obj)
+            if call_id:
+                item["id"] = call_id
+            calls.append(item)
+        else:
+            body = s
+            for stop_tok in ("</s>", "[/TOOL_CALLS]"):
+                if stop_tok in body:
+                    body = body.split(stop_tok, 1)[0].strip()
+            calls.extend(_parse_json_tool_objects(body))
+
+    if not calls:
+        return text, []
+    return prefix, calls
+
+
 def _parse_tool_calls(
     text: str,
     tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Extract Bonsai 2.5 / Qwen3.5 XML and JSON <tool_call> blocks into OpenAI tool_calls."""
+    """Extract Bonsai 2.5 / Qwen3.5 XML/JSON and Mistral 3 [TOOL_CALLS] blocks into OpenAI tool_calls."""
     if not text:
         return "", []
     param_schemas = _build_tool_param_schemas(tools)
@@ -2101,6 +2277,10 @@ def _parse_tool_calls(
                 calls.extend(block_calls)
                 remove_spans.append((fm.start(), fm.end()))
 
+    # 4. Mistral 3 Tekken [TOOL_CALLS]name[ARGS]{...} or [TOOL_CALLS][{...}]
+    if not calls and "[TOOL_CALLS]" in text:
+        return _parse_mistral_tool_calls(text, tools=tools)
+
     if not calls:
         return text, []
 
@@ -2120,11 +2300,11 @@ def _parse_tool_calls(
 class _StreamToolParser:
     """Incremental SSE parser separating reasoning_content, content, and tool_calls.
 
-    Never leaks partial <tool_call>, <function=, or </think> tags into delta.content,
-    and emits each parsed OpenAI tool_call immediately when its </tool_call> completes.
+    Never leaks partial <tool_call>, <function=, [TOOL_CALLS], or </think> tags into delta.content,
+    and emits each parsed OpenAI tool_call immediately when its delimiter completes.
     """
 
-    _OPEN_GUARD = 11  # max(len("<tool_call>"), len("<function="))
+    _OPEN_GUARD = 12  # max(len("<tool_call>"), len("<function="), len("[TOOL_CALLS]"))
 
     def __init__(self, tools: list[dict[str, Any]] | None = None, started_in_think: bool = False) -> None:
         self.tools = tools
@@ -2167,7 +2347,8 @@ class _StreamToolParser:
             if not self.in_tool_call:
                 idx_tc = self._buf.find("<tool_call>")
                 idx_fn = self._buf.find("<function=")
-                starts = [i for i in (idx_tc, idx_fn) if i >= 0]
+                idx_mc = self._buf.find("[TOOL_CALLS]")
+                starts = [i for i in (idx_tc, idx_fn, idx_mc) if i >= 0]
                 if starts:
                     pos = min(starts)
                     prefix = self._buf[:pos]
@@ -2176,7 +2357,12 @@ class _StreamToolParser:
                         self.emitted_content = True
                     self._buf = self._buf[pos:]
                     self.in_tool_call = True
-                    self._tc_end_tag = "</tool_call>" if self._buf.startswith("<tool_call>") else "</function>"
+                    if self._buf.startswith("<tool_call>"):
+                        self._tc_end_tag = "</tool_call>"
+                    elif self._buf.startswith("<function="):
+                        self._tc_end_tag = "</function>"
+                    else:
+                        self._tc_end_tag = "[TOOL_CALLS]"
                     continue
                 # Hold back tail so a partial tag split across chunks cannot leak
                 if len(self._buf) > self._OPEN_GUARD:
@@ -2192,6 +2378,24 @@ class _StreamToolParser:
                         self._buf = self._buf[-self._OPEN_GUARD:]
                 break
             else:
+                if self._tc_end_tag == "[TOOL_CALLS]":
+                    next_mc = self._buf.find("[TOOL_CALLS]", len("[TOOL_CALLS]"))
+                    if next_mc < 0:
+                        break
+                    block = self._buf[:next_mc]
+                    self._buf = self._buf[next_mc:]
+                    cleaned, calls = _parse_tool_calls(block, tools=self.tools)
+                    if cleaned:
+                        events.append(("content", cleaned))
+                        self.emitted_content = True
+                    if calls:
+                        for tc in calls:
+                            events.append(("tool_call", tc))
+                            self.emitted_tool_calls += 1
+                    else:
+                        events.append(("content", block))
+                        self.emitted_content = True
+                    continue
                 end_pos = self._buf.find(self._tc_end_tag)
                 if end_pos < 0:
                     break
@@ -2344,6 +2548,9 @@ class AwzealBonsaiEngine:
             self.lib.bz_embed_ids.restype = ctypes.c_int64
         self.lib.bz_piece.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_int64]
         self.lib.bz_piece.restype = ctypes.c_int64
+        if hasattr(self.lib, "bz_argmax"):
+            self.lib.bz_argmax.argtypes = [ctypes.c_void_p]
+            self.lib.bz_argmax.restype = ctypes.c_int64
         self.lib.bz_token_id.argtypes = [ctypes.c_char_p]
         self.lib.bz_token_id.restype = ctypes.c_int64
         if hasattr(self.lib, "bz_tokenize"):
@@ -2456,6 +2663,11 @@ class AwzealBonsaiEngine:
         _inst_id = int(self.lib.bz_token_id(b"[INST]"))
         _im_start_id = int(self.lib.bz_token_id(b"<|im_start|>"))
         self._is_mistral3 = (_inst_id >= 0 and _im_start_id < 0)
+        self._control_piece_map: dict[int, bytes] = {}
+        for _ctrl_tok in (b"[TOOL_CALLS]", b"[ARGS]", b"[CALL_ID]", b"[THINK]", b"[/THINK]"):
+            _ctid = int(self.lib.bz_token_id(_ctrl_tok))
+            if _ctid >= 0:
+                self._control_piece_map[_ctid] = _ctrl_tok
         eos_candidates = (b"<|im_end|>", b"<|endoftext|>", b"</s>") if self._is_mistral3 else (b"<|im_end|>", b"<|endoftext|>")
         for tok_s in eos_candidates:
             tid = int(self.lib.bz_token_id(tok_s))
@@ -3295,12 +3507,18 @@ class AwzealBonsaiEngine:
         rope_delta = int(total_kv - logical_pos)
         return all_emb, all_thw, rope_delta, total_kv
 
+    def _piece_bytes(self, tid: int, buf: Any = None) -> bytes:
+        b = buf if buf is not None else ctypes.create_string_buffer(256)
+        n_b = int(self.lib.bz_piece(tid, b, len(b)))
+        if n_b > 0:
+            return b.raw[:n_b]
+        return getattr(self, "_control_piece_map", {}).get(tid, b"")
+
     def _piece_str(self, tid: int) -> str:
         s = self._piece_cache.get(tid)
         if s is None:
-            buf = ctypes.create_string_buffer(256)
-            n_b = int(self.lib.bz_piece(tid, buf, 256))
-            s = buf.raw[:n_b].decode("utf-8", errors="replace") if n_b > 0 else ""
+            raw = self._piece_bytes(tid)
+            s = raw.decode("utf-8", errors="replace") if raw else ""
             if len(self._piece_cache) < 65536:
                 self._piece_cache[tid] = s
         return s
@@ -3432,52 +3650,32 @@ class AwzealBonsaiEngine:
     def _build_mistral3_chat_token_ids(
         self,
         messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> tuple[list[int], int]:
-        """Build native Mistral 3 / Tekken token IDs (<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST])."""
-        bos_id = self._get_special_id("<s>")
-        eos_id = self._get_special_id("</s>")
-        inst_s = self._get_special_id("[INST]")
-        inst_e = self._get_special_id("[/INST]")
-        sys_s = self._get_special_id("[SYSTEM_PROMPT]")
-        sys_e = self._get_special_id("[/SYSTEM_PROMPT]")
+        """Build native Mistral 3 / Tekken token IDs including [AVAILABLE_TOOLS], [TOOL_CALLS], [ARGS], [TOOL_RESULTS]."""
+        segs = _build_mistral3_chat_segments(messages, tools=tools, tool_choice=tool_choice)
         ids: list[int] = []
-        if bos_id >= 0:
-            ids.append(bos_id)
-        sys_parts: list[str] = []
-        convo: list[tuple[str, str]] = []
-        for m in messages:
-            role = str(m.get("role") or "user").strip().lower()
-            content = m.get("content")
-            if isinstance(content, list):
-                text = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-            else:
-                text = str(content or "")
-            if role == "system":
-                if text:
-                    sys_parts.append(text)
-            else:
-                convo.append((role, text))
-        if sys_parts:
-            sys_txt = "\n\n".join(sys_parts)
-            if sys_s >= 0 and sys_e >= 0:
-                ids.append(sys_s)
-                ids.extend(self._tokenize_raw(sys_txt))
-                ids.append(sys_e)
-            elif convo and convo[0][0] == "user":
-                convo[0] = ("user", f"{sys_txt}\n\n{convo[0][1]}")
-            else:
-                convo.insert(0, ("user", sys_txt))
-        for role, text in convo:
-            if role == "assistant":
-                ids.extend(self._tokenize_raw(text))
-                if eos_id >= 0:
-                    ids.append(eos_id)
-            else:
-                if inst_s >= 0:
-                    ids.append(inst_s)
-                ids.extend(self._tokenize_raw(text))
-                if inst_e >= 0:
-                    ids.append(inst_e)
+        text_buf: list[str] = []
+
+        def _flush_text() -> None:
+            if text_buf:
+                merged = "".join(text_buf)
+                text_buf.clear()
+                if merged:
+                    ids.extend(self._tokenize_raw(merged))
+
+        for kind, val in segs:
+            if kind == "special":
+                tid = self._get_special_id(val)
+                if tid >= 0:
+                    _flush_text()
+                    ids.append(tid)
+                elif val not in ("<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"):
+                    text_buf.append(val)
+            elif val:
+                text_buf.append(val)
+        _flush_text()
         return ids, len(ids)
 
     def _build_chat_token_ids_ex(
@@ -3491,7 +3689,7 @@ class AwzealBonsaiEngine:
         """Build native Qwen3.5 / Bonsai 2.5 or Mistral 3 token IDs with fail-closed assistant turn replay."""
         with self._lock:
             if getattr(self, "_is_mistral3", False):
-                return self._build_mistral3_chat_token_ids(messages)
+                return self._build_mistral3_chat_token_ids(messages, tools=tools, tool_choice=tool_choice)
             return _tokenize_chat_with_replay(
                 messages,
                 think=think,
@@ -4304,8 +4502,8 @@ class AwzealBonsaiEngine:
                 req["recent_ids"].append(tid)
                 if len(req["recent_ids"]) > 256:
                     del req["recent_ids"][:-256]
-                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
-                ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                raw_b = self._piece_bytes(tid, piece_buf)
+                ch = req["utf8_dec"].decode(raw_b, final=False) if raw_b else ""
                 req["n_gen"] = 1
                 req["acc"] = ch
                 req["last_tok"] = tid
@@ -4478,8 +4676,8 @@ class AwzealBonsaiEngine:
                             req["n_gen"] = next_ngen
                             req["last_tok"] = tid
 
-                        n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
-                        ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                        raw_b = self._piece_bytes(tid, piece_buf)
+                        ch = req["utf8_dec"].decode(raw_b, final=False) if raw_b else ""
                         req["acc"] += ch
                         hit_stop, ch_out = _check_stop_seqs(req, ch)
                         if hit_stop:
@@ -4551,8 +4749,8 @@ class AwzealBonsaiEngine:
                 req["recent_ids"].append(tid)
                 if len(req["recent_ids"]) > 256:
                     del req["recent_ids"][:-256]
-                n_b = int(self.lib.bz_piece(tid, piece_buf, 256))
-                ch = req["utf8_dec"].decode(piece_buf.raw[:n_b], final=False) if n_b > 0 else ""
+                raw_b = self._piece_bytes(tid, piece_buf)
+                ch = req["utf8_dec"].decode(raw_b, final=False) if raw_b else ""
                 req["n_gen"] += 1
                 req["acc"] += ch
                 req["last_tok"] = tid
@@ -4590,8 +4788,11 @@ class AwzealBonsaiEngine:
         tool_choice: Any = None,
         think: bool = False,
     ) -> str:
-        """Render native Bonsai 2.5 / Qwen3.5 chat prompt string (for inspection & legacy paths)."""
-        segs = _build_chat_segments(messages, think=think, tools=tools, tool_choice=tool_choice)
+        """Render native Bonsai 2.5 / Qwen3.5 or Mistral 3 chat prompt string (for inspection & legacy paths)."""
+        if getattr(self, "_is_mistral3", False):
+            segs = _build_mistral3_chat_segments(messages, tools=tools, tool_choice=tool_choice)
+        else:
+            segs = _build_chat_segments(messages, think=think, tools=tools, tool_choice=tool_choice)
         return "".join(val for _kind, val in segs)
 
     def draft_step(self, ids: list[int], k: int = 4, reset: bool = False, restore_pos: int | None = None) -> list[int]:
@@ -4733,8 +4934,8 @@ class AwzealBonsaiEngine:
                 if tid in self._eos_ids or n_gen >= max_tokens:
                     hit_stop = True
                     break
-                n = int(self.lib.bz_piece(tid, buf, 256))
-                chunk = buf.raw[:n].decode("utf-8", errors="replace") if n > 0 else ""
+                raw_b = self._piece_bytes(tid, buf)
+                chunk = raw_b.decode("utf-8", errors="replace") if raw_b else ""
                 n_gen += 1
                 acc_text += chunk
                 for s in stop_seqs:
@@ -5000,6 +5201,8 @@ class AwzealBonsaiEngine:
                 chunk_n = min(256, n_prompt - pos)
                 want = 1 if (pos + chunk_n == n_prompt) else 0
                 logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
+                if not logits:
+                    raise RuntimeError(f"bz_eval failed during prefill at pos={pos}")
                 pos += chunk_n
             t_prefill = max(1e-6, time.monotonic() - t_prefill0)
             n_gen = 0
@@ -5007,26 +5210,30 @@ class AwzealBonsaiEngine:
             acc_text = ""
             next_arr = (ctypes.c_int32 * 1)()
             utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+            has_bz_argmax = hasattr(self.lib, "bz_argmax")
             while n_gen < max_tokens and pos < self.ctx:
                 if temperature <= 0.0:
-                    arr_f = ctypes.cast(logits, ctypes.POINTER(ctypes.c_float))
-                    best_tid = 0
-                    best_val = arr_f[0]
-                    for vi in range(1, self.vocab_size):
-                        v = arr_f[vi]
-                        if v > best_val:
-                            best_val = v
-                            best_tid = vi
-                    tid = best_tid
+                    if has_bz_argmax:
+                        tid = int(self.lib.bz_argmax(logits))
+                    else:
+                        arr_f = ctypes.cast(logits, ctypes.POINTER(ctypes.c_float))
+                        best_tid = 0
+                        best_val = arr_f[0]
+                        for vi in range(1, self.vocab_size):
+                            v = arr_f[vi]
+                            if v > best_val:
+                                best_val = v
+                                best_tid = vi
+                        tid = best_tid
                 else:
                     tid = _sample_top_p(logits, self.vocab_size, temperature, top_p, rng)
-                if tid in self._eos_ids:
+                if tid < 0 or tid in self._eos_ids:
                     tail_ch = utf8_dec.decode(b"", final=True)
                     if tail_ch:
                         yield tail_ch, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
                     break
-                n = int(self.lib.bz_piece(tid, buf, 256))
-                chunk = utf8_dec.decode(buf.raw[:n], final=False) if n > 0 else ""
+                raw_b = self._piece_bytes(tid, buf)
+                chunk = utf8_dec.decode(raw_b, final=False) if raw_b else ""
                 n_gen += 1
                 acc_text += chunk
                 hit_stop = False
@@ -5045,6 +5252,8 @@ class AwzealBonsaiEngine:
                     break
                 next_arr[0] = tid
                 logits = self.lib.bz_eval(next_arr, 1, pos, 1)
+                if not logits:
+                    raise RuntimeError(f"bz_eval failed during decode at pos={pos}")
                 pos += 1
 
 
@@ -7963,7 +8172,8 @@ def make_handler(
                         self.send_header("X-Awzeal-Shed", shed_mode)
                     self.end_headers()
 
-                    parser = _StreamToolParser(tools=active_tools, started_in_think=think)
+                    started_in_think = bool(think and not getattr(engine, "_is_mistral3", False))
+                    parser = _StreamToolParser(tools=active_tools, started_in_think=started_in_think)
                     tc_index = 0
                     last_np = last_ng = 0
                     last_td = 1e-6
@@ -8215,7 +8425,8 @@ def make_handler(
                     return
 
                 text = "".join(chunks)
-                reasoning_content, visible_text = _split_thinking(text, started_in_think=think)
+                started_in_think = bool(think and not getattr(engine, "_is_mistral3", False))
+                reasoning_content, visible_text = _split_thinking(text, started_in_think=started_in_think)
                 if active_tools:
                     cleaned, tool_calls = _parse_tool_calls(visible_text, tools=active_tools)
                 else:

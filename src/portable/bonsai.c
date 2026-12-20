@@ -320,6 +320,7 @@ static void *ar_alloc(u64 n) {
 
 #define TYPE_F32      0
 #define TYPE_Q8_0     8    /* ggml Q8_0: f16 d + 32 int8 per 32 weights; never Hadamard-folded (AitherBits mixed) */
+#define TYPE_Q4_K     12   /* ggml Q4_K: 144 B per 256 weights (= 72 B per 128); K % 256 == 0 */
 #define TYPE_Q6_K     14   /* ggml Q6_K: 210 B per 256 weights (= 105 B per 128); K % 256 == 0 */
 #define TYPE_Q1_0     41   /* Bonsai 1: f16 d + 16 bytes of sign bits (LSB first), +-d */
 #define TYPE_Q2_0     42   /* legacy Prism 2-bit: byte-identical to PQ2_0 */
@@ -330,11 +331,12 @@ static void *ar_alloc(u64 n) {
 #define Q1_BLK        18
 #define PTQ1_BLK      28
 #define PTQ2_A32_BLK  40
+#define Q4K_BLK       144  /* 256 weights -> 72 B per 128 weights */
 #define Q6K_BLK       210  /* 256 weights -> 105 B per 128 weights */
 #define Q8_SUB        34   /* one 32-weight Q8_0 sub-block */
 #define Q8_BLK        136  /* 4 Q8_0 sub-blocks = 128 weights */
 
-/* bytes per 128-weight block, 0 = not a matmul format this engine runs (Q6_K requires K % 256 == 0) */
+/* bytes per 128-weight block, 0 = not a matmul format this engine runs (Q4_K/Q6_K require K % 256 == 0) */
 static i64 blk_bytes(u32 t) {
     switch (t) {
     case TYPE_PQ2_0: case TYPE_Q2_0: return PQ_BLK;
@@ -342,14 +344,15 @@ static i64 blk_bytes(u32 t) {
     case TYPE_PTQ2_A32: return PTQ2_A32_BLK;
     case TYPE_Q1_0: return Q1_BLK;
     case TYPE_Q8_0: return Q8_BLK;
+    case TYPE_Q4_K: return 72;
     case TYPE_Q6_K: return 105;
     default: return 0;
     }
 }
 /* activation layout the format's kernel consumes: 0 = 2-bit interleave (PQ2_0/Q2_0), 1 = grouped,
- * 2 = natural element order (Q8_0, PTQ2_A32, Q6_K) */
+ * 2 = natural element order (Q8_0, PTQ2_A32, Q4_K, Q6_K) */
 static int blk_nat(u32 t) {
-    return (t == TYPE_Q8_0 || t == TYPE_PTQ2_A32 || t == TYPE_Q6_K) ? 2 : (t == TYPE_PTQ1_0 || t == TYPE_Q1_0);
+    return (t == TYPE_Q8_0 || t == TYPE_PTQ2_A32 || t == TYPE_Q4_K || t == TYPE_Q6_K) ? 2 : (t == TYPE_PTQ1_0 || t == TYPE_Q1_0);
 }
 
 typedef struct {
@@ -711,7 +714,7 @@ static wt_t get_w(const char *name, i64 ne0, i64 ne1) {
     if (t->nd != 2 || ne0 <= 0 || ne1 <= 0 || t->ne[0] != (u64)ne0 || t->ne[1] != (u64)ne1) { g_err = E_SHAPE; return w; }
     if (!blk_bytes(t->type) && t->type != TYPE_F32) { g_err = E_FORMAT; return w; }
     if (t->type != TYPE_F32 && ne0 % 128) { g_err = E_SHAPE; return w; }
-    if (t->type == TYPE_Q6_K && ne0 % 256) { g_err = E_SHAPE; return w; }
+    if ((t->type == TYPE_Q4_K || t->type == TYPE_Q6_K) && ne0 % 256) { g_err = E_SHAPE; return w; }
     u64 tb = t_bytes(t);
     if (t->off > UINT64_MAX - g_data_start || tb == UINT64_MAX) { g_err = E_PARTS; return w; }
     w.data = file_ptr(g_data_start + t->off, tb);
@@ -751,7 +754,7 @@ static wt_t get_layer_w(const char *name, i64 ne0, i64 ne1, u64 *out_off, u64 *m
     if (t->nd != 2 || ne0 <= 0 || ne1 <= 0 || t->ne[0] != (u64)ne0 || t->ne[1] != (u64)ne1) { g_err = E_SHAPE; return w; }
     if (!blk_bytes(t->type) && t->type != TYPE_F32) { g_err = E_FORMAT; return w; }
     if (t->type != TYPE_F32 && ne0 % 128) { g_err = E_SHAPE; return w; }
-    if (t->type == TYPE_Q6_K && ne0 % 256) { g_err = E_SHAPE; return w; }
+    if ((t->type == TYPE_Q4_K || t->type == TYPE_Q6_K) && ne0 % 256) { g_err = E_SHAPE; return w; }
     u64 tb = t_bytes(t);
     if (t->off > UINT64_MAX - g_data_start || tb == UINT64_MAX) { g_err = E_PARTS; return w; }
     u64 foff = g_data_start + t->off;
@@ -963,6 +966,37 @@ static void dequant_row(const u8 *row, u32 type, i64 K, float *x) {
                     dst[4 * j + 1] = (float)((q >> 2) & 3u) * sub_d - sub_m;
                     dst[4 * j + 2] = (float)((q >> 4) & 3u) * sub_d - sub_m;
                     dst[4 * j + 3] = (float)((q >> 6) & 3u) * sub_d - sub_m;
+                }
+            }
+        }
+        return;
+    }
+    if (type == TYPE_Q4_K) { /* ggml dequantize_row_q4_K: 144 B / 256 elems */
+        for (i64 b = 0; b < K / 256; b++) {
+            const u8 *blk = row + b * Q4K_BLK;
+            const float d    = f16_to_f32((u16)(blk[0] | ((u16)blk[1] << 8)));
+            const float dmin = f16_to_f32((u16)(blk[2] | ((u16)blk[3] << 8)));
+            const u8 *sc = blk + 4;
+            const u8 *qs = blk + 16;
+            u8 ls[8], lm[8];
+            for (int i = 0; i < 4; i++) {
+                ls[i]     = sc[i] & 63u;
+                lm[i]     = sc[i + 4] & 63u;
+                ls[i + 4] = (u8)((sc[i + 8] & 0x0Fu) | ((sc[i] >> 6) << 4));
+                lm[i + 4] = (u8)((sc[i + 8] >> 4)   | ((sc[i + 4] >> 6) << 4));
+            }
+            float *dst = x + b * 256;
+            for (int g = 0; g < 4; g++) {
+                const float d0 = d    * (float)ls[2 * g];
+                const float m0 = dmin * (float)lm[2 * g];
+                const float d1 = d    * (float)ls[2 * g + 1];
+                const float m1 = dmin * (float)lm[2 * g + 1];
+                const u8 *qg = qs + g * 32;
+                float *o0 = dst + (2 * g) * 32;
+                float *o1 = dst + (2 * g + 1) * 32;
+                for (int j = 0; j < 32; j++) {
+                    o0[j] = d0 * (float)(qg[j] & 0x0Fu) - m0;
+                    o1[j] = d1 * (float)(qg[j] >> 4)    - m1;
                 }
             }
         }
@@ -1579,6 +1613,50 @@ static void mm_q8_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, floa
 static void mm_ptq2_a32_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
                              i64 r0, i64 r1) {
     const i64 nb = w->ne0 / 128;
+#if defined(__x86_64__)
+    const __m128i m3_128 = _mm_set1_epi8(3);
+    const __m256i ones   = _mm256_set1_epi16(1);
+    __m256 acc[BZ_TMAX];
+    float  macc[BZ_TMAX];
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb * PTQ2_A32_BLK;
+        for (i64 t = 0; t < T; t++) { acc[t] = _mm256_setzero_ps(); macc[t] = 0.0f; }
+        for (i64 b = 0; b < nb; b++) {
+            const u8 *wb = wr + b * PTQ2_A32_BLK;
+            const float d0  = f16_to_f32((u16)(wb[0] | ((u16)wb[1] << 8))) * (1.0f / 15.0f);
+            const float dm0 = f16_to_f32((u16)(wb[2] | ((u16)wb[3] << 8))) * (1.0f / 15.0f);
+            const u8 *sc_mn = wb + 4;
+            const u8 *qs    = wb + 8;
+            __m256i w32[4];
+            float sub_d[4], sub_m[4];
+            for (int s = 0; s < 4; s++) {
+                sub_d[s] = d0  * (float)(sc_mn[s] & 0x0Fu);
+                sub_m[s] = dm0 * (float)(sc_mn[s] >> 4);
+                __m128i raw  = _mm_loadl_epi64((const __m128i *)(qs + s * 8));
+                __m128i q0   = _mm_and_si128(raw, m3_128);
+                __m128i q1   = _mm_and_si128(_mm_srli_epi16(raw, 2), m3_128);
+                __m128i q2   = _mm_and_si128(_mm_srli_epi16(raw, 4), m3_128);
+                __m128i q3   = _mm_and_si128(_mm_srli_epi16(raw, 6), m3_128);
+                __m128i p01  = _mm_unpacklo_epi8(q0, q1);
+                __m128i p23  = _mm_unpacklo_epi8(q2, q3);
+                __m128i lo16 = _mm_unpacklo_epi16(p01, p23);
+                __m128i hi16 = _mm_unpackhi_epi16(p01, p23);
+                w32[s] = _mm256_inserti128_si256(_mm256_castsi128_si256(lo16), hi16, 1);
+            }
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb = xq + t * xstride + b;
+                for (int s = 0; s < 4; s++) {
+                    __m256i p = _mm256_maddubs_epi16(w32[s], _mm256_load_si256((const __m256i *)(xb->q + 32 * s)));
+                    __m256  f = _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones));
+                    acc[t]    = _mm256_fmadd_ps(_mm256_set1_ps(sub_d[s] * xb->sv[2 * s]), f, acc[t]);
+                    macc[t]  += sub_m[s] * (xb->cv[2 * s] + xb->cv[2 * s + 1]);
+                }
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = hsum8(acc[t]) - macc[t];
+    }
+#else
     for (i64 r = r0; r < r1; r++) {
         const u8 *wr = w->data + r * nb * PTQ2_A32_BLK;
         for (i64 t = 0; t < T; t++) {
@@ -1608,6 +1686,108 @@ static void mm_ptq2_a32_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T
             out[t * ostride + r] = acc;
         }
     }
+#endif
+}
+
+/* out[t*ostride + r] = W[r] . x[t], W Q4_K [K, M] (144 B / 256 elems), natural Q8_0 acts (blk_nat 2) */
+static void mm_q4k_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
+                        i64 r0, i64 r1) {
+    const i64 nb256 = w->ne0 / 256;
+#if defined(__x86_64__)
+    const __m256i m0f  = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[BZ_TMAX];
+    float  macc[BZ_TMAX];
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+        for (i64 t = 0; t < T; t++) { acc[t] = _mm256_setzero_ps(); macc[t] = 0.0f; }
+        for (i64 b = 0; b < nb256; b++) {
+            const u8 *blk = wr + b * Q4K_BLK;
+            const float d    = f16_to_f32((u16)(blk[0] | ((u16)blk[1] << 8)));
+            const float dmin = f16_to_f32((u16)(blk[2] | ((u16)blk[3] << 8)));
+            const u8 *sc = blk + 4;
+            const u8 *qs = blk + 16;
+            float ds[8], ms[8];
+            for (int i = 0; i < 4; i++) {
+                u8 s0 = sc[i] & 63u;
+                u8 m0 = sc[i + 4] & 63u;
+                u8 s4 = (u8)((sc[i + 8] & 0x0Fu) | ((sc[i] >> 6) << 4));
+                u8 m4 = (u8)((sc[i + 8] >> 4)   | ((sc[i + 4] >> 6) << 4));
+                ds[i]     = d    * (float)s0;
+                ms[i]     = dmin * (float)m0;
+                ds[i + 4] = d    * (float)s4;
+                ms[i + 4] = dmin * (float)m4;
+            }
+            __m256i qlo[4], qhi[4];
+            for (int g = 0; g < 4; g++) {
+                __m256i q32 = _mm256_loadu_si256((const __m256i *)(qs + g * 32));
+                qlo[g] = _mm256_and_si256(q32, m0f);
+                qhi[g] = _mm256_and_si256(_mm256_srli_epi16(q32, 4), m0f);
+            }
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb0 = xq + t * xstride + 2 * b;
+                const qblk_t *xb1 = xb0 + 1;
+                for (int g = 0; g < 4; g++) {
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int s0 = (g & 1) * 2;
+                    const int s1 = s0 + 1;
+                    __m256i p0 = _mm256_maddubs_epi16(qlo[g], _mm256_load_si256((const __m256i *)(xb->q + 32 * s0)));
+                    __m256i p1 = _mm256_maddubs_epi16(qhi[g], _mm256_load_si256((const __m256i *)(xb->q + 32 * s1)));
+                    __m256  f0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p0, ones));
+                    __m256  f1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p1, ones));
+                    acc[t]  = _mm256_fmadd_ps(_mm256_set1_ps(ds[2 * g]     * xb->sv[2 * s0]), f0, acc[t]);
+                    acc[t]  = _mm256_fmadd_ps(_mm256_set1_ps(ds[2 * g + 1] * xb->sv[2 * s1]), f1, acc[t]);
+                    macc[t] += ms[2 * g]     * (xb->cv[2 * s0] + xb->cv[2 * s0 + 1])
+                             + ms[2 * g + 1] * (xb->cv[2 * s1] + xb->cv[2 * s1 + 1]);
+                }
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = hsum8(acc[t]) - macc[t];
+    }
+#else
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+        for (i64 t = 0; t < T; t++) {
+            float acc = 0.0f;
+            for (i64 b = 0; b < nb256; b++) {
+                const u8 *blk = wr + b * Q4K_BLK;
+                const float d    = f16_to_f32((u16)(blk[0] | ((u16)blk[1] << 8)));
+                const float dmin = f16_to_f32((u16)(blk[2] | ((u16)blk[3] << 8)));
+                const u8 *sc = blk + 4;
+                const u8 *qs = blk + 16;
+                u8 ls[8], lm[8];
+                for (int i = 0; i < 4; i++) {
+                    ls[i]     = sc[i] & 63u;
+                    lm[i]     = sc[i + 4] & 63u;
+                    ls[i + 4] = (u8)((sc[i + 8] & 0x0Fu) | ((sc[i] >> 6) << 4));
+                    lm[i + 4] = (u8)((sc[i + 8] >> 4)   | ((sc[i + 4] >> 6) << 4));
+                }
+                const qblk_t *xb0 = xq + t * xstride + 2 * b;
+                const qblk_t *xb1 = xb0 + 1;
+                for (int g = 0; g < 4; g++) {
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int s0 = (g & 1) * 2;
+                    const int s1 = s0 + 1;
+                    const u8 *qg = qs + g * 32;
+                    const i8 *x0 = xb->q + 32 * s0;
+                    const i8 *x1 = xb->q + 32 * s1;
+                    int dot0 = 0, sum0 = 0, dot1 = 0, sum1 = 0;
+                    for (int j = 0; j < 32; j++) {
+                        int xv0 = (int)x0[j], xv1 = (int)x1[j];
+                        dot0 += (int)(qg[j] & 0x0Fu) * xv0;
+                        sum0 += xv0;
+                        dot1 += (int)(qg[j] >> 4) * xv1;
+                        sum1 += xv1;
+                    }
+                    acc += xb->sv[2 * s0] * (d * (float)ls[2 * g]     * (float)dot0 - dmin * (float)lm[2 * g]     * (float)sum0)
+                         + xb->sv[2 * s1] * (d * (float)ls[2 * g + 1] * (float)dot1 - dmin * (float)lm[2 * g + 1] * (float)sum1);
+                }
+            }
+            out[t * ostride + r] = acc;
+        }
+    }
+#endif
 }
 
 /* out[t*ostride + r] = W[r] . x[t], W Q6_K [K, M] (210 B / 256 elems), natural Q8_0 acts (blk_nat 2) */
@@ -1660,6 +1840,7 @@ static void mm_q6k_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, flo
 static void mm_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride, i64 r0, i64 r1) {
     if (w->type == TYPE_Q8_0) mm_q8_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else if (w->type == TYPE_PTQ2_A32) mm_ptq2_a32_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    else if (w->type == TYPE_Q4_K) mm_q4k_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else if (w->type == TYPE_Q6_K) mm_q6k_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else if (blk_nat(w->type)) mm_nat_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else mm_pq2_rows(w, xq, xstride, T, out, ostride, r0, r1);
