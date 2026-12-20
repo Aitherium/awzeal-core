@@ -559,13 +559,20 @@ def test_parse_mistral_tool_calls_native_args_call_id_and_json():
     assert calls[1]["function"]["name"] == "read_file"
     assert json.loads(calls[1]["function"]["arguments"]) == {"path": "README.md"}
 
-    # 3. Mistral JSON array / nested function payload
+    # 3. Mistral JSON array / nested function payload + method/params alias keys
     raw_json = '[TOOL_CALLS][{"name": "list_files", "arguments": {"path": "src"}}]'
     cleaned, calls = az._parse_tool_calls(raw_json, tools=SAMPLE_TOOLS)
     assert cleaned == ""
     assert len(calls) == 1
     assert calls[0]["function"]["name"] == "list_files"
     assert json.loads(calls[0]["function"]["arguments"]) == {"path": "src"}
+
+    raw_method = '<tool_call>\n{"method": "get_weather", "arguments": {"location": "Tokyo", "unit": "celsius"}}\n</tool_call>'
+    cleaned, calls = az._parse_tool_calls(raw_method)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo", "unit": "celsius"}
 
 
 def test_stream_tool_parser_mistral_split_chunks():

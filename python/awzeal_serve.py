@@ -2161,10 +2161,10 @@ def _parse_json_tool_objects(raw_body: str) -> list[dict[str, Any]]:
         if not isinstance(obj, dict):
             continue
         fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
-        name = str(fn.get("name") or "").strip()
+        name = str(fn.get("name") or fn.get("method") or fn.get("tool") or fn.get("function_name") or "").strip()
         if not name:
             continue
-        args = fn.get("arguments", fn.get("parameters", {}))
+        args = fn.get("arguments", fn.get("parameters", fn.get("params", fn.get("args", {}))))
         calls.append(_format_tool_call_item(name, args))
     return calls
 
