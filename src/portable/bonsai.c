@@ -514,6 +514,10 @@ static void bz_lora_apply_cpu(int layer, int target, const float *x, i64 xstride
 /* runtime state */
 static i64 g_ctx;
 static u16 *g_kcache, *g_vcache;   /* [n_attn][ctx][n_head_kv*head_dim] f16 */
+static u8  *g_kcache_q, *g_vcache_q; /* [n_attn][ctx][n_head_kv][head_dim/4] 1.58-bit Hadamard TurboQuant trits */
+static u16 *g_kcache_s, *g_vcache_s; /* [n_attn][ctx][n_head_kv] f16 TurboQuant scales */
+static int  g_kv_quant_req = 0;    /* caller preference: 0=fp16, 1=tq2 */
+static int  g_kv_quant = 0;        /* effective CPU KV mode after bz_init: 0=fp16, 1=tq2 */
 static float *g_ssm;               /* [n_rec][dt_rank][d_state][d_state], s[j*S+i] = S[i][j] */
 static float *g_conv;              /* [n_rec][conv_k-1][conv_ch] oldest first */
 static float *g_logits;
@@ -2208,6 +2212,25 @@ static void embed(i32 id, float *x) {
     }
 }
 
+static void tq2_pack_head(const float *src, u8 *dst_q, u16 *dst_s, i64 D) {
+    float tmp[512];
+    for (i64 i = 0; i < D; i++) tmp[i] = src[i];
+    fwht_n(tmp, D);
+    float sum_abs = 0.0f;
+    for (i64 i = 0; i < D; i++) sum_abs += tmp[i] < 0.0f ? -tmp[i] : tmp[i];
+    const float mean_abs = sum_abs / (float)D;
+    const float thresh = 0.70f * mean_abs;
+    const float sc = 1.45f * mean_abs;
+    for (i64 i = 0; i < D; i += 4) {
+        const u8 c0 = (tmp[i]     > thresh) ? 2u : ((tmp[i]     < -thresh) ? 0u : 1u);
+        const u8 c1 = (tmp[i + 1] > thresh) ? 2u : ((tmp[i + 1] < -thresh) ? 0u : 1u);
+        const u8 c2 = (tmp[i + 2] > thresh) ? 2u : ((tmp[i + 2] < -thresh) ? 0u : 1u);
+        const u8 c3 = (tmp[i + 3] > thresh) ? 2u : ((tmp[i + 3] < -thresh) ? 0u : 1u);
+        dst_q[i >> 2] = (u8)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+    *dst_s = f32_to_f16(sc);
+}
+
 static void attn_layer(i64 il, const layer_t *L, i64 T, i64 pos) {
     const i64 E = M.n_embd, H = M.n_head, HK = M.n_head_kv, D = M.head_dim;
     const i64 QW = M.dense ? H * D : H * D * 2, KW = HK * D, OW = H * D;
@@ -2223,8 +2246,13 @@ static void attn_layer(i64 il, const layer_t *L, i64 T, i64 pos) {
     matmul(&L->wv, T, b_v, KW);
     bz_lora_apply_cpu((int)il, BZ_LORA_ATTN_V, b_xn, E, T, b_v, KW);
     if (g_eval_err) return;
+    const i64 D4 = D >> 2;
     u16 *kc = g_kcache + (i64)L->slot * g_ctx * KW;
     u16 *vc = g_vcache + (i64)L->slot * g_ctx * KW;
+    u8  *kc_q = g_kv_quant ? (g_kcache_q + (i64)L->slot * g_ctx * HK * D4) : 0;
+    u8  *vc_q = g_kv_quant ? (g_vcache_q + (i64)L->slot * g_ctx * HK * D4) : 0;
+    u16 *kc_s = g_kv_quant ? (g_kcache_s + (i64)L->slot * g_ctx * HK) : 0;
+    u16 *vc_s = g_kv_quant ? (g_vcache_s + (i64)L->slot * g_ctx * HK) : 0;
     for (i64 t = 0; t < T; t++) {
         const i64 pcur = pos + t;
         float q_l4_scale = 1.0f;
@@ -2245,15 +2273,23 @@ static void attn_layer(i64 il, const layer_t *L, i64 T, i64 pos) {
             if (L->k_norm) rmsnorm(k + h * D, k + h * D, L->k_norm, D, M.eps);
             rope(k + h * D, pcur);
         }
-        u16 *kd = kc + (pos + t) * KW, *vd = vc + (pos + t) * KW;
+        if (g_kv_quant) {
+            for (i64 h = 0; h < HK; h++) {
+                const i64 hidx = pcur * HK + h;
+                tq2_pack_head(k + h * D, kc_q + hidx * D4, kc_s + hidx, D);
+                tq2_pack_head(v + h * D, vc_q + hidx * D4, vc_s + hidx, D);
+            }
+        } else {
+            u16 *kd = kc + (pos + t) * KW, *vd = vc + (pos + t) * KW;
 #if defined(__x86_64__)
-        for (i64 i = 0; i < KW; i += 8) {
-            _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), 0));
-            _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), 0));
-        }
+            for (i64 i = 0; i < KW; i += 8) {
+                _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), 0));
+                _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), 0));
+            }
 #else
-        for (i64 i = 0; i < KW; i++) { kd[i] = f32_to_f16(k[i]); vd[i] = f32_to_f16(v[i]); }
+            for (i64 i = 0; i < KW; i++) { kd[i] = f32_to_f16(k[i]); vd[i] = f32_to_f16(v[i]); }
 #endif
+        }
     }
     const float kq_scale = 1.0f / f_sqrt((float)D);
     const i64 grp = H / HK;
@@ -2266,39 +2302,82 @@ static void attn_layer(i64 il, const layer_t *L, i64 T, i64 pos) {
             const float *gate = q + D;
             const i64 kh = h / grp;
             float mx = -3.0e38f;
-            for (i64 p = 0; p < n; p++) {
-                const u16 *kr = kc + p * KW + kh * D;
+            if (g_kv_quant) {
+                float q_rot[512];
+                for (i64 i = 0; i < D; i++) q_rot[i] = q[i];
+                fwht_n(q_rot, D);
+                for (i64 p = 0; p < n; p++) {
+                    const i64 hidx = p * HK + kh;
+                    const u8 *kr = kc_q + hidx * D4;
+                    float dot = 0.0f;
+                    for (i64 b = 0; b < D4; b++) {
+                        const u8 kb = kr[b];
+                        const i64 d0 = b << 2;
+                        dot += (float)((int)(kb & 3u) - 1) * q_rot[d0 + 0];
+                        dot += (float)((int)((kb >> 2) & 3u) - 1) * q_rot[d0 + 1];
+                        dot += (float)((int)((kb >> 4) & 3u) - 1) * q_rot[d0 + 2];
+                        dot += (float)((int)((kb >> 6) & 3u) - 1) * q_rot[d0 + 3];
+                    }
+                    const float s = dot * (f16_to_f32(kc_s[hidx]) * kq_scale);
+                    w_scores[p] = s;
+                    if (s > mx) mx = s;
+                }
+                float sum = 0.0f;
+                for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
+                const float inv = 1.0f / sum;
+                float *oh = o + h * D;
+                for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
+                for (i64 p = 0; p < n; p++) {
+                    const i64 hidx = p * HK + kh;
+                    const float wp = w_scores[p] * inv * f16_to_f32(vc_s[hidx]);
+                    const u8 *vr = vc_q + hidx * D4;
+                    for (i64 b = 0; b < D4; b++) {
+                        const u8 vb = vr[b];
+                        const i64 d0 = b << 2;
+                        oh[d0 + 0] += wp * (float)((int)(vb & 3u) - 1);
+                        oh[d0 + 1] += wp * (float)((int)((vb >> 2) & 3u) - 1);
+                        oh[d0 + 2] += wp * (float)((int)((vb >> 4) & 3u) - 1);
+                        oh[d0 + 3] += wp * (float)((int)((vb >> 6) & 3u) - 1);
+                    }
+                }
+                fwht_n(oh, D);
+                if (!M.dense)
+                    for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
+            } else {
+                for (i64 p = 0; p < n; p++) {
+                    const u16 *kr = kc + p * KW + kh * D;
 #if defined(__x86_64__)
-                __m256 a = _mm256_setzero_ps();
-                for (i64 i = 0; i < D; i += 8)
-                    a = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kr + i))), _mm256_loadu_ps(q + i), a);
-                float s = hsum8(a) * kq_scale;
+                    __m256 a = _mm256_setzero_ps();
+                    for (i64 i = 0; i < D; i += 8)
+                        a = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kr + i))), _mm256_loadu_ps(q + i), a);
+                    float s = hsum8(a) * kq_scale;
 #else
-                float acc = 0.0f;
-                for (i64 i = 0; i < D; i++) acc += f16_to_f32(kr[i]) * q[i];
-                float s = acc * kq_scale;
+                    float acc = 0.0f;
+                    for (i64 i = 0; i < D; i++) acc += f16_to_f32(kr[i]) * q[i];
+                    float s = acc * kq_scale;
 #endif
-                w_scores[p] = s;
-                if (s > mx) mx = s;
-            }
-            float sum = 0.0f;
-            for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
-            float inv = 1.0f / sum;
-            float *oh = o + h * D;
-            for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
-            for (i64 p = 0; p < n; p++) {
-                const u16 *vr = vc + p * KW + kh * D;
+                    w_scores[p] = s;
+                    if (s > mx) mx = s;
+                }
+                float sum = 0.0f;
+                for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
+                float inv = 1.0f / sum;
+                float *oh = o + h * D;
+                for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
+                for (i64 p = 0; p < n; p++) {
+                    const u16 *vr = vc + p * KW + kh * D;
 #if defined(__x86_64__)
-                __m256 wp = _mm256_set1_ps(w_scores[p] * inv);
-                for (i64 i = 0; i < D; i += 8)
-                    _mm256_storeu_ps(oh + i, _mm256_fmadd_ps(wp, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vr + i))), _mm256_loadu_ps(oh + i)));
+                    __m256 wp = _mm256_set1_ps(w_scores[p] * inv);
+                    for (i64 i = 0; i < D; i += 8)
+                        _mm256_storeu_ps(oh + i, _mm256_fmadd_ps(wp, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vr + i))), _mm256_loadu_ps(oh + i)));
 #else
-                float wp = w_scores[p] * inv;
-                for (i64 i = 0; i < D; i++) oh[i] += wp * f16_to_f32(vr[i]);
+                    float wp = w_scores[p] * inv;
+                    for (i64 i = 0; i < D; i++) oh[i] += wp * f16_to_f32(vr[i]);
 #endif
+                }
+                if (!M.dense)
+                    for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
             }
-            if (!M.dense)
-                for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
         }
     }
     prep_in(b_o, OW, T, OW, &L->wo, b_h);
@@ -2900,7 +2979,9 @@ static u32 pow2_at_least(u64 n) {
 static void bz_reset_state(void) {
     bz_memset(&M, 0, sizeof(M));
     g_ctx = 0;
-    g_kcache = 0; g_vcache = 0; g_ssm = 0; g_conv = 0; g_logits = 0;
+    g_kcache = 0; g_vcache = 0; g_kcache_q = 0; g_vcache_q = 0; g_kcache_s = 0; g_vcache_s = 0;
+    g_kv_quant = 0;
+    g_ssm = 0; g_conv = 0; g_logits = 0;
     b_x = 0; b_xn = 0; b_h = 0; b_big = 0; b_z = 0; b_g = 0; b_u = 0;
     b_o = 0; b_k = 0; b_v = 0; b_al = 0; b_be = 0; b_att = 0;
     b_q8 = 0; b_act_d = 0; b_act_qs = 0; w_scores = 0; w_conv = 0;
@@ -2918,6 +2999,8 @@ static void bz_reset_state(void) {
 
 static int g_gpu_only_kv = 0;
 void bz_set_gpu_only_kv(int on) { g_gpu_only_kv = on ? 1 : 0; }
+void bz_set_kv_quant(int mode) { g_kv_quant_req = (mode == 1) ? 1 : 0; }
+int  bz_get_kv_quant(void) { return g_kv_quant; }
 
 /* small F32 operand (DeltaNet alpha/beta) that a mixed-precision export stored as Q8_0:
  * dequantise once into the arena (a resident copy; off stays NONE so tier hooks keep it) */
@@ -3428,13 +3511,29 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
 
     /* runtime buffers */
     const i64 KW = HK * D, QW = H * D * 2;
+    const int can_tq2 = (D >= 8 && D <= 512 && ((u64)D & ((u64)D - 1ull)) == 0);
+    g_kv_quant = (!g_gpu_only_kv && g_kv_quant_req == 1 && can_tq2) ? 1 : 0;
     if (g_gpu_only_kv) {
         g_kcache = (u16 *)ar_alloc(64);
         g_vcache = (u16 *)ar_alloc(64);
         g_ssm = (float *)ar_alloc(64);
         g_conv = (float *)ar_alloc(64);
+    } else if (g_kv_quant) {
+        const u64 q_tok = (u64)na * (u64)HK * (u64)(D >> 2);
+        const u64 s_tok = (u64)na * (u64)HK * 2ull;
+        const u64 per_tok = 2ull * (q_tok + s_tok);
+        if (per_tok > 0 && (u64)ctx > arena_size / per_tok) return E_OOM;
+        g_kcache = (u16 *)ar_alloc(64);
+        g_vcache = (u16 *)ar_alloc(64);
+        g_kcache_q = (u8 *)ar_alloc((u64)ctx * q_tok);
+        g_vcache_q = (u8 *)ar_alloc((u64)ctx * q_tok);
+        g_kcache_s = (u16 *)ar_alloc((u64)ctx * s_tok);
+        g_vcache_s = (u16 *)ar_alloc((u64)ctx * s_tok);
+        if (!g_kcache_q || !g_vcache_q || !g_kcache_s || !g_vcache_s) return E_OOM;
+        g_ssm = (float *)ar_alloc(4ull * (u64)(nr * M.dt_rank * M.d_state * M.d_state));
+        g_conv = (float *)ar_alloc(4ull * (u64)(nr * (M.conv_k - 1) * M.conv_ch));
     } else {
-        if (na > 0 && KW > 0 && (u64)ctx > arena_size / (2ull * (u64)na * (u64)KW)) return E_OOM;
+        if (na > 0 && KW > 0 && (u64)ctx > arena_size / (4ull * (u64)na * (u64)KW)) return E_OOM;
         g_kcache = (u16 *)ar_alloc(2ull * (u64)na * (u64)ctx * (u64)KW);
         g_vcache = (u16 *)ar_alloc(2ull * (u64)na * (u64)ctx * (u64)KW);
         g_ssm = (float *)ar_alloc(4ull * (u64)(nr * M.dt_rank * M.d_state * M.d_state));
@@ -3614,6 +3713,14 @@ i64 bz_stat(i64 which) {
     case 3: return M.n_vocab;
     case 4: return s_ngen;
     case 5: return s_next;
+    case 6: return s_need;
+    case 7: return M.ctx_train;
+    case 8: return M.n_attn;
+    case 9: return M.n_head_kv;
+    case 10: return M.head_dim;
+    case 11: return g_kv_quant;
+    case 12: return M.yarn;
+    case 13: return M.n_rec;
     default: return s_need;
     }
 }

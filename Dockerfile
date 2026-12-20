@@ -38,7 +38,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MODEL=8b \
     HOST=0.0.0.0 \
     PORT=8000 \
-    CTX=4096 \
+    CTX=auto \
+    KV_QUANT=tq2 \
     SLOTS=1
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       ca-certificates curl libgomp1 python3 python3-pip \
@@ -84,7 +85,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MODEL=8b \
     HOST=0.0.0.0 \
     PORT=8000 \
-    CTX=4096 \
+    CTX=auto \
+    KV_QUANT=tq2 \
     SLOTS=1 \
     GPU_PERMILLE=1000
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \

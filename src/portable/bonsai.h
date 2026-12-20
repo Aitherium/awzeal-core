@@ -22,11 +22,13 @@
 
 int64_t bz_init(const uint8_t *model, uint64_t size, uint8_t *arena, uint64_t arena_size, int64_t ctx);
 void    bz_set_gpu_only_kv(int on);                       /* skip CPU FP16 KV alloc when GPU-resident TurboQuant KV is used */
+void    bz_set_kv_quant(int mode);                        /* CPU AitherKVCache format: 0=fp16 (default), 1=tq2 (1.58-bit Hadamard TurboQuant) */
+int     bz_get_kv_quant(void);                            /* effective CPU KV format after bz_init: 0=fp16, 1=tq2 */
 int64_t bz_begin(const uint8_t *prompt, int64_t think);   /* chat turn + prefill -> n_prompt (<0 error) */
 int64_t bz_next(uint8_t *buf, int64_t cap);               /* pending token bytes, then one decode step; -1 = done */
 int64_t bz_end(void);                                     /* close the turn (<|im_end|>\n) -> ctx pos */
 int64_t bz_reset(void);                                   /* forget the conversation */
-int64_t bz_stat(int64_t which);                           /* 0 pos 1 ctx 2 arena used 3 vocab 4 n_gen 5 last token 6 arena needed; 100+n max tokens */
+int64_t bz_stat(int64_t which);                           /* 0 pos 1 ctx 2 arena used 3 vocab 4 n_gen 5 last token 6 arena needed 7 ctx_train 8 n_attn 9 n_head_kv 10 head_dim 11 kv_quant 12 yarn 13 n_rec; 100+n max tokens */
 int64_t bz_threads(int64_t n);                            /* cores per matmul (caller + n-1 workers) */
 int64_t bz_worker(int64_t tid);                           /* worker loop for CPU tid; returns after ~20 ms idle */
 

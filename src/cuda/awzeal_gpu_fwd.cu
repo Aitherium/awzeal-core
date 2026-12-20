@@ -100,6 +100,34 @@ __global__ void k_dequant_to_f16(
         out_v.x = *reinterpret_cast<const uint32_t *>(&h01);
         out_v.y = *reinterpret_cast<const uint32_t *>(&h23);
         *reinterpret_cast<uint2 *>(out + lane * 4u) = out_v;
+    } else if (w_type == TYPE_Q4_K) {
+        const uint32_t bi   = blk >> 1;
+        const uint32_t half = blk & 1u;
+        const uint8_t *qblk = (const uint8_t *)w_ptr + ((size_t)row * (K >> 8) + bi) * 144u;
+        const float d    = d1_f16((uint16_t)__ldg(qblk + 0u) | ((uint16_t)__ldg(qblk + 1u) << 8));
+        const float dmin = d1_f16((uint16_t)__ldg(qblk + 2u) | ((uint16_t)__ldg(qblk + 3u) << 8));
+        const uint8_t *sc = qblk + 4u;
+        const uint8_t *qs = qblk + 16u;
+        uint32_t ls0, lm0, ls1, lm1, ls2, lm2, ls3, lm3;
+        if (half == 0u) {
+            ls0 = __ldg(sc + 0u) & 63u; lm0 = __ldg(sc + 4u) & 63u;
+            ls1 = __ldg(sc + 1u) & 63u; lm1 = __ldg(sc + 5u) & 63u;
+            ls2 = __ldg(sc + 2u) & 63u; lm2 = __ldg(sc + 6u) & 63u;
+            ls3 = __ldg(sc + 3u) & 63u; lm3 = __ldg(sc + 7u) & 63u;
+        } else {
+            const uint8_t s0 = __ldg(sc + 8u), s1 = __ldg(sc + 9u), s2 = __ldg(sc + 10u), s3 = __ldg(sc + 11u);
+            ls0 = (s0 & 0x0Fu) | ((__ldg(sc + 0u) >> 6) << 4); lm0 = (s0 >> 4) | ((__ldg(sc + 4u) >> 6) << 4);
+            ls1 = (s1 & 0x0Fu) | ((__ldg(sc + 1u) >> 6) << 4); lm1 = (s1 >> 4) | ((__ldg(sc + 5u) >> 6) << 4);
+            ls2 = (s2 & 0x0Fu) | ((__ldg(sc + 2u) >> 6) << 4); lm2 = (s2 >> 4) | ((__ldg(sc + 6u) >> 6) << 4);
+            ls3 = (s3 & 0x0Fu) | ((__ldg(sc + 3u) >> 6) << 4); lm3 = (s3 >> 4) | ((__ldg(sc + 7u) >> 6) << 4);
+        }
+        const uint32_t g0 = half * 2u;
+        const uint8_t qa = __ldg(qs + g0 * 32u + lane);
+        const uint8_t qb = __ldg(qs + (g0 + 1u) * 32u + lane);
+        out[lane +  0u] = __float2half_rn(d * (float)ls0 * (float)(qa & 0x0Fu) - dmin * (float)lm0);
+        out[lane + 32u] = __float2half_rn(d * (float)ls1 * (float)(qa >> 4)    - dmin * (float)lm1);
+        out[lane + 64u] = __float2half_rn(d * (float)ls2 * (float)(qb & 0x0Fu) - dmin * (float)lm2);
+        out[lane + 96u] = __float2half_rn(d * (float)ls3 * (float)(qb >> 4)    - dmin * (float)lm3);
     } else if (w_type == TYPE_Q6_K) {
         const uint32_t bi   = blk >> 1;
         const uint32_t half = blk & 1u;
@@ -1641,6 +1669,7 @@ static void *upload_buf(const void *src, size_t bytes, const uint8_t *unified_ba
 }
 
 static size_t wt_bytes(const bz_wt_desc_t *w) {
+    if (w->type == TYPE_Q4_K) return (size_t)w->ne1 * (size_t)(w->ne0 >> 8) * 144u;
     if (w->type == TYPE_Q6_K) return (size_t)w->ne1 * (size_t)(w->ne0 >> 8) * 210u;
     size_t bb = (w->type == TYPE_PTQ1_0) ? 28u
               : (w->type == TYPE_PTQ2_A32) ? 40u
@@ -2565,8 +2594,8 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     size_t alloc_slots = (size_t)n_slots + 1u; /* +1 dummy scratch slot for CUDA Graph batch padding */
 
     size_t KW = (size_t)(m->n_head_kv * m->head_dim);
-    /* Auto-enable exact FP16 KV for mixed Q8_0 / Q6_K / PTQ2_A32 / mistral3 models; override with AWZEAL_KV_FP16=0/1. */
-    int has_q8 = (m->mistral3 || m->output.type == TYPE_Q8_0 || m->output.type == TYPE_Q6_K);
+    /* Auto-enable exact FP16 KV for mixed Q8_0 / Q4_K / Q6_K / PTQ2_A32 / mistral3 models; override with AWZEAL_KV_FP16=0/1. */
+    int has_q8 = (m->mistral3 || m->output.type == TYPE_Q8_0 || m->output.type == TYPE_Q6_K || m->output.type == TYPE_Q4_K);
     for (int64_t il = 0; !has_q8 && il < m->n_layer; il++) {
         if (m->L[il].rec) has_q8 = (m->L[il].wqkv.type == TYPE_Q8_0 || m->L[il].wqkv.type == TYPE_PTQ2_A32);
         else has_q8 = (m->L[il].wq.type == TYPE_Q8_0 || m->L[il].wq.type == TYPE_PTQ2_A32);
@@ -2575,29 +2604,68 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     gm->kv_fp16 = env_kv16 ? (atoi(env_kv16) != 0) : has_q8;
 
     if (m->n_attn > 0) {
+        size_t kv_need_total = 0;
         if (gm->kv_fp16) {
             size_t kv_f16_b = (size_t)m->n_attn * (size_t)m->ctx * KW * sizeof(__half);
-            cudaMalloc(&gm->d_kc_f16, alloc_slots * kv_f16_b);
-            cudaMalloc(&gm->d_vc_f16, alloc_slots * kv_f16_b);
+            kv_need_total = 2 * alloc_slots * kv_f16_b;
+            size_t vf = 0, vt = 0;
+            if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vt > 0 && kv_need_total > vf) {
+                fprintf(stderr, "[awzeal-cuda] FATAL: FP16 KV cache (ctx=%lld, slots=%u+1, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
+                        (long long)m->ctx, n_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
+                        (double)vf / (1024.0 * 1024.0 * 1024.0), (double)vt / (1024.0 * 1024.0 * 1024.0));
+                return -12;
+            }
+            if (cudaMalloc(&gm->d_kc_f16, alloc_slots * kv_f16_b) != cudaSuccess ||
+                cudaMalloc(&gm->d_vc_f16, alloc_slots * kv_f16_b) != cudaSuccess) {
+                if (gm->d_kc_f16) { cudaFree(gm->d_kc_f16); gm->d_kc_f16 = NULL; }
+                if (gm->d_vc_f16) { cudaFree(gm->d_vc_f16); gm->d_vc_f16 = NULL; }
+                cudaGetLastError();
+                fprintf(stderr, "[awzeal-cuda] FATAL: FP16 KV cudaMalloc failed (%.3f GiB)\n",
+                        (double)kv_need_total / (1024.0 * 1024.0 * 1024.0));
+                return -12;
+            }
             gm->kv_f16_bytes = kv_f16_b;
-            total_vram += 2 * alloc_slots * kv_f16_b;
+            total_vram += kv_need_total;
         } else {
             size_t kv_q_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)(m->n_head_kv * (m->head_dim >> 2));
             size_t kv_s_b = (size_t)m->n_attn * (size_t)m->ctx * (size_t)m->n_head_kv * sizeof(__half);
-            cudaMalloc(&gm->d_kc_q, alloc_slots * kv_q_b);
-            cudaMalloc(&gm->d_vc_q, alloc_slots * kv_q_b);
-            cudaMalloc(&gm->d_kc_s, alloc_slots * kv_s_b);
-            cudaMalloc(&gm->d_vc_s, alloc_slots * kv_s_b);
+            kv_need_total = 2 * alloc_slots * (kv_q_b + kv_s_b);
+            size_t vf = 0, vt = 0;
+            if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vt > 0 && kv_need_total > vf) {
+                fprintf(stderr, "[awzeal-cuda] FATAL: TQ2 KV cache (ctx=%lld, slots=%u+1, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
+                        (long long)m->ctx, n_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
+                        (double)vf / (1024.0 * 1024.0 * 1024.0), (double)vt / (1024.0 * 1024.0 * 1024.0));
+                return -12;
+            }
+            if (cudaMalloc(&gm->d_kc_q, alloc_slots * kv_q_b) != cudaSuccess ||
+                cudaMalloc(&gm->d_vc_q, alloc_slots * kv_q_b) != cudaSuccess ||
+                cudaMalloc(&gm->d_kc_s, alloc_slots * kv_s_b) != cudaSuccess ||
+                cudaMalloc(&gm->d_vc_s, alloc_slots * kv_s_b) != cudaSuccess) {
+                if (gm->d_kc_q) { cudaFree(gm->d_kc_q); gm->d_kc_q = NULL; }
+                if (gm->d_vc_q) { cudaFree(gm->d_vc_q); gm->d_vc_q = NULL; }
+                if (gm->d_kc_s) { cudaFree(gm->d_kc_s); gm->d_kc_s = NULL; }
+                if (gm->d_vc_s) { cudaFree(gm->d_vc_s); gm->d_vc_s = NULL; }
+                cudaGetLastError();
+                fprintf(stderr, "[awzeal-cuda] FATAL: TQ2 KV cudaMalloc failed (%.3f GiB)\n",
+                        (double)kv_need_total / (1024.0 * 1024.0 * 1024.0));
+                return -12;
+            }
             gm->kv_q_bytes = kv_q_b;
             gm->kv_s_bytes = kv_s_b;
-            total_vram += 2 * alloc_slots * (kv_q_b + kv_s_b);
+            total_vram += kv_need_total;
         }
     }
     if (m->n_rec > 0) {
         size_t conv_b = (size_t)m->n_rec * (size_t)(m->conv_k - 1) * (size_t)m->conv_ch * sizeof(float);
         size_t ssm_b  = (size_t)m->n_rec * (size_t)m->dt_rank * (size_t)m->d_state * (size_t)m->d_state * sizeof(float);
-        cudaMalloc(&gm->d_conv, alloc_slots * conv_b);
-        cudaMalloc(&gm->d_ssm,  alloc_slots * ssm_b);
+        if (cudaMalloc(&gm->d_conv, alloc_slots * conv_b) != cudaSuccess ||
+            cudaMalloc(&gm->d_ssm,  alloc_slots * ssm_b)  != cudaSuccess) {
+            if (gm->d_conv) { cudaFree(gm->d_conv); gm->d_conv = NULL; }
+            if (gm->d_ssm)  { cudaFree(gm->d_ssm);  gm->d_ssm  = NULL; }
+            cudaGetLastError();
+            fprintf(stderr, "[awzeal-cuda] FATAL: recurrent state cudaMalloc failed\n");
+            return -12;
+        }
         cudaMemset(gm->d_conv, 0, alloc_slots * conv_b);
         cudaMemset(gm->d_ssm,  0, alloc_slots * ssm_b);
         gm->conv_bytes = conv_b;
@@ -2728,6 +2796,44 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
             ub ? "ZERO-COPY UNIFIED" : "VRAM",
             (double)(gm->kv_fp16 ? (2 * gm->kv_f16_bytes) : (2 * (gm->kv_q_bytes + gm->kv_s_bytes))) / (1024.0 * 1024.0));
     return 0;
+}
+
+/* AitherKVCache introspection & VRAM query (used by awzeal_serve.py for honest auto-ctx & /v1/models) */
+extern "C" int awzeal_cuda_get_vram(size_t *free_b, size_t *total_b) {
+    size_t f = 0, t = 0;
+    cudaError_t er = cudaMemGetInfo(&f, &t);
+    if (er != cudaSuccess) {
+        cudaGetLastError();
+        if (free_b) *free_b = 0;
+        if (total_b) *total_b = 0;
+        return -1;
+    }
+    if (free_b) *free_b = f;
+    if (total_b) *total_b = t;
+    return 0;
+}
+
+extern "C" int awzeal_cuda_kv_format(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    return g_gpu_model->kv_fp16 ? 0 : 1; /* 0 = fp16, 1 = tq2 (1.58-bit TurboQuant) */
+}
+
+extern "C" size_t awzeal_cuda_kv_bytes_per_token(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return 0;
+    const bz_model_desc_t *m = &g_gpu_model->desc;
+    if (m->n_attn <= 0) return 0;
+    if (g_gpu_model->kv_fp16) {
+        return 2u * (size_t)m->n_attn * (size_t)m->n_head_kv * (size_t)m->head_dim * sizeof(__half);
+    }
+    return 2u * (size_t)m->n_attn * (size_t)m->n_head_kv * ((size_t)(m->head_dim >> 2) + sizeof(__half));
+}
+
+extern "C" size_t awzeal_cuda_kv_total_bytes(void) {
+    if (!g_gpu_model || !g_gpu_model->ready) return 0;
+    size_t slot_kv = g_gpu_model->kv_fp16
+        ? (2u * g_gpu_model->kv_f16_bytes)
+        : (2u * (g_gpu_model->kv_q_bytes + g_gpu_model->kv_s_bytes));
+    return ((size_t)g_gpu_model->num_slots + 1u) * slot_kv;
 }
 
 /* AitherKVCache /slots save & restore (dumps compressed TurboQuant KV + DeltaNet state) */

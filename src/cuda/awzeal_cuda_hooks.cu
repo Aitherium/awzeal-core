@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #define TYPE_Q8_0     8u    /* ggml Q8_0 (unrotated, AitherBits mixed GGUFs): f16 d + 32 int8 = 34 B / 32 */
+#define TYPE_Q4_K     12u   /* ggml Q4_K: 144 B / 256 elems (K % 256 == 0) */
 #define TYPE_Q6_K     14u   /* ggml Q6_K: 210 B / 256 elems (K % 256 == 0) */
 #define TYPE_Q1_0     41u
 #define TYPE_Q2_0     42u
@@ -321,6 +322,50 @@ __device__ __forceinline__ float dot_ptq2_a32_row(
     return warp_reduce_sum(acc_f);
 }
 
+/* Q4_K: 144 B / 256 elems (f16 d, f16 dmin, scales[12], qs[128]). Warp-coalesced 32-lane dot. */
+__device__ __forceinline__ float dot_q4k_row(
+    const uint8_t *w_row, const uint32_t *ad_row, const uint4 *aq_row,
+    uint32_t n_blk256, uint32_t lane
+) {
+    const int8_t *aq_b = (const int8_t *)aq_row;
+    float acc_f = 0.0f;
+    for (uint32_t bi = 0u; bi < n_blk256; bi++) {
+        const uint8_t *blk = w_row + (size_t)bi * 144u;
+        const float d    = d1_f16((uint16_t)__ldg(blk + 0u) | ((uint16_t)__ldg(blk + 1u) << 8));
+        const float dmin = d1_f16((uint16_t)__ldg(blk + 2u) | ((uint16_t)__ldg(blk + 3u) << 8));
+        const uint8_t *sc = blk + 4u;
+        const uint8_t *qs = blk + 16u;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; g++) {
+            const uint32_t j0 = 2u * g;
+            const uint32_t j1 = j0 + 1u;
+            uint32_t ls0, lm0, ls1, lm1;
+            if (g < 2u) {
+                ls0 = __ldg(sc + j0) & 63u;
+                lm0 = __ldg(sc + j0 + 4u) & 63u;
+                ls1 = __ldg(sc + j1) & 63u;
+                lm1 = __ldg(sc + j1 + 4u) & 63u;
+            } else {
+                const uint8_t s0 = __ldg(sc + j0 + 4u), s1 = __ldg(sc + j1 + 4u);
+                ls0 = (s0 & 0x0Fu) | ((__ldg(sc + j0 - 4u) >> 6) << 4);
+                lm0 = (s0 >> 4)    | ((__ldg(sc + j0)      >> 6) << 4);
+                ls1 = (s1 & 0x0Fu) | ((__ldg(sc + j1 - 4u) >> 6) << 4);
+                lm1 = (s1 >> 4)    | ((__ldg(sc + j1)      >> 6) << 4);
+            }
+            const uint8_t qv = __ldg(qs + g * 32u + lane);
+            const float w0 = d * (float)ls0 * (float)(qv & 0x0Fu) - dmin * (float)lm0;
+            const float w1 = d * (float)ls1 * (float)(qv >> 4)    - dmin * (float)lm1;
+            const uint32_t q8b0 = bi * 8u + j0;
+            const uint32_t q8b1 = bi * 8u + j1;
+            const float x0 = d1_f16(__ldg(ad_row + q8b0)) * (float)__ldg(aq_b + q8b0 * 32u + lane);
+            const float x1 = d1_f16(__ldg(ad_row + q8b1)) * (float)__ldg(aq_b + q8b1 * 32u + lane);
+            acc_f = fmaf(w0, x0, acc_f);
+            acc_f = fmaf(w1, x1, acc_f);
+        }
+    }
+    return warp_reduce_sum(acc_f);
+}
+
 /* Q6_K: 210 B / 256 elems (ql[128], qh[64], scales[16], f16 d). Warp-coalesced 32-lane dot. */
 __device__ __forceinline__ float dot_q6k_row(
     const uint8_t *w_row, const uint32_t *ad_row, const uint4 *aq_row,
@@ -389,6 +434,8 @@ extern "C" __global__ void awzeal_stream_matmul(
         res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, ad_row, aq_row, n_blk, lane);
     } else if (w_type == TYPE_PTQ2_A32) {
         res = dot_ptq2_a32_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 10u, ad_row, aq_row, n_blk, lane);
+    } else if (w_type == TYPE_Q4_K) {
+        res = dot_q4k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 144u, ad_row, aq_row, K >> 8, lane);
     } else if (w_type == TYPE_Q6_K) {
         res = dot_q6k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 210u, ad_row, aq_row, K >> 8, lane);
     } else if (w_type == TYPE_Q8_0) {
@@ -441,6 +488,15 @@ __global__ void __launch_bounds__(128) awzeal_stream_matmul_tb_k(
         #pragma unroll
         for (int t = 0; t < TB; t++) {
             float r = dot_q1_row(w_row, ad_base + (size_t)t * n_q8, aq_base + (size_t)t * aq_stride, n_blk, lane);
+            if (lane == 0u) o_base[(size_t)t * ostride + local_col] = r;
+        }
+        return;
+    }
+    if (WT == TYPE_Q4_K) {
+        const uint8_t *w_row = (const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 144u;
+        #pragma unroll
+        for (int t = 0; t < TB; t++) {
+            float r = dot_q4k_row(w_row, ad_base + (size_t)t * n_q8, aq_base + (size_t)t * aq_stride, K >> 8, lane);
             if (lane == 0u) o_base[(size_t)t * ostride + local_col] = r;
         }
         return;
@@ -654,6 +710,8 @@ static inline void awzeal_launch_matmul_tb(
         awzeal_stream_matmul_tb_k<TB, TYPE_PTQ1_0><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
     } else if (w_type == TYPE_PTQ2_A32) {
         awzeal_stream_matmul_tb_k<TB, TYPE_PTQ2_A32><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
+    } else if (w_type == TYPE_Q4_K) {
+        awzeal_stream_matmul_tb_k<TB, TYPE_Q4_K><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
     } else if (w_type == TYPE_Q6_K) {
         awzeal_stream_matmul_tb_k<TB, TYPE_Q6_K><<<grid, 128, 0, stream>>>(w_ptr, act_d, act_qs, out, r0, r1, K, ostride);
     } else if (w_type == TYPE_Q8_0) {
@@ -691,6 +749,8 @@ extern "C" __global__ void awzeal_subset_matmul(
         res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, act_d, aq_row, n_blk, lane);
     } else if (w_type == TYPE_PTQ2_A32) {
         res = dot_ptq2_a32_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 10u, act_d, aq_row, n_blk, lane);
+    } else if (w_type == TYPE_Q4_K) {
+        res = dot_q4k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 144u, act_d, aq_row, K >> 8, lane);
     } else if (w_type == TYPE_Q6_K) {
         res = dot_q6k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 210u, act_d, aq_row, K >> 8, lane);
     } else if (w_type == TYPE_Q8_0) {
@@ -771,6 +831,8 @@ extern "C" __global__ void awzeal_megakernel_ring(MegaRing *ring, uint32_t *d_do
                 res = dot_ptq1_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 7u, ad_row, aq_row, n_blk, lane);
             } else if (w_type == TYPE_PTQ2_A32) {
                 res = dot_ptq2_a32_row((const uint32_t *)w_ptr + ((size_t)col * n_blk) * 10u, ad_row, aq_row, n_blk, lane);
+            } else if (w_type == TYPE_Q4_K) {
+                res = dot_q4k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 144u, ad_row, aq_row, K >> 8, lane);
             } else if (w_type == TYPE_Q6_K) {
                 res = dot_q6k_row((const uint8_t *)w_ptr + ((size_t)col * (K >> 8)) * 210u, ad_row, aq_row, K >> 8, lane);
             } else if (w_type == TYPE_Q8_0) {
@@ -926,6 +988,7 @@ static int cuda_matmul_submit(
     size_t blk_bytes = 0;
     if (w_type == TYPE_PTQ1_0) blk_bytes = 28u;
     else if (w_type == TYPE_PTQ2_A32) blk_bytes = 40u;
+    else if (w_type == TYPE_Q4_K) blk_bytes = 72u;
     else if (w_type == TYPE_Q6_K) blk_bytes = 105u;
     else if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) blk_bytes = 34u;
     else if (w_type == TYPE_Q1_0) blk_bytes = 18u;
@@ -1070,6 +1133,7 @@ static int cuda_matmul_subset(
     size_t blk_bytes = 0;
     if (w_type == TYPE_PTQ1_0) blk_bytes = 28u;
     else if (w_type == TYPE_PTQ2_A32) blk_bytes = 40u;
+    else if (w_type == TYPE_Q4_K) blk_bytes = 72u;
     else if (w_type == TYPE_Q6_K) blk_bytes = 105u;
     else if (w_type == TYPE_PQ2_0 || w_type == TYPE_Q2_0) blk_bytes = 34u;
     else if (w_type == TYPE_Q1_0) blk_bytes = 18u;

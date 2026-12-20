@@ -227,6 +227,93 @@ KV_FORMATS = {"fp16": 0, "tq2": 1, "tq3": 2, "k16v3": 3}
 KV_PAGE_BYTES = {0: 1320 * 1024, 1: 205 * 1024, 2: 320 * 1024, 3: 820 * 1024}
 KV_KV_FORMATS = {"fp16": ("fp16", "fp16"), "tq2": ("tq2-1.58b", "tq2-1.58b"), "tq3": ("tq3-3b", "tq3-3b"),
                  "k16v3": ("fp16-exact", "tq3-3b")}
+Q4_ENGINE_MAX_CTX = 1048576  # hard ceiling in q4_create_v2 (src/cuda/awzeal_qwen4_v2.cu)
+
+
+def parse_max_ctx_arg(raw: Any) -> int:
+    """Parse --max-ctx: 'auto'/'max'/'0'/None -> 0 (auto-size up to 1M from live VRAM); positive int -> exact cap."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    s = str(raw).strip().lower()
+    if s in ("", "auto", "max", "0"):
+        return 0
+    val = int(s)
+    if val < 0:
+        raise ValueError(f"--max-ctx must be 'auto' or a positive integer, got {raw!r}")
+    return val
+
+
+def compute_qwen4_kv_budget(
+    *,
+    free_vram_bytes: int,
+    weights_bytes: int,
+    state_overhead: int,
+    vram_headroom_gib: float = 0.45,
+    max_ctx: int | str = "auto",
+    n_slots: int = 4,
+    max_pages: int = 0,
+    kv_quant: str = "tq2",
+    n_ctx_train: int = Q4_ENGINE_MAX_CTX,
+) -> dict[str, Any]:
+    """Compute honest VRAM-bounded paged KV pool size and effective_max_ctx for Qwen4-v2 (up to 1M)."""
+    kv_str = kv_quant.lower() if str(kv_quant).lower() in KV_FORMATS else "tq2"
+    kv_int = KV_FORMATS[kv_str]
+    bytes_per_page = KV_PAGE_BYTES[kv_int]
+    train_ctx = int(n_ctx_train) if int(n_ctx_train or 0) > 0 else Q4_ENGINE_MAX_CTX
+    model_ceiling = min(train_ctx, Q4_ENGINE_MAX_CTX)
+    req_ctx = parse_max_ctx_arg(max_ctx)
+    target_ctx = model_ceiling if req_ctx <= 0 else max(256, min(req_ctx, model_ceiling))
+    headroom = int(max(0.1, float(vram_headroom_gib)) * (1024**3))
+    avail_for_kv = max(64 * 1024 * 1024, int(free_vram_bytes) - int(weights_bytes) - int(state_overhead) - headroom)
+    # q4_create_v2 allocates (max_pages + 1) physical pages (+1 dummy page for safe padding).
+    max_fit_pages = max(16, int(avail_for_kv // bytes_per_page) - 1)
+    slot_mult = max(1, min(int(n_slots), 4))
+    pages_for_target = (target_ctx + 63) // 64
+    if int(max_pages) > 0:
+        desired_pages = min(int(max_pages), max_fit_pages)
+    else:
+        desired_pages = min(max_fit_pages, pages_for_target * slot_mult)
+    effective_max_ctx = min(target_ctx, desired_pages * 64)
+    return {
+        "kv_quant": kv_str,
+        "kv_quant_int": kv_int,
+        "bytes_per_page": bytes_per_page,
+        "n_ctx_train": train_ctx,
+        "model_ceiling": model_ceiling,
+        "max_fit_pages": max_fit_pages,
+        "desired_pages": desired_pages,
+        "effective_max_ctx": effective_max_ctx,
+        "kv_pool_bytes": (desired_pages + 1) * bytes_per_page,
+        "avail_for_kv": avail_for_kv,
+    }
+
+
+def _qwen4_aitherkvcache_info(eng: Any, used_p: int, tot_p: int) -> dict[str, Any]:
+    kv_str = str(getattr(eng, "kv_quant_str", "tq2") or "tq2").lower()
+    if kv_str not in KV_FORMATS:
+        kv_str = "tq2"
+    bpp = int(getattr(eng, "kv_bytes_per_page", KV_PAGE_BYTES[KV_FORMATS[kv_str]]) or KV_PAGE_BYTES[KV_FORMATS[kv_str]])
+    k_fmt, v_fmt = KV_KV_FORMATS[kv_str]
+    return {
+        "enabled": kv_str != "fp16",
+        "format": kv_str,
+        "k_format": k_fmt,
+        "v_format": v_fmt,
+        "paged": True,
+        "page_size": 64,
+        "bytes_per_page": bpp,
+        "bytes_per_token": bpp // 64,
+        "fp16_bytes_per_page": KV_PAGE_BYTES[0],
+        "compression_ratio": round(KV_PAGE_BYTES[0] / bpp, 2) if bpp > 0 else 1.0,
+        "pages_used": int(used_p),
+        "pages_total": int(tot_p),
+        "tokens_capacity": int(tot_p) * 64,
+        "kv_pool_gib": round(int(tot_p) * bpp / (1024**3), 3),
+        "kv_gib_at_1m_ctx": round(16384 * bpp / (1024**3), 3),
+        "qsa_sparse_indexer": True,
+    }
 
 
 class AwzealQwen4V2Engine:
@@ -234,7 +321,7 @@ class AwzealQwen4V2Engine:
         self,
         gguf_path: str,
         lib_path: str = "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so",
-        max_ctx: int = 131072,
+        max_ctx: int | str = "auto",
         n_slots: int = 4,
         max_pages: int = 0,
         kv_quant: str = "tq2",
@@ -455,16 +542,23 @@ class AwzealQwen4V2Engine:
             q8_res = os.environ.get("AWZEAL_MMPROJ_Q8_RESIDENT", "0") == "1"
             mm_est = (mm_file_sz + 96 * 1024 * 1024) if (q8_res and mm_file_sz < 750 * 1024 * 1024) else (max(mm_file_sz, 900 * 1024 * 1024) + 96 * 1024 * 1024)
             state_overhead += mm_est
-        headroom = int(vram_headroom_gib * 1024**3)
-        avail_for_kv = max(64 * 1024 * 1024, free_b.value - weights_bytes - state_overhead - headroom)
-        max_fit_pages = max(16, int(avail_for_kv // bytes_per_page))
-        desired_pages = max_pages if max_pages > 0 else min(max_fit_pages, ((max_ctx + 63) // 64) * max(1, min(n_slots, 4)))
-        if max_pages > 0:
-            desired_pages = min(max_pages, max_fit_pages)
-        # Never exceed single-slot addressable max_ctx unless multiple slots share it
-        effective_max_ctx = min(max_ctx, desired_pages * 64)
+        n_ctx_train = int(self.meta.get("qwen4exp.context_length", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
+        budget = compute_qwen4_kv_budget(
+            free_vram_bytes=int(free_b.value),
+            weights_bytes=int(weights_bytes),
+            state_overhead=int(state_overhead),
+            vram_headroom_gib=vram_headroom_gib,
+            max_ctx=max_ctx,
+            n_slots=n_slots,
+            max_pages=max_pages,
+            kv_quant=self.kv_quant_str,
+            n_ctx_train=n_ctx_train,
+        )
+        desired_pages = int(budget["desired_pages"])
+        effective_max_ctx = int(budget["effective_max_ctx"])
 
         self.max_ctx = effective_max_ctx
+        self.n_ctx_train = int(budget["n_ctx_train"])
         self.n_slots = n_slots
         self.max_pages = desired_pages
         self.gpu_exp_layers = 40
@@ -474,9 +568,16 @@ class AwzealQwen4V2Engine:
         print(
             f"[awzeal-qwen4-v2] free_vram={free_b.value/1024**3:.2f} GiB | weights={weights_bytes/1024**3:.2f} GiB | "
             f"n_slots={n_slots} | kv={self.kv_quant_str} | pages={desired_pages} ({desired_pages*64:,} KV tokens, "
-            f"{desired_pages*bytes_per_page/1024**3:.2f} GiB) | max_ctx={self.max_ctx:,}",
+            f"{desired_pages*bytes_per_page/1024**3:.2f} GiB) | max_ctx={self.max_ctx:,} (train={self.n_ctx_train:,})",
             flush=True,
         )
+        min_required_vram = weights_bytes + 128 * 1024 * 1024
+        if free_b.value > 0 and free_b.value < min_required_vram:
+            deficit_gib = (min_required_vram - free_b.value) / 1024**3
+            raise RuntimeError(
+                f"Insufficient free VRAM before load: free={free_b.value/1024**3:.2f} GiB < "
+                f"required={min_required_vram/1024**3:.2f} GiB (short by {deficit_gib:.2f} GiB)."
+            )
         self.lib.q4_create_v2.restype = ctypes.c_void_p
         self.handle = self.lib.q4_create_v2(self.max_ctx, n_slots, desired_pages, kv_quant_int, eps, rope_base)
         if not self.handle:
@@ -1553,6 +1654,8 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             if path in ("/health", "/healthz"):
                 used_p, tot_p = eng.kv_stats()
                 active_slots = sum(1 for s in sched.slots_snapshot() if s["is_processing"])
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
                 self._send_json(
                     200,
                     {
@@ -1584,6 +1687,10 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "ple_file": os.path.basename(eng.ple_path) if getattr(eng, "ple_is_sidecar", False) else None,
                         "cuda_graph": eng.graph_captured,
                         "max_ctx": eng.max_ctx,
+                        "n_ctx": eng.max_ctx,
+                        "max_model_len": eng.max_ctx,
+                        "context_length": eng.max_ctx,
+                        "n_ctx_train": n_ctx_train,
                         "n_slots": eng.n_slots,
                         "active_slots": active_slots,
                         "kv_quant": eng.kv_quant_str,
@@ -1596,6 +1703,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "kv_pages_used": used_p,
                         "kv_pages_total": tot_p,
                         "kv_tokens_capacity": tot_p * 64,
+                        "aitherkvcache": akv,
                         "qsa_sparse_indexer": True,
                         "hadamard_block": eng.meta.get("prism.hadamard.block_size"),
                         "quant_policy": eng.meta.get("awzeal.quant.policy"),
@@ -1613,12 +1721,52 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 return
             if path in ("/v1/models", "/models"):
                 ids = [sched.model_id, *sched.extra_aliases]
+                used_p, tot_p = eng.kv_stats()
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
+                vision_ready = bool(getattr(eng, "mmproj_ready", False))
+                mmproj_name = (
+                    os.path.basename(eng.mmproj_path)
+                    if vision_ready and getattr(eng, "mmproj_path", None)
+                    else None
+                )
                 self._send_json(
                     200,
                     {
                         "object": "list",
                         "data": [
-                            {"id": mid, "object": "model", "created": int(sched.started_at), "owned_by": "aitherium-awzeal"}
+                            {
+                                "id": mid,
+                                "object": "model",
+                                "created": int(sched.started_at),
+                                "owned_by": "aitherium-awzeal",
+                                "max_model_len": eng.max_ctx,
+                                "context_length": eng.max_ctx,
+                                "input_modalities": ["text", "image"] if vision_ready else ["text"],
+                                "capabilities": {
+                                    "vision": vision_ready,
+                                    "lora": bool(getattr(eng, "lora_supported", False)),
+                                    "logprobs": bool(getattr(eng, "logprobs_supported", False)),
+                                    "aitherkvcache": bool(akv["enabled"]),
+                                },
+                                "meta": {
+                                    "n_ctx": eng.max_ctx,
+                                    "max_ctx": eng.max_ctx,
+                                    "context_length": eng.max_ctx,
+                                    "n_ctx_train": n_ctx_train,
+                                    "n_slots": eng.n_slots,
+                                    "kv_quant": eng.kv_quant_str,
+                                    "kv_k_format": akv["k_format"],
+                                    "kv_v_format": akv["v_format"],
+                                    "kv_bytes_per_page": akv["bytes_per_page"],
+                                    "kv_bytes_per_token": akv["bytes_per_token"],
+                                    "kv_tokens_capacity": akv["tokens_capacity"],
+                                    "kv_pool_gib": akv["kv_pool_gib"],
+                                    "aitherkvcache": akv,
+                                    "gguf": os.path.basename(eng.gguf_path),
+                                    "mmproj": mmproj_name,
+                                },
+                            }
                             for mid in ids
                         ],
                     },
@@ -1631,12 +1779,18 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 self._send_json(200, eng.list_lora_adapters())
                 return
             if path == "/props":
+                used_p, tot_p = eng.kv_stats()
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
                 self._send_json(
                     200,
                     {
                         "model_alias": sched.model_id,
                         "total_slots": eng.n_slots,
                         "default_generation_settings": {"n_ctx": eng.max_ctx},
+                        "n_ctx_train": n_ctx_train,
+                        "kv_quant": eng.kv_quant_str,
+                        "aitherkvcache": akv,
                         "lora_supported": eng.lora_supported,
                         "logprobs_supported": eng.logprobs_supported,
                         "prefix_kv_cache": "bypassed_when_lora_active",
@@ -1986,7 +2140,11 @@ def main() -> int:
     ap.add_argument("--extra-aliases", default="")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8126)
-    ap.add_argument("--max-ctx", type=int, default=131072)
+    ap.add_argument(
+        "--max-ctx",
+        default=os.environ.get("AWZEAL_MAX_CTX", "auto"),
+        help="Max context in tokens (up to 1048576), or 'auto' (default) to auto-size up to 1M from live free VRAM",
+    )
     ap.add_argument("--n-slots", type=int, default=4)
     ap.add_argument("--max-pages", type=int, default=0, help="0 = auto-size from live free VRAM")
     _kv_bits_env = {"16": "fp16", "2": "tq2", "3": "tq3", "k16v3": "k16v3"}.get(os.environ.get("AWZEAL_KV_BITS", "").strip(), "tq2")

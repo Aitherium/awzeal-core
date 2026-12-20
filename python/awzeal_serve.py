@@ -38,6 +38,8 @@ import select
 import socket
 import ssl
 import stat
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -2505,21 +2507,483 @@ def _sample_top_p(logits_ptr, vocab: int, temperature: float, top_p: float, rng:
     return kept[-1][1]
 
 
+_GGUF_SCALAR_SIZES: dict[int, int] = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+
+
+def read_gguf_kv_meta(model_path: str) -> dict[str, Any]:
+    """Read lightweight architecture, context, RoPE/YaRN, and KV geometry from a GGUF header (<1 ms).
+
+    Skips tokenizer and large array payloads cleanly without loading tensor data.
+    Returns {} if the file does not exist or is not a valid GGUF header.
+    """
+    p = Path(model_path)
+    if not p.is_file():
+        return {}
+    try:
+        model_bytes = p.stat().st_size
+        with p.open("rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return {}
+            ver, _n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+            if ver < 2 or n_kv > 1_000_000:
+                return {}
+
+            def _rstr() -> str:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                return fh.read(n).decode("utf-8", errors="replace")
+
+            def _skip_val(vt: int) -> None:
+                if vt in _GGUF_SCALAR_SIZES:
+                    fh.seek(_GGUF_SCALAR_SIZES[vt], os.SEEK_CUR)
+                elif vt == 8:
+                    n = struct.unpack("<Q", fh.read(8))[0]
+                    fh.seek(n, os.SEEK_CUR)
+                elif vt == 9:
+                    et, cnt = struct.unpack("<IQ", fh.read(12))
+                    if et in _GGUF_SCALAR_SIZES:
+                        fh.seek(cnt * _GGUF_SCALAR_SIZES[et], os.SEEK_CUR)
+                    else:
+                        for _ in range(cnt):
+                            _skip_val(et)
+                else:
+                    raise ValueError(f"unsupported gguf value type {vt}")
+
+            def _rval(vt: int) -> Any:
+                if vt == 0:
+                    return struct.unpack("<B", fh.read(1))[0]
+                if vt == 1:
+                    return struct.unpack("<b", fh.read(1))[0]
+                if vt == 2:
+                    return struct.unpack("<H", fh.read(2))[0]
+                if vt == 3:
+                    return struct.unpack("<h", fh.read(2))[0]
+                if vt == 4:
+                    return struct.unpack("<I", fh.read(4))[0]
+                if vt == 5:
+                    return struct.unpack("<i", fh.read(4))[0]
+                if vt == 6:
+                    return struct.unpack("<f", fh.read(4))[0]
+                if vt == 7:
+                    return bool(struct.unpack("<B", fh.read(1))[0])
+                if vt == 8:
+                    return _rstr()
+                if vt == 10:
+                    return struct.unpack("<Q", fh.read(8))[0]
+                if vt == 11:
+                    return struct.unpack("<q", fh.read(8))[0]
+                if vt == 12:
+                    return struct.unpack("<d", fh.read(8))[0]
+                _skip_val(vt)
+                return None
+
+            raw: dict[str, Any] = {}
+            wanted_suffixes = (
+                "general.architecture",
+                "general.name",
+                ".context_length",
+                ".block_count",
+                ".embedding_length",
+                ".attention.head_count",
+                ".attention.head_count_kv",
+                ".attention.key_length",
+                ".full_attention_interval",
+                ".rope.scaling.type",
+                ".rope.scaling.factor",
+                ".rope.scaling.original_context_length",
+                ".rope.scaling.llama_4_scaling_beta",
+                ".attention.llama_4_scaling_beta",
+                ".ssm.conv_kernel",
+                ".ssm.state_size",
+                ".ssm.group_count",
+                ".ssm.time_step_rank",
+                ".ssm.inner_size",
+            )
+            for _ in range(n_kv):
+                k = _rstr()
+                vt = struct.unpack("<I", fh.read(4))[0]
+                if k in ("general.architecture", "general.name") or any(k.endswith(s) for s in wanted_suffixes):
+                    raw[k] = _rval(vt)
+                else:
+                    _skip_val(vt)
+    except Exception:
+        return {}
+
+    arch = str(raw.get("general.architecture") or "").strip().lower()
+    pfx = f"{arch}." if arch else ""
+    n_layer = int(raw.get(f"{pfx}block_count") or 0)
+    n_embd = int(raw.get(f"{pfx}embedding_length") or 0)
+    n_head = int(raw.get(f"{pfx}attention.head_count") or 0)
+    n_head_kv = int(raw.get(f"{pfx}attention.head_count_kv") or 0)
+    head_dim = int(raw.get(f"{pfx}attention.key_length") or (n_embd // n_head if n_embd and n_head else 0))
+    n_ctx_train = int(raw.get(f"{pfx}context_length") or 0)
+    is_hybrid = arch == "qwen35"
+    fa_interval = int(raw.get(f"{pfx}full_attention_interval") or (4 if is_hybrid else 1))
+    if is_hybrid and fa_interval > 0 and n_layer > 0:
+        n_attn = n_layer // fa_interval
+    else:
+        n_attn = n_layer
+    n_rec = max(0, n_layer - n_attn)
+    rope_scaling_type = str(raw.get(f"{pfx}rope.scaling.type") or "none").strip().lower()
+    d_state = int(raw.get(f"{pfx}ssm.state_size") or 0)
+    dt_rank = int(raw.get(f"{pfx}ssm.time_step_rank") or 0)
+    n_group = int(raw.get(f"{pfx}ssm.group_count") or 0)
+    conv_k = int(raw.get(f"{pfx}ssm.conv_kernel") or 4)
+    d_inner = int(raw.get(f"{pfx}ssm.inner_size") or (d_state * dt_rank))
+    key_dim = d_state * n_group
+    conv_ch = (2 * key_dim + d_inner) if is_hybrid else 0
+    return {
+        "arch": arch,
+        "name": str(raw.get("general.name") or ""),
+        "model_bytes": int(model_bytes),
+        "n_layer": n_layer,
+        "n_embd": n_embd,
+        "n_head": n_head,
+        "n_head_kv": n_head_kv,
+        "head_dim": head_dim,
+        "n_attn": n_attn,
+        "n_rec": n_rec,
+        "n_ctx_train": n_ctx_train,
+        "rope_scaling_type": rope_scaling_type,
+        "has_yarn": rope_scaling_type == "yarn",
+        "yarn_factor": float(raw.get(f"{pfx}rope.scaling.factor") or 1.0),
+        "yarn_orig_ctx": int(raw.get(f"{pfx}rope.scaling.original_context_length") or 0),
+        "llama4_beta": float(
+            raw.get(f"{pfx}rope.scaling.llama_4_scaling_beta")
+            or raw.get(f"{pfx}attention.llama_4_scaling_beta")
+            or 0.0
+        ),
+        "conv_k": conv_k,
+        "conv_ch": conv_ch,
+        "d_state": d_state,
+        "dt_rank": dt_rank,
+    }
+
+
+def kv_bytes_per_token_for_geometry(
+    n_attn: int, n_head_kv: int, head_dim: int, kv_quant: str = "tq2"
+) -> tuple[int, int, str]:
+    """Return ``(active_bytes_per_token, fp16_bytes_per_token, effective_kv_quant)`` for 1 slot."""
+    na = max(0, int(n_attn))
+    hk = max(0, int(n_head_kv))
+    hd = max(0, int(head_dim))
+    fp16_bpt = 4 * na * hk * hd
+    can_tq2 = hd >= 8 and hd <= 512 and (hd & (hd - 1)) == 0
+    req = (kv_quant or "auto").strip().lower()
+    if req in ("auto", "tq2") and can_tq2:
+        tq2_bpt = 2 * na * hk * ((hd >> 2) + 2)
+        return tq2_bpt, fp16_bpt, "tq2"
+    return fp16_bpt, fp16_bpt, "fp16"
+
+
+def query_free_ram_bytes() -> tuple[int, int]:
+    """Return ``(available_ram_bytes, total_ram_bytes)`` on Linux/POSIX."""
+    try:
+        avail_kib = 0
+        total_kib = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    avail_kib = int(line.split()[1])
+                elif line.startswith("MemTotal:"):
+                    total_kib = int(line.split()[1])
+        if total_kib > 0:
+            return (avail_kib or total_kib) * 1024, total_kib * 1024
+    except OSError:
+        pass
+    try:
+        ps = int(os.sysconf("SC_PAGE_SIZE"))
+        tot = int(os.sysconf("SC_PHYS_PAGES")) * ps
+        av = int(os.sysconf("SC_AVPHYS_PAGES")) * ps
+        return av, tot
+    except Exception:
+        return 0, 0
+
+
+def query_free_vram_bytes(cuda_lib_path: str | None = None) -> tuple[int, int]:
+    """Return ``(free_vram_bytes, total_vram_bytes)`` via libawzeal_cuda.so or nvidia-smi fallback."""
+    if cuda_lib_path and os.path.isfile(cuda_lib_path):
+        try:
+            clib = ctypes.CDLL(cuda_lib_path)
+            if hasattr(clib, "awzeal_cuda_get_vram"):
+                clib.awzeal_cuda_get_vram.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                clib.awzeal_cuda_get_vram.restype = ctypes.c_int
+                fb, tb = ctypes.c_size_t(0), ctypes.c_size_t(0)
+                if int(clib.awzeal_cuda_get_vram(ctypes.byref(fb), ctypes.byref(tb))) == 0 and tb.value > 0:
+                    return int(fb.value), int(tb.value)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            text=True,
+        ).strip()
+        first = out.splitlines()[0].split(",")
+        if len(first) >= 2:
+            return int(float(first[0].strip()) * 1024 * 1024), int(float(first[1].strip()) * 1024 * 1024)
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _parse_ctx_spec(raw: int | str | None) -> int:
+    """Parse --ctx value: 'auto' / '' / None / '0' -> 0 (auto-size); positive integer -> exact ctx."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    s = str(raw).strip().lower()
+    if s in ("", "auto", "max", "0"):
+        return 0
+    val = int(s)
+    if val < 0:
+        raise ValueError(f"--ctx must be 'auto' or a positive integer, got {raw!r}")
+    return val
+
+
+def _floor_clean_ctx(n: int) -> int:
+    if n >= 4096:
+        return (n // 1024) * 1024
+    if n >= 256:
+        return (n // 256) * 256
+    return max(256, n)
+
+
+def resolve_bonsai_ctx_and_arena(
+    model_path: str,
+    *,
+    ctx_spec: int | str = "auto",
+    kv_quant: str = "auto",
+    slots: int = 1,
+    cuda_lib_path: str | None = None,
+    arena_mb: int = 0,
+    vram_headroom_gib: float = 0.75,
+    ram_headroom_gib: float = 1.0,
+    meta_override: dict[str, Any] | None = None,
+    free_vram_override: int | None = None,
+    free_ram_override: int | None = None,
+) -> dict[str, Any]:
+    """Compute honest memory-bounded context window, KV format, and arena_mb for bonsai CPU/CUDA."""
+    meta = dict(meta_override) if meta_override is not None else read_gguf_kv_meta(model_path)
+    req_ctx = _parse_ctx_spec(ctx_spec)
+    n_slots = max(1, min(16, int(slots or 1)))
+    is_cuda = bool(cuda_lib_path)
+
+    req_kv = (kv_quant or "auto").strip().lower()
+    if req_kv == "auto":
+        env_kv16 = os.environ.get("AWZEAL_KV_FP16", "").strip()
+        if env_kv16 in ("1", "true", "yes"):
+            req_kv = "fp16"
+        elif env_kv16 in ("0", "false", "no"):
+            req_kv = "tq2"
+        else:
+            req_kv = "tq2"
+
+    active_bpt, fp16_bpt, eff_kv = kv_bytes_per_token_for_geometry(
+        int(meta.get("n_attn") or 0),
+        int(meta.get("n_head_kv") or 0),
+        int(meta.get("head_dim") or 0),
+        req_kv,
+    )
+    n_ctx_train = int(meta.get("n_ctx_train") or 0)
+    model_ceiling = n_ctx_train if n_ctx_train > 0 else 32768
+
+    n_rec = int(meta.get("n_rec") or 0)
+    conv_k = int(meta.get("conv_k") or 4)
+    conv_ch = int(meta.get("conv_ch") or 0)
+    d_state = int(meta.get("d_state") or 0)
+    dt_rank = int(meta.get("dt_rank") or 0)
+    rec_per_slot = n_rec * (max(1, conv_k - 1) * conv_ch + dt_rank * d_state * d_state) * 4
+
+    if is_cuda:
+        alloc_slots = n_slots + 1  # +1 dummy scratch slot for CUDA Graph batch padding
+        free_vram = free_vram_override if free_vram_override is not None else query_free_vram_bytes(cuda_lib_path)[0]
+        weights_bytes = int(meta.get("model_bytes") or 0)
+        scratch_bytes = 350 * 1024 * 1024
+        headroom_bytes = int(max(0.1, float(vram_headroom_gib)) * (1024**3))
+        if free_vram > 0 and active_bpt > 0:
+            avail_for_kv = max(0, free_vram - weights_bytes - scratch_bytes - alloc_slots * rec_per_slot - headroom_bytes)
+            max_fit_ctx = avail_for_kv // (alloc_slots * active_bpt)
+        else:
+            avail_for_kv = 0
+            max_fit_ctx = model_ceiling
+
+        if req_ctx <= 0:
+            if free_vram > 0 and active_bpt > 0:
+                if max_fit_ctx >= model_ceiling:
+                    chosen_ctx = model_ceiling
+                elif max_fit_ctx >= 256:
+                    chosen_ctx = _floor_clean_ctx(max_fit_ctx)
+                else:
+                    chosen_ctx = 256
+            else:
+                chosen_ctx = min(model_ceiling, 32768)
+        else:
+            chosen_ctx = max(256, req_ctx)
+
+        resolved_arena_mb = int(arena_mb) if int(arena_mb) > 0 else 256
+        kv_total_bytes = alloc_slots * chosen_ctx * active_bpt
+    else:
+        alloc_slots = 1
+        free_ram = free_ram_override if free_ram_override is not None else query_free_ram_bytes()[0]
+        base_overhead = rec_per_slot + 96 * 1024 * 1024
+        headroom_bytes = int(max(0.25, float(ram_headroom_gib)) * (1024**3))
+        per_tok_arena = active_bpt + 4  # +4 B/tok for w_scores float buffer in bonsai.c
+        if free_ram > 0 and per_tok_arena > 4:
+            if free_ram > headroom_bytes + base_overhead:
+                avail_for_kv = min(int(free_ram * 0.55), free_ram - headroom_bytes - base_overhead)
+            else:
+                avail_for_kv = max(64 * 1024 * 1024, int(free_ram * 0.45) - base_overhead)
+            max_fit_ctx = max(0, avail_for_kv) // per_tok_arena
+        else:
+            avail_for_kv = 0
+            max_fit_ctx = model_ceiling
+
+        if req_ctx <= 0:
+            if free_ram > 0 and per_tok_arena > 4:
+                if max_fit_ctx >= model_ceiling:
+                    chosen_ctx = model_ceiling
+                elif max_fit_ctx >= 256:
+                    chosen_ctx = _floor_clean_ctx(max_fit_ctx)
+                else:
+                    chosen_ctx = 256
+            else:
+                chosen_ctx = min(model_ceiling, 32768)
+        else:
+            chosen_ctx = max(256, req_ctx)
+
+        needed_bytes = chosen_ctx * per_tok_arena + base_overhead + 64 * 1024 * 1024
+        needed_mb = max(256, (needed_bytes + (1 << 20) - 1) >> 20)
+        resolved_arena_mb = int(arena_mb) if int(arena_mb) > 0 else needed_mb
+        kv_total_bytes = chosen_ctx * active_bpt
+
+    return {
+        "ctx": int(chosen_ctx),
+        "n_ctx_train": int(n_ctx_train if n_ctx_train > 0 else chosen_ctx),
+        "model_ceiling": int(model_ceiling),
+        "max_fit_ctx": int(max_fit_ctx),
+        "kv_quant": eff_kv,
+        "kv_bytes_per_token": int(active_bpt),
+        "kv_fp16_bytes_per_token": int(fp16_bpt),
+        "kv_compression_ratio": round(fp16_bpt / active_bpt, 2) if active_bpt > 0 and fp16_bpt > 0 else 1.0,
+        "kv_total_bytes": int(kv_total_bytes),
+        "alloc_slots": int(alloc_slots),
+        "arena_mb": int(resolved_arena_mb),
+        "has_yarn": bool(meta.get("has_yarn", False)),
+        "rope_scaling": str(meta.get("rope_scaling_type") or "none"),
+        "arch": str(meta.get("arch") or ""),
+        "ctx_exceeds_train": bool(n_ctx_train > 0 and chosen_ctx > n_ctx_train),
+        "meta": meta,
+    }
+
+
+def _engine_kv_metadata(engine: Any) -> dict[str, Any]:
+    """Return truthful AitherKVCache & context metadata for /v1/models, /health, /props, /slots."""
+    ctx = int(getattr(engine, "ctx", 4096) or 4096)
+    n_ctx_train = int(getattr(engine, "n_ctx_train", 0) or ctx)
+    has_cuda = bool(getattr(engine, "_cuda_lib", None) is not None)
+    kv_quant = str(getattr(engine, "kv_quant", "") or "").strip().lower()
+    if kv_quant not in ("tq2", "fp16"):
+        kv_quant = "tq2" if has_cuda else "fp16"
+    bpt = int(getattr(engine, "kv_bytes_per_token", 0) or 0)
+    fp16_bpt = int(getattr(engine, "kv_fp16_bytes_per_token", 0) or bpt)
+    num_slots = int(getattr(engine, "num_slots", 1) or 1)
+    alloc_slots = (num_slots + 1) if has_cuda else 1
+    kv_total = int(getattr(engine, "kv_total_bytes", 0) or (alloc_slots * ctx * bpt))
+    ratio = round(fp16_bpt / bpt, 2) if (bpt > 0 and fp16_bpt > 0) else (7.53 if kv_quant == "tq2" else 1.0)
+    has_yarn = bool(getattr(engine, "has_yarn", False))
+    rope_scaling = str(getattr(engine, "rope_scaling", "yarn" if has_yarn else "none") or "none")
+    kv_label = "turboquant-ternary-1.58b" if kv_quant == "tq2" else "fp16"
+    k_fmt = "tq2-1.58b" if kv_quant == "tq2" else "fp16"
+    v_fmt = "tq2-1.58b" if kv_quant == "tq2" else "fp16"
+    return {
+        "n_ctx": ctx,
+        "n_ctx_train": n_ctx_train,
+        "max_ctx": ctx,
+        "context_length": ctx,
+        "kv_quant": kv_quant,
+        "kv_format": kv_label,
+        "kv_bytes_per_token": bpt,
+        "kv_fp16_bytes_per_token": fp16_bpt,
+        "kv_compression_ratio": ratio,
+        "kv_pool_gib": round(kv_total / (1024**3), 3) if kv_total > 0 else 0.0,
+        "rope_scaling": rope_scaling,
+        "aitherkvcache": {
+            "enabled": kv_quant != "fp16",
+            "format": kv_quant,
+            "k_format": k_fmt,
+            "v_format": v_fmt,
+            "backend": "cuda" if has_cuda else "cpu",
+            "bytes_per_token": bpt,
+            "fp16_bytes_per_token": fp16_bpt,
+            "compression_ratio": ratio,
+            "slots": num_slots,
+            "alloc_slots": alloc_slots,
+            "kv_pool_gib": round(kv_total / (1024**3), 3) if kv_total > 0 else 0.0,
+            "rope_scaling": rope_scaling,
+        },
+    }
+
+
 class AwzealBonsaiEngine:
     def __init__(
         self,
         lib_path: str,
         model_path: str,
         alias: str,
-        ctx: int = 4096,
-        arena_mb: int = 512,
+        ctx: int | str = "auto",
+        arena_mb: int = 0,
         threads: int = 8,
         cuda_lib_path: str = "",
+        kv_quant: str = "auto",
+        slots: int = 4,
+        vram_headroom_gib: float = 0.75,
+        ram_headroom_gib: float = 1.0,
     ) -> None:
         self.lib_path = lib_path
         self.model_path = model_path
         self.alias = alias
-        self.ctx = ctx
+        self._kv_quant_req = (kv_quant or "auto").strip().lower()
+        sizing = resolve_bonsai_ctx_and_arena(
+            model_path,
+            ctx_spec=ctx,
+            kv_quant=self._kv_quant_req,
+            slots=slots,
+            cuda_lib_path=cuda_lib_path or None,
+            arena_mb=arena_mb,
+            vram_headroom_gib=vram_headroom_gib,
+            ram_headroom_gib=ram_headroom_gib,
+        )
+        self.ctx = int(sizing["ctx"])
+        self.n_ctx_train = int(sizing["n_ctx_train"])
+        self.kv_quant = str(sizing["kv_quant"])
+        self.kv_bytes_per_token = int(sizing["kv_bytes_per_token"])
+        self.kv_fp16_bytes_per_token = int(sizing["kv_fp16_bytes_per_token"])
+        self.kv_total_bytes = int(sizing["kv_total_bytes"])
+        self.has_yarn = bool(sizing["has_yarn"])
+        self.rope_scaling = str(sizing["rope_scaling"])
+        self._gguf_meta = dict(sizing["meta"])
+        arena_mb = int(sizing["arena_mb"])
+        if sizing["ctx_exceeds_train"]:
+            print(
+                f"[awzeal-serve] WARNING: requested ctx={self.ctx:,} exceeds model n_ctx_train={self.n_ctx_train:,} "
+                f"(rope_scaling={self.rope_scaling})",
+                file=sys.stderr,
+                flush=True,
+            )
         self.threads = max(1, threads)
         self._lock = threading.RLock()
         self._stop = False
@@ -2665,13 +3129,41 @@ class AwzealBonsaiEngine:
         if cuda_lib_path and hasattr(self.lib, "bz_set_gpu_only_kv"):
             self.lib.bz_set_gpu_only_kv.argtypes = [ctypes.c_int]
             self.lib.bz_set_gpu_only_kv(1)
-        rc = self.lib.bz_init(model_ptr, self._model_size, arena_ptr, self._arena_size, ctx)
+        elif hasattr(self.lib, "bz_set_gpu_only_kv"):
+            self.lib.bz_set_gpu_only_kv.argtypes = [ctypes.c_int]
+            self.lib.bz_set_gpu_only_kv(0)
+        if not cuda_lib_path and hasattr(self.lib, "bz_set_kv_quant"):
+            self.lib.bz_set_kv_quant.argtypes = [ctypes.c_int]
+            self.lib.bz_set_kv_quant(1 if self.kv_quant == "tq2" else 0)
+        rc = self.lib.bz_init(model_ptr, self._model_size, arena_ptr, self._arena_size, self.ctx)
         if rc < 0:
             needed = self.lib.bz_stat(6)
-            raise RuntimeError(f"bz_init failed rc={rc} (arena_mb={arena_mb}, needed_bytes={needed})")
+            raise RuntimeError(f"bz_init failed rc={rc} (ctx={self.ctx}, arena_mb={arena_mb}, needed_bytes={needed})")
         self.load_ms = round((time.monotonic() - t0) * 1000, 1)
         self.vocab_size = int(self.lib.bz_stat(3))
         self.arena_used_mb = round(self.lib.bz_stat(2) / (1024 * 1024), 1)
+        _ct = int(self.lib.bz_stat(7))
+        if _ct > 0:
+            self.n_ctx_train = _ct
+        if not cuda_lib_path:
+            if hasattr(self.lib, "bz_get_kv_quant"):
+                self.lib.bz_get_kv_quant.restype = ctypes.c_int
+                self.kv_quant = "tq2" if int(self.lib.bz_get_kv_quant()) == 1 else "fp16"
+            else:
+                self.kv_quant = "fp16"
+            _na = int(self.lib.bz_stat(8)) or int(self._gguf_meta.get("n_attn") or 0)
+            _hk = int(self.lib.bz_stat(9)) or int(self._gguf_meta.get("n_head_kv") or 0)
+            _hd = int(self.lib.bz_stat(10)) or int(self._gguf_meta.get("head_dim") or 0)
+            bpt, fp16_bpt, eff_kv = kv_bytes_per_token_for_geometry(_na, _hk, _hd, self.kv_quant)
+            self.kv_quant = eff_kv
+            self.kv_bytes_per_token = bpt
+            self.kv_fp16_bytes_per_token = fp16_bpt
+            self.kv_total_bytes = self.ctx * bpt
+        _yn = int(self.lib.bz_stat(12))
+        if _yn in (0, 1):
+            self.has_yarn = bool(_yn)
+            if self.has_yarn:
+                self.rope_scaling = "yarn"
         _inst_id = int(self.lib.bz_token_id(b"[INST]"))
         _im_start_id = int(self.lib.bz_token_id(b"<|im_start|>"))
         self._is_mistral3 = (_inst_id >= 0 and _im_start_id < 0)
@@ -2706,8 +3198,24 @@ class AwzealBonsaiEngine:
             self.max_slot_age_s = max(0.0, float(max_slot_age_s))
         self._on_slot_reaped = on_reap
 
-    def attach_cuda(self, cuda_lib_path: str, gpu_permille: int = 1000) -> None:
+    def attach_cuda(
+        self,
+        cuda_lib_path: str,
+        gpu_permille: int = 1000,
+        kv_quant: str | None = None,
+        slots: int | None = None,
+    ) -> None:
         self._cuda_lib = self._cuda_lib or ctypes.CDLL(cuda_lib_path)
+        req_kv = (kv_quant or getattr(self, "_kv_quant_req", "auto") or "auto").strip().lower()
+        if req_kv == "tq2":
+            os.environ["AWZEAL_KV_FP16"] = "0"
+        elif req_kv == "fp16":
+            os.environ["AWZEAL_KV_FP16"] = "1"
+        elif "AWZEAL_KV_FP16" not in os.environ:
+            os.environ["AWZEAL_KV_FP16"] = "0" if getattr(self, "kv_quant", "tq2") == "tq2" else "1"
+        target_slots = int(slots) if (slots is not None and int(slots) > 0) else int(getattr(self, "num_slots", 1) or 1)
+        if "AWZEAL_MAX_SLOTS" not in os.environ:
+            os.environ["AWZEAL_MAX_SLOTS"] = str(max(1, min(16, target_slots)))
         self._cuda_lib.awzeal_cuda_init.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         self._cuda_lib.awzeal_cuda_init.restype = ctypes.c_int
         self._cuda_lib.awzeal_cuda_stats.argtypes = [
@@ -2730,6 +3238,21 @@ class AwzealBonsaiEngine:
                     raise RuntimeError(f"awzeal_cuda_attach_model failed rc={arc}")
         self.lib.bonsai_set_gpu_hooks(ctypes.byref(self._gpu_hooks_buf))
         self.gpu_permille = gpu_permille
+        if hasattr(self._cuda_lib, "awzeal_cuda_kv_format"):
+            self._cuda_lib.awzeal_cuda_kv_format.restype = ctypes.c_int
+            fmt = int(self._cuda_lib.awzeal_cuda_kv_format())
+            if fmt in (0, 1):
+                self.kv_quant = "tq2" if fmt == 1 else "fp16"
+        if hasattr(self._cuda_lib, "awzeal_cuda_kv_bytes_per_token"):
+            self._cuda_lib.awzeal_cuda_kv_bytes_per_token.restype = ctypes.c_size_t
+            bpt = int(self._cuda_lib.awzeal_cuda_kv_bytes_per_token())
+            if bpt > 0:
+                self.kv_bytes_per_token = bpt
+        if hasattr(self._cuda_lib, "awzeal_cuda_kv_total_bytes"):
+            self._cuda_lib.awzeal_cuda_kv_total_bytes.restype = ctypes.c_size_t
+            tot_b = int(self._cuda_lib.awzeal_cuda_kv_total_bytes())
+            if tot_b > 0:
+                self.kv_total_bytes = tot_b
         self._batch_ready = False
         if (
             hasattr(self._cuda_lib, "awzeal_cuda_batch_step")
@@ -3560,7 +4083,7 @@ class AwzealBonsaiEngine:
         E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
 
         # Format prompt identically to chat completions so k_i aligns with inference h_t
-        id_cap = min(self.ctx, 4096)
+        id_cap = min(self.ctx, 65536)
         ids_buf = (ctypes.c_int32 * id_cap)()
         with self._lock:
             n_prompt = int(self.lib.bz_chat_ids(prompt.encode("utf-8"), 1 if think else 0, ids_buf, id_cap))
@@ -4872,7 +5395,7 @@ class AwzealBonsaiEngine:
                 raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
             ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
         else:
-            id_cap = min(self.ctx, 16384)
+            id_cap = min(self.ctx, 65536)
             ids_buf = (ctypes.c_int32 * id_cap)()
             n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
             if n_prompt <= 0:
@@ -5164,7 +5687,7 @@ class AwzealBonsaiEngine:
                 return
             if temperature <= 0.0 and prompt_ids is None:
                 # Fast path: 1-launch GPU-argmax CUDA Graph (4-byte D2H)
-                self.lib.bz_stat(100 + max(1, min(max_tokens, 8192)))
+                self.lib.bz_stat(100 + max(1, min(max_tokens, self.ctx)))
                 t_prefill0 = time.monotonic()
                 n_prompt = int(self.lib.bz_begin(prompt, 1 if think else 0))
                 t_prefill = max(1e-6, time.monotonic() - t_prefill0)
@@ -5202,7 +5725,7 @@ class AwzealBonsaiEngine:
                 n_prompt = len(prompt_ids)
                 ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
             else:
-                id_cap = min(self.ctx, 16384)
+                id_cap = min(self.ctx, 65536)
                 ids_buf = (ctypes.c_int32 * id_cap)()
                 n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
                 if n_prompt <= 0:
@@ -5910,6 +6433,7 @@ def make_handler(
                 return
             if path_only == "/health":
                 compute_summary = plane.telemetry.health_summary()
+                kv_meta = _engine_kv_metadata(engine)
                 fault_streak, poisoned_reason = _cuda_health_state()
                 if fault_streak > 0 or poisoned_reason is not None:
                     self._send_json(503, {
@@ -5923,6 +6447,14 @@ def make_handler(
                         "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
                         "vision": engine.mmproj_ready,
                         "n_ctx": engine.ctx,
+                        "max_ctx": engine.ctx,
+                        "max_model_len": engine.ctx,
+                        "context_length": engine.ctx,
+                        "n_ctx_train": kv_meta["n_ctx_train"],
+                        "kv_quant": kv_meta["kv_quant"],
+                        "kv_bytes_per_token": kv_meta["kv_bytes_per_token"],
+                        "kv_pool_gib": kv_meta["kv_pool_gib"],
+                        "aitherkvcache": kv_meta["aitherkvcache"],
                         "threads": engine.threads,
                         "arena_used_mb": engine.arena_used_mb,
                         "load_ms": engine.load_ms,
@@ -5938,6 +6470,14 @@ def make_handler(
                     "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
                     "vision": engine.mmproj_ready,
                     "n_ctx": engine.ctx,
+                    "max_ctx": engine.ctx,
+                    "max_model_len": engine.ctx,
+                    "context_length": engine.ctx,
+                    "n_ctx_train": kv_meta["n_ctx_train"],
+                    "kv_quant": kv_meta["kv_quant"],
+                    "kv_bytes_per_token": kv_meta["kv_bytes_per_token"],
+                    "kv_pool_gib": kv_meta["kv_pool_gib"],
+                    "aitherkvcache": kv_meta["aitherkvcache"],
                     "threads": engine.threads,
                     "arena_used_mb": engine.arena_used_mb,
                     "load_ms": engine.load_ms,
@@ -6251,11 +6791,12 @@ def make_handler(
                     last_event_id_hdr=self.headers.get("Last-Event-ID", ""),
                 )
             elif path_only == "/props":
+                kv_meta = _engine_kv_metadata(engine)
                 feats = [
                     "aither-kv-mux",
                     "zeal-batch-continuous",
                     "cuda-graph-gpu-argmax",
-                    "turboquant-1.58b-kv",
+                    "turboquant-1.58b-kv" if kv_meta["kv_quant"] == "tq2" else "fp16-kv",
                     "openai-tools",
                     "temperature-top-p",
                     "aither-kv-slots",
@@ -6284,6 +6825,9 @@ def make_handler(
                 self._send_json(200, {
                     "model_alias": engine.alias,
                     "default_generation_settings": {"n_ctx": engine.ctx},
+                    "n_ctx_train": kv_meta["n_ctx_train"],
+                    "kv_quant": kv_meta["kv_quant"],
+                    "aitherkvcache": kv_meta["aitherkvcache"],
                     "engine": "awzeal-bonsai-c",
                     "total_slots": engine.num_slots,
                     "interactive_slots": plane.scheduler.interactive_slots,
@@ -6300,16 +6844,20 @@ def make_handler(
             elif path_only == "/v1/world/status":
                 self._send_json(200, engine._world_model.status())
             elif path_only == "/slots":
+                kv_meta = _engine_kv_metadata(engine)
                 st_sz = 0
                 if engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size"):
                     engine._cuda_lib.awzeal_cuda_state_size.restype = ctypes.c_size_t
                     st_sz = int(engine._cuda_lib.awzeal_cuda_state_size())
+                elif kv_meta["kv_bytes_per_token"] > 0:
+                    st_sz = int(engine.ctx) * int(kv_meta["kv_bytes_per_token"])
                 self._send_json(200, {
                     "slots": [
                         {
                             "id": i,
                             "n_ctx": engine.ctx,
-                            "kv_format": "turboquant-ternary-1.58b",
+                            "kv_quant": kv_meta["kv_quant"],
+                            "kv_format": kv_meta["kv_format"],
                             "state_bytes": st_sz,
                             "state_mb": round(st_sz / (1024 * 1024), 2),
                             "state": engine._slot_meta[i]["state"],
@@ -6323,6 +6871,7 @@ def make_handler(
             elif path_only == "/v1/models":
                 _aud = plane.audio_status()
                 _audio_ready = bool(_aud["ready"])
+                kv_meta = _engine_kv_metadata(engine)
                 all_ids = [engine.alias] + [a for a in engine.extra_aliases if a and a != engine.alias]
                 model_rows = [
                     {
@@ -6330,11 +6879,22 @@ def make_handler(
                         "object": "model",
                         "owned_by": "aitherium-awzeal",
                         "max_model_len": engine.ctx,
+                        "context_length": engine.ctx,
                         "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
-                        "capabilities": {"vision": bool(engine.mmproj_ready), "audio": _audio_ready},
+                        "capabilities": {
+                            "vision": bool(engine.mmproj_ready),
+                            "audio": _audio_ready,
+                            "aitherkvcache": bool(kv_meta["aitherkvcache"]["enabled"]),
+                        },
                         "meta": {
                             "n_ctx": engine.ctx,
-                            "n_ctx_train": engine.ctx,
+                            "max_ctx": engine.ctx,
+                            "context_length": engine.ctx,
+                            "n_ctx_train": kv_meta["n_ctx_train"],
+                            "kv_quant": kv_meta["kv_quant"],
+                            "kv_bytes_per_token": kv_meta["kv_bytes_per_token"],
+                            "rope_scaling": kv_meta["rope_scaling"],
+                            "aitherkvcache": kv_meta["aitherkvcache"],
                             "vocab_size": engine.vocab_size,
                             "gguf": Path(engine.model_path).name,
                             "mmproj": Path(engine.mmproj_path).name if engine.mmproj_path else None,
@@ -6352,10 +6912,20 @@ def make_handler(
                                 "object": "model",
                                 "owned_by": "aitherium-awzeal",
                                 "max_model_len": engine.ctx,
+                                "context_length": engine.ctx,
                                 "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
-                                "capabilities": {"vision": bool(engine.mmproj_ready), "audio": _audio_ready, "lora": True},
+                                "capabilities": {
+                                    "vision": bool(engine.mmproj_ready),
+                                    "audio": _audio_ready,
+                                    "lora": True,
+                                    "aitherkvcache": bool(kv_meta["aitherkvcache"]["enabled"]),
+                                },
                                 "meta": {
                                     "base_model": engine.alias,
+                                    "n_ctx": engine.ctx,
+                                    "n_ctx_train": kv_meta["n_ctx_train"],
+                                    "kv_quant": kv_meta["kv_quant"],
+                                    "aitherkvcache": kv_meta["aitherkvcache"],
                                     "lora_adapter_id": lad["id"],
                                     "lora_rank": lad["rank"],
                                     "lora_alpha": lad["alpha"],
@@ -6373,15 +6943,21 @@ def make_handler(
                             "object": "model",
                             "owned_by": "aitherium-awzeal",
                             "max_model_len": engine.ctx,
+                            "context_length": engine.ctx,
                             "input_modalities": ["text", "image"] if engine.mmproj_ready else ["text"],
                             "capabilities": {
                                 "vision": bool(engine.mmproj_ready),
                                 "audio": _audio_ready,
                                 "lora": True,
                                 "molora": True,
+                                "aitherkvcache": bool(kv_meta["aitherkvcache"]["enabled"]),
                             },
                             "meta": {
                                 "base_model": engine.alias,
+                                "n_ctx": engine.ctx,
+                                "n_ctx_train": kv_meta["n_ctx_train"],
+                                "kv_quant": kv_meta["kv_quant"],
+                                "aitherkvcache": kv_meta["aitherkvcache"],
                                 "n_experts": _molora["n_experts"],
                                 "has_base_slot": _molora["has_base_slot"],
                                 "top_k": _molora["top_k"],
@@ -8552,8 +9128,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alias", default="bonsai-2-4b-awzeal")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8093)
-    ap.add_argument("--ctx", type=int, default=4096)
-    ap.add_argument("--arena-mb", type=int, default=512)
+    ap.add_argument(
+        "--ctx",
+        default=os.environ.get("AWZEAL_CTX", "auto"),
+        help="Context window in tokens, or 'auto' (default) to size dynamically from free VRAM/RAM up to model n_ctx_train",
+    )
+    ap.add_argument(
+        "--kv-quant",
+        "--kv-cache",
+        dest="kv_quant",
+        default=os.environ.get("AWZEAL_KV_QUANT", "auto"),
+        choices=["auto", "tq2", "fp16"],
+        help="AitherKVCache format: auto/tq2 (1.58-bit Hadamard TurboQuant, ~7.5x-7.8x smaller) or fp16 (exact)",
+    )
+    ap.add_argument("--arena-mb", type=int, default=0, help="CPU arena size in MiB (0 = auto-size for ctx + KV cache)")
+    ap.add_argument("--vram-headroom-gib", type=float, default=float(os.environ.get("AWZEAL_VRAM_HEADROOM_GIB", "0.75")), help="VRAM headroom in GiB reserved during --ctx auto sizing")
+    ap.add_argument("--ram-headroom-gib", type=float, default=float(os.environ.get("AWZEAL_RAM_HEADROOM_GIB", "1.0")), help="RAM headroom in GiB reserved during CPU --ctx auto sizing")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--slots", type=int, default=4, help="Number of AitherKVCache slots")
     ap.add_argument("--interactive-slots", type=int, default=None, help="Reserved interactive slot count (default: AWZEAL_INTERACTIVE_SLOTS or 1 when --slots >= 2)")
@@ -8966,7 +9556,19 @@ def main() -> int:
     ap = build_arg_parser()
     a = ap.parse_args()
 
-    eng = AwzealBonsaiEngine(a.lib, a.model, a.alias, ctx=a.ctx, arena_mb=a.arena_mb, threads=a.threads, cuda_lib_path=a.cuda_lib)
+    eng = AwzealBonsaiEngine(
+        a.lib,
+        a.model,
+        a.alias,
+        ctx=a.ctx,
+        arena_mb=a.arena_mb,
+        threads=a.threads,
+        cuda_lib_path=a.cuda_lib,
+        kv_quant=a.kv_quant,
+        slots=a.slots,
+        vram_headroom_gib=a.vram_headroom_gib,
+        ram_headroom_gib=a.ram_headroom_gib,
+    )
     eng.num_slots = max(1, a.slots)
     eng.draft_url = a.draft_url
     eng.draft_k = max(1, min(16, a.draft_k))
@@ -8983,8 +9585,12 @@ def main() -> int:
         print(f"[awzeal-serve] EMBED LIB READY path={a.embed_lib} slab_dir={a.ontology_slab_dir}", flush=True)
     eng._slot_meta = {i: {"id": i, "state": "idle", "filename": None, "bytes": 0} for i in range(eng.num_slots)}
     if a.cuda_lib:
-        eng.attach_cuda(a.cuda_lib, gpu_permille=a.gpu_permille)
-        print(f"[awzeal-serve] CUDA ATTACHED gpu_permille={a.gpu_permille}", flush=True)
+        eng.attach_cuda(a.cuda_lib, gpu_permille=a.gpu_permille, kv_quant=a.kv_quant, slots=a.slots)
+        print(
+            f"[awzeal-serve] CUDA ATTACHED gpu_permille={a.gpu_permille} ctx={eng.ctx:,} "
+            f"kv={eng.kv_quant} ({eng.kv_bytes_per_token} B/tok, slots={eng.num_slots})",
+            flush=True,
+        )
         if eng._world_model.load_from_dir(eng._cuda_lib, eng._lock):
             print(f"[awzeal-serve] WORLD MODEL LOADED {eng._world_model.status()}", flush=True)
     for lora_spec in getattr(a, "lora", None) or []:
@@ -9032,6 +9638,7 @@ def main() -> int:
         _prewarm_backchannel_bank(eng, plane, voices=bc_voices or None, async_bg=True)
     print(
         f"[awzeal-serve] READY http://{a.host}:{a.port} model={eng.alias} gguf={Path(a.model).name} "
+        f"ctx={eng.ctx:,} n_ctx_train={eng.n_ctx_train:,} kv={eng.kv_quant} ({eng.kv_bytes_per_token} B/tok) "
         f"load_ms={eng.load_ms} arena={eng.arena_used_mb}MB threads={eng.threads} "
         f"slots={plane.scheduler.total_slots} interactive_reserved={plane.scheduler.interactive_slots} "
         f"interactive_preempt={plane.scheduler.interactive_preempt} busy_no_think={plane.scheduler.busy_no_think} "
