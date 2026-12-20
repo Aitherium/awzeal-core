@@ -2121,7 +2121,10 @@ def _parse_xml_function_calls(
     return calls
 
 
-def _parse_json_tool_objects(raw_body: str) -> list[dict[str, Any]]:
+def _parse_json_tool_objects(
+    raw_body: str,
+    param_schemas: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Parse one or more JSON tool call objects (handling fences and raw multiline strings)."""
     body = raw_body.strip()
     if body.startswith("```"):
@@ -2163,6 +2166,14 @@ def _parse_json_tool_objects(raw_body: str) -> list[dict[str, Any]]:
         fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
         name = str(fn.get("name") or fn.get("method") or fn.get("tool") or fn.get("function_name") or "").strip()
         if not name:
+            if param_schemas and obj:
+                obj_keys = set(obj.keys())
+                matched = [
+                    tname for tname, props in param_schemas.items()
+                    if props and obj_keys.issubset(props.keys())
+                ]
+                if len(matched) == 1:
+                    calls.append(_format_tool_call_item(matched[0], obj))
             continue
         args = fn.get("arguments", fn.get("parameters", fn.get("params", fn.get("args", {}))))
         calls.append(_format_tool_call_item(name, args))
@@ -2176,6 +2187,7 @@ def _parse_mistral_tool_calls(
     """Extract Mistral 3 Tekken `[TOOL_CALLS]name[ARGS]{...}` and `[TOOL_CALLS][{...}]` blocks."""
     if not text or "[TOOL_CALLS]" not in text:
         return text, []
+    param_schemas = _build_tool_param_schemas(tools)
     first_idx = text.find("[TOOL_CALLS]")
     prefix = text[:first_idx].strip()
     segments = text[first_idx:].split("[TOOL_CALLS]")[1:]
@@ -2218,7 +2230,7 @@ def _parse_mistral_tool_calls(
             for stop_tok in ("</s>", "[/TOOL_CALLS]"):
                 if stop_tok in body:
                     body = body.split(stop_tok, 1)[0].strip()
-            calls.extend(_parse_json_tool_objects(body))
+            calls.extend(_parse_json_tool_objects(body, param_schemas=param_schemas))
 
     if not calls:
         return text, []
@@ -2245,7 +2257,7 @@ def _parse_tool_calls(
         if "<function=" in body:
             block_calls = _parse_xml_function_calls(body, param_schemas)
         if not block_calls and "{" in body:
-            block_calls = _parse_json_tool_objects(body)
+            block_calls = _parse_json_tool_objects(body, param_schemas=param_schemas)
         if block_calls:
             calls.extend(block_calls)
             remove_spans.append((m.start(), m.end()))
@@ -2261,7 +2273,7 @@ def _parse_tool_calls(
             if "<function=" in body and ("</function>" in body or "</parameter>" in body):
                 block_calls = _parse_xml_function_calls(body, param_schemas)
             elif "{" in body and "}" in body:
-                block_calls = _parse_json_tool_objects(body)
+                block_calls = _parse_json_tool_objects(body, param_schemas=param_schemas)
             if block_calls:
                 calls.extend(block_calls)
                 remove_spans.append((last_end + m_un.start(), len(text)))

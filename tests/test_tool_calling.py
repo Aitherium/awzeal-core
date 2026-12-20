@@ -574,6 +574,24 @@ def test_parse_mistral_tool_calls_native_args_call_id_and_json():
     assert calls[0]["function"]["name"] == "get_weather"
     assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo", "unit": "celsius"}
 
+    # 4. Schema-matched bare args inside explicit [TOOL_CALLS] (single matching tool only; fail-closed otherwise)
+    weather_tool = [{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {"type": "object", "properties": {"location": {"type": "string"}, "unit": {"type": "string"}}},
+        },
+    }]
+    cleaned, calls = az._parse_tool_calls('[TOOL_CALLS]{"location": "Tokyo"}', tools=weather_tool)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo"}
+    # Ambiguous or unknown keys fail closed
+    _, calls_bad = az._parse_tool_calls('[TOOL_CALLS]{"unknown_key": 1}', tools=weather_tool)
+    assert calls_bad == []
+
 
 def test_stream_tool_parser_mistral_split_chunks():
     full = (
