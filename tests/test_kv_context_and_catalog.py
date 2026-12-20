@@ -703,3 +703,195 @@ def test_native_cuda_kv_introspection_and_q4k_parity(tmp_path: Path) -> None:
             os.environ["AWZEAL_MAX_SLOTS"] = old_slots
         arena.close()
 
+
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+def test_native_bonsai_long_prompt_no_silent_truncation(tmp_path: Path) -> None:
+    """Regression for >262KB and >65,536-token prompts in bz_tokenize, bz_chat_ids, and bz_init."""
+    bonsai_so = REPO_ROOT / "build" / "libawzeal_bonsai.so"
+    if not bonsai_so.is_file():
+        pytest.skip("build/libawzeal_bonsai.so not built")
+
+    import test_q4k_bonsai_parity as q4k_mod  # noqa: E402
+
+    b2u = _gpt2_bytes_to_unicode()
+
+    def enc(s: str) -> str:
+        return "".join(b2u[b] for b in s.encode("utf-8"))
+
+    # Build a full 256-byte GPT-2 BPE vocab plus merges for "hello", " world", " hello", " a", "中", "。"
+    tokens: list[str] = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<s>", "[INST]", "[/INST]"]
+    tok_types: list[int] = [3, 3, 4, 4, 3, 3, 3]
+    for b in range(256):
+        tokens.append(b2u[b])
+        tok_types.append(1)
+
+    merges: list[str] = []
+
+    def add_merge(a: str, b: str) -> str:
+        ab = a + b
+        if ab not in tokens:
+            tokens.append(ab)
+            tok_types.append(1)
+        merges.append(f"{a} {b}")
+        return ab
+
+    def add_word(word: str) -> None:
+        syms = [b2u[b] for b in word.encode("utf-8")]
+        cur = syms[0]
+        for nxt in syms[1:]:
+            cur = add_merge(cur, nxt)
+
+    for w in ("hello", "world", "user", "assistant", "中", "。"):
+        add_word(w)
+    # Leading-space variants merge after the base word merges (matching real GPT-2 BPE ranks)
+    add_merge(b2u[ord(" ")], enc("hello"))
+    add_merge(b2u[ord(" ")], enc("world"))
+    add_merge(b2u[ord(" ")], enc("a"))
+
+    V = len(tokens)
+    E, F, H, HK, D = 256, 512, 2, 2, 128
+    rng = np.random.default_rng(20261222)
+
+    def _f32(arr: np.ndarray):
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        return q4k_mod.TYPE_F32, (a.shape[0],), a.tobytes()
+
+    emb_raw = q4k_mod._pack_q4_k(rng.normal(0.0, 0.1, size=(V, E)).astype(np.float32))
+    tensors = {
+        "token_embd.weight": (q4k_mod.TYPE_Q4_K, (E, V), emb_raw),
+        "output_norm.weight": _f32(np.ones((E,), dtype=np.float32)),
+        "blk.0.attn_norm.weight": _f32(np.ones((E,), dtype=np.float32)),
+        "blk.0.ffn_norm.weight": _f32(np.ones((E,), dtype=np.float32)),
+        "blk.0.attn_q_norm.weight": _f32(np.ones((D,), dtype=np.float32)),
+        "blk.0.attn_k_norm.weight": _f32(np.ones((D,), dtype=np.float32)),
+        "blk.0.attn_q.weight": (q4k_mod.TYPE_PTQ2_A32, (E, H * D), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(H * D, E)).astype(np.float32))),
+        "blk.0.attn_k.weight": (q4k_mod.TYPE_PTQ2_A32, (E, HK * D), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(HK * D, E)).astype(np.float32))),
+        "blk.0.attn_v.weight": (q4k_mod.TYPE_PTQ2_A32, (E, HK * D), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(HK * D, E)).astype(np.float32))),
+        "blk.0.attn_output.weight": (q4k_mod.TYPE_PTQ2_A32, (H * D, E), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(E, H * D)).astype(np.float32))),
+        "blk.0.ffn_gate.weight": (q4k_mod.TYPE_PTQ2_A32, (E, F), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(F, E)).astype(np.float32))),
+        "blk.0.ffn_up.weight": (q4k_mod.TYPE_PTQ2_A32, (E, F), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(F, E)).astype(np.float32))),
+        "blk.0.ffn_down.weight": (q4k_mod.TYPE_PTQ2_A32, (F, E), q4k_mod._pack_ptq2_a32(rng.normal(0.0, 0.1, size=(E, F)).astype(np.float32))),
+    }
+
+    def _make_model(arch: str, fname: str) -> bytes:
+        kvs = [
+            ("general.architecture", q4k_mod.GGUF_TYPE_STRING, arch),
+            (f"{arch}.block_count", q4k_mod.GGUF_TYPE_UINT32, 1),
+            (f"{arch}.context_length", q4k_mod.GGUF_TYPE_UINT32, 262144),
+            (f"{arch}.embedding_length", q4k_mod.GGUF_TYPE_UINT32, E),
+            (f"{arch}.feed_forward_length", q4k_mod.GGUF_TYPE_UINT32, F),
+            (f"{arch}.attention.head_count", q4k_mod.GGUF_TYPE_UINT32, H),
+            (f"{arch}.attention.head_count_kv", q4k_mod.GGUF_TYPE_UINT32, HK),
+            (f"{arch}.attention.key_length", q4k_mod.GGUF_TYPE_UINT32, D),
+            (f"{arch}.rope.freq_base", q4k_mod.GGUF_TYPE_FLOAT32, 1000000.0),
+            (f"{arch}.attention.layer_norm_rms_epsilon", q4k_mod.GGUF_TYPE_FLOAT32, 1e-6),
+            ("tokenizer.ggml.pre", q4k_mod.GGUF_TYPE_STRING, "qwen35"),
+            ("tokenizer.ggml.bos_token_id", q4k_mod.GGUF_TYPE_UINT32, 4),
+            ("tokenizer.ggml.tokens", q4k_mod.GGUF_TYPE_ARRAY, (q4k_mod.GGUF_TYPE_STRING, tokens)),
+            ("tokenizer.ggml.token_type", q4k_mod.GGUF_TYPE_ARRAY, (q4k_mod.GGUF_TYPE_INT32, tok_types)),
+            ("tokenizer.ggml.merges", q4k_mod.GGUF_TYPE_ARRAY, (q4k_mod.GGUF_TYPE_STRING, merges)),
+        ]
+        p = tmp_path / fname
+        q4k_mod._write_gguf(p, kvs, tensors)
+        return p.read_bytes()
+
+    qwen_bytes = _make_model("qwen3", "long_prompt_qwen3.gguf")
+    m3_bytes = _make_model("mistral3", "long_prompt_mistral3.gguf")
+
+    lib = ctypes.CDLL(str(bonsai_so))
+    lib.bz_init.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64]
+    lib.bz_init.restype = ctypes.c_int64
+    lib.bz_set_gpu_only_kv.argtypes = [ctypes.c_int]
+    lib.bz_set_kv_quant.argtypes = [ctypes.c_int]
+    lib.bz_stat.argtypes = [ctypes.c_int64]
+    lib.bz_stat.restype = ctypes.c_int64
+    lib.bz_tokenize.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64]
+    lib.bz_tokenize.restype = ctypes.c_int64
+    lib.bz_chat_ids.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64]
+    lib.bz_chat_ids.restype = ctypes.c_int64
+
+    arena_sz = 64 * 1024 * 1024
+    arena = mmap.mmap(-1, arena_sz, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    aptr = ctypes.addressof(ctypes.c_char.from_buffer(arena))
+    try:
+        qbuf = (ctypes.c_uint8 * len(qwen_bytes)).from_buffer_copy(qwen_bytes)
+        lib.bz_set_gpu_only_kv(1)
+        lib.bz_set_kv_quant(1)
+        assert lib.bz_init(ctypes.addressof(qbuf), len(qwen_bytes), aptr, arena_sz, 65536) == 0
+        used_64k = int(lib.bz_stat(2))
+        assert lib.bz_init(ctypes.addressof(qbuf), len(qwen_bytes), aptr, arena_sz, 131072) == 0
+        used_128k = int(lib.bz_stat(2))
+        assert lib.bz_stat(1) == 131072
+        # With gpu_only_kv=1, g_ids scales from 65536*4 to 131072*4 (+262,144 B)
+        assert used_128k - used_64k == (131072 - 65536) * 4
+
+        out = (ctypes.c_int32 * 131072)()
+        # 1. 420,000-byte prompt (> MAX_PROMPT_BYTES=262,144 and > 65,536 tokens)
+        prompt_420k = b"hello world " * 35000
+        assert len(prompt_420k) == 420_000
+        n_tok = int(lib.bz_tokenize(prompt_420k, len(prompt_420k), out, 131072))
+        assert n_tok == 70001
+        tok_ids = list(out[:n_tok])
+        id_hello = tokens.index(enc("hello"))
+        id_sp_hello = tokens.index(enc(" hello"))
+        id_sp_world = tokens.index(enc(" world"))
+        id_sp = tokens.index(enc(" "))
+        expected_tok_ids = [id_hello, id_sp_world] + [id_sp_hello, id_sp_world] * 34999 + [id_sp]
+        assert tok_ids == expected_tok_ids
+
+        n_chat = int(lib.bz_chat_ids(prompt_420k, 0, out, 131072))
+        assert n_chat > 70001
+        chat_ids = list(out[:n_chat])
+        # Verify exact prefix + full prompt tokens + closing tags
+        assert chat_ids[0] == 0  # <|im_start|>
+        assert chat_ids[3 : 3 + 70001] == expected_tok_ids
+        assert 1 in chat_ids[3 + 70001 :]  # <|im_end|>
+
+        # 2. >65,536 tokens inside <262KB ("a " * 70000 = 140KB -> 70,001 tokens)
+        prompt_gt65k = b"a " * 70000
+        assert int(lib.bz_tokenize(prompt_gt65k, len(prompt_gt65k), out, 131072)) == 70001
+        assert int(lib.bz_chat_ids(prompt_gt65k, 0, out, 131072)) > 70001
+
+        # 3. Multi-byte UTF-8 without ASCII spaces (300KB > MAX_PROMPT_BYTES)
+        u_small = ("中。" * 500).encode("utf-8")
+        u_big = ("中。" * 50000).encode("utf-8")
+        n_us = int(lib.bz_tokenize(u_small, len(u_small), out, 4096))
+        small_ids = list(out[:n_us])
+        n_ub = int(lib.bz_tokenize(u_big, len(u_big), out, 131072))
+        assert n_ub == n_us * 100 == 100000
+        assert list(out[:n_ub]) == small_ids * 100
+
+        # 4. Mistral3 bz_chat_ids also handles 420KB prompt without 262KB truncation
+        mbuf = (ctypes.c_uint8 * len(m3_bytes)).from_buffer_copy(m3_bytes)
+        assert lib.bz_init(ctypes.addressof(mbuf), len(m3_bytes), aptr, arena_sz, 131072) == 0
+        n_m3 = int(lib.bz_chat_ids(prompt_420k, 0, out, 131072))
+        assert n_m3 == 70001 + 3  # <s> + [INST] + 70001 + [/INST]
+        assert out[0] == 4 and out[1] == 5 and out[n_m3 - 1] == 6
+        assert list(out[2 : 2 + 70001]) == expected_tok_ids
+
+        # 5. Python AwzealBonsaiEngine._tokenize_raw uses streaming bz_tokenize with zero
+        #    mid-word splits, and awzeal_serve.py has zero remaining min(self.ctx, 65536) clamps.
+        stub_eng = object.__new__(bz_serve.AwzealBonsaiEngine)
+        stub_eng.lib = lib
+        stub_eng._lock = threading.RLock()
+        stub_eng._hf_tokenizer = None
+        assert stub_eng._tokenize_raw(prompt_420k.decode("utf-8")) == expected_tok_ids
+        serve_src = (REPO_ROOT / "python" / "awzeal_serve.py").read_text(encoding="utf-8")
+        assert "min(self.ctx, 65536)" not in serve_src
+    finally:
+        lib.bz_set_gpu_only_kv(0)
+        lib.bz_set_kv_quant(0)
+        arena.close()
+
+

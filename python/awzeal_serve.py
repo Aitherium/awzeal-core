@@ -2834,15 +2834,19 @@ def resolve_bonsai_ctx_and_arena(
         else:
             chosen_ctx = max(256, req_ctx)
 
-        resolved_arena_mb = int(arena_mb) if int(arena_mb) > 0 else 256
+        resolved_arena_mb = (
+            int(arena_mb)
+            if int(arena_mb) > 0
+            else max(256, (chosen_ctx * 4 + 128 * 1024 * 1024 + (1 << 20) - 1) >> 20)
+        )
         kv_total_bytes = alloc_slots * chosen_ctx * active_bpt
     else:
         alloc_slots = 1
         free_ram = free_ram_override if free_ram_override is not None else query_free_ram_bytes()[0]
         base_overhead = rec_per_slot + 96 * 1024 * 1024
         headroom_bytes = int(max(0.25, float(ram_headroom_gib)) * (1024**3))
-        per_tok_arena = active_bpt + 4  # +4 B/tok for w_scores float buffer in bonsai.c
-        if free_ram > 0 and per_tok_arena > 4:
+        per_tok_arena = active_bpt + 8  # +4 B/tok w_scores + 4 B/tok g_ids in bonsai.c
+        if free_ram > 0 and per_tok_arena > 8:
             if free_ram > headroom_bytes + base_overhead:
                 avail_for_kv = min(int(free_ram * 0.55), free_ram - headroom_bytes - base_overhead)
             else:
@@ -2853,7 +2857,7 @@ def resolve_bonsai_ctx_and_arena(
             max_fit_ctx = model_ceiling
 
         if req_ctx <= 0:
-            if free_ram > 0 and per_tok_arena > 4:
+            if free_ram > 0 and per_tok_arena > 8:
                 if max_fit_ctx >= model_ceiling:
                     chosen_ctx = model_ceiling
                 elif max_fit_ctx >= 256:
@@ -4083,7 +4087,7 @@ class AwzealBonsaiEngine:
         E = int(self.lib.bz_embed_ids(probe_id, 1, probe_x))
 
         # Format prompt identically to chat completions so k_i aligns with inference h_t
-        id_cap = min(self.ctx, 65536)
+        id_cap = self.ctx
         ids_buf = (ctypes.c_int32 * id_cap)()
         with self._lock:
             n_prompt = int(self.lib.bz_chat_ids(prompt.encode("utf-8"), 1 if think else 0, ids_buf, id_cap))
@@ -4157,30 +4161,13 @@ class AwzealBonsaiEngine:
         if not hasattr(self.lib, "bz_tokenize"):
             return []
         raw_bytes = text.encode("utf-8")
-        # bz_tokenize truncates at MAX_PROMPT_BYTES (262144); chunk safely at UTF-8 char boundaries
-        chunk_limit = 200_000
-        if len(raw_bytes) <= chunk_limit:
-            chunks = [raw_bytes]
-        else:
-            chunks = []
-            cur = 0
-            n_chars = len(text)
-            step = 65536
-            while cur < n_chars:
-                part = text[cur : cur + step].encode("utf-8")
-                chunks.append(part)
-                cur += step
-        out_ids: list[int] = []
+        # bz_tokenize in bonsai.c streams arbitrarily long prompts at clean word/newline
+        # boundaries (no 262KB silent truncation); pass the full buffer directly.
+        cap = max(64, len(raw_bytes) + 32)
+        arr = (ctypes.c_int32 * cap)()
         with self._lock:
-            for b in chunks:
-                if not b:
-                    continue
-                cap = max(64, len(b) + 32)
-                arr = (ctypes.c_int32 * cap)()
-                n = int(self.lib.bz_tokenize(b, len(b), arr, cap))
-                if n > 0:
-                    out_ids.extend(int(arr[i]) for i in range(n))
-        return out_ids
+            n = int(self.lib.bz_tokenize(raw_bytes, len(raw_bytes), arr, cap))
+        return [int(arr[i]) for i in range(n)] if n > 0 else []
 
     def _build_mistral3_chat_token_ids(
         self,
@@ -5395,7 +5382,7 @@ class AwzealBonsaiEngine:
                 raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
             ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
         else:
-            id_cap = min(self.ctx, 65536)
+            id_cap = self.ctx
             ids_buf = (ctypes.c_int32 * id_cap)()
             n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
             if n_prompt <= 0:
@@ -5725,7 +5712,7 @@ class AwzealBonsaiEngine:
                 n_prompt = len(prompt_ids)
                 ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
             else:
-                id_cap = min(self.ctx, 65536)
+                id_cap = self.ctx
                 ids_buf = (ctypes.c_int32 * id_cap)()
                 n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
                 if n_prompt <= 0:

@@ -528,6 +528,7 @@ static u32 *b_act_d;
 static i8 *b_act_qs;
 static float *w_scores, *w_conv;
 static i32 *g_ids;
+static i64 g_ids_cap;
 static u32 *g_cpt;
 static u8 *g_word;
 static i32 *g_sym;
@@ -2805,8 +2806,39 @@ static i64 bpe_word(const u32 *cp, i64 a, i64 b, i32 *out, i64 k, i64 cap) {
     return k;
 }
 
-/* qwen35 pre-tokenizer (unicode_regex_split_custom_qwen35) or the qwen2 regex, then BPE */
-i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
+static int is_ascii_ws(u8 c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* Choose a clean split offset in [1, max_bytes] when len > max_bytes.
+ * Prefers exact pre-tokenizer boundaries (after '\n' before non-ws, or right before
+ * a single space attached to the next word) and falls back to UTF-8 lead-byte boundaries. */
+static i64 choose_tok_split(const u8 *text, i64 len, i64 max_bytes) {
+    if (len <= max_bytes) return len;
+    if (max_bytes <= 1) return 1;
+    i64 min_cut = max_bytes > 8192 ? (max_bytes - 8192) : 1;
+
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c - 1] == '\n' && !is_ascii_ws(text[c])) return c;
+    }
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c] == ' ' && !is_ascii_ws(text[c - 1]) &&
+            (c + 1 < len) && !is_ascii_ws(text[c + 1])) {
+            return c;
+        }
+    }
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c - 1] == '\n' || (is_ascii_ws(text[c]) && !is_ascii_ws(text[c - 1]))) {
+            return c;
+        }
+    }
+    i64 c = max_bytes;
+    while (c > 1 && (text[c] & 0xC0u) == 0x80u) c--;
+    return c > 0 ? c : 1;
+}
+
+/* Single-chunk pre-tokenizer (len <= MAX_PROMPT_BYTES) + BPE */
+static i64 bz_tokenize_chunk(const u8 *text, i64 len, i32 *out, i64 cap) {
     if (!g_init_ok || !text || len <= 0 || !out || cap <= 0 || !g_cpt || !g_word || !g_sym) return 0;
     if (len > MAX_PROMPT_BYTES) len = MAX_PROMPT_BYTES;
     const i64 n = utf8_decode(text, len, g_cpt, MAX_PROMPT_BYTES);
@@ -2817,7 +2849,7 @@ i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
     /* qwen35: words are [\p{L}\p{M}]+ and \p{M} is not punctuation; qwen2: \p{L}+ and it is */
     const u32 WL = M.pre_qwen2 ? FL : (FL | FM);
 #define ADD(e) do { if ((e) > prev) k = bpe_word(g_cpt, prev, (e), out, k, cap); prev = (e); } while (0)
-    while (pos < n) {
+    while (pos < n && k < cap) {
         u32 c = CPT(pos);
         u32 f = FLG(pos);
         if (c == '\'' && pos + 1 < n) {
@@ -2871,6 +2903,26 @@ i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
     return k;
 }
 
+/* qwen35 pre-tokenizer (unicode_regex_split_custom_qwen35) or the qwen2 regex, then BPE.
+ * Streams arbitrarily long prompts in clean <= MAX_PROMPT_BYTES chunks up to out[cap]. */
+i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
+    if (!g_init_ok || !text || len <= 0 || !out || cap <= 0 || !g_cpt || !g_word || !g_sym) return 0;
+    if (len <= MAX_PROMPT_BYTES) return bz_tokenize_chunk(text, len, out, cap);
+    i64 total = 0;
+    i64 off = 0;
+    while (off < len && total < cap) {
+        i64 rem_bytes = len - off;
+        i64 chunk = (rem_bytes <= MAX_PROMPT_BYTES)
+            ? rem_bytes
+            : choose_tok_split(text + off, rem_bytes, MAX_PROMPT_BYTES);
+        if (chunk <= 0) break;
+        i64 got = bz_tokenize_chunk(text + off, chunk, out + total, cap - total);
+        total += got;
+        off += chunk;
+    }
+    return total;
+}
+
 static i64 push_text(const char *s, i32 *out, i64 k, i64 cap) {
     if (k < 0 || k >= cap) return k;
     return k + bz_tokenize((const u8 *)s, (i64)bz_strlen(s), out + k, cap - k);
@@ -2885,7 +2937,6 @@ i64 bz_chat_ids(const u8 *prompt, i64 think, i32 *out, i64 cap) {
         if (M.bos >= 0) out[k++] = M.bos;
         if (M.inst_start >= 0) out[k++] = M.inst_start;
         i64 pl = (i64)bz_strlen((const char *)prompt);
-        if (pl > MAX_PROMPT_BYTES - 8) pl = MAX_PROMPT_BYTES - 8;
         i64 rem = cap - k - 4;
         if (rem > 0 && pl > 0) k += bz_tokenize(prompt, pl, out + k, rem);
         if (k >= cap) return 0;
@@ -2896,12 +2947,26 @@ i64 bz_chat_ids(const u8 *prompt, i64 think, i32 *out, i64 cap) {
     {
         /* "user\n" + prompt is one raw-text fragment, exactly as llama.cpp splits around specials */
         i64 pl = (i64)bz_strlen((const char *)prompt);
-        if (pl > MAX_PROMPT_BYTES - 8) pl = MAX_PROMPT_BYTES - 8;
-        u8 *frag = g_frag;
-        bz_memcpy(frag, "user\n", 5);
-        bz_memcpy(frag + 5, prompt, (u64)pl);
         i64 rem = cap - k - 12;
-        if (rem > 0) k += bz_tokenize(frag, pl + 5, out + k, rem);
+        if (rem > 0) {
+            if (pl <= MAX_PROMPT_BYTES - 5) {
+                u8 *frag = g_frag;
+                bz_memcpy(frag, "user\n", 5);
+                if (pl > 0) bz_memcpy(frag + 5, prompt, (u64)pl);
+                k += bz_tokenize_chunk(frag, pl + 5, out + k, rem);
+            } else {
+                i64 first = choose_tok_split(prompt, pl, MAX_PROMPT_BYTES - 5);
+                u8 *frag = g_frag;
+                bz_memcpy(frag, "user\n", 5);
+                bz_memcpy(frag + 5, prompt, (u64)first);
+                i64 n1 = bz_tokenize_chunk(frag, first + 5, out + k, rem);
+                k += n1;
+                rem -= n1;
+                if (rem > 0 && first < pl) {
+                    k += bz_tokenize(prompt + first, pl - first, out + k, rem);
+                }
+            }
+        }
     }
     if (k + 12 > cap) return 0;
     if (k >= cap) return 0;
@@ -2985,7 +3050,7 @@ static void bz_reset_state(void) {
     b_x = 0; b_xn = 0; b_h = 0; b_big = 0; b_z = 0; b_g = 0; b_u = 0;
     b_o = 0; b_k = 0; b_v = 0; b_al = 0; b_be = 0; b_att = 0;
     b_q8 = 0; b_act_d = 0; b_act_qs = 0; w_scores = 0; w_conv = 0;
-    g_ids = 0; g_cpt = 0; g_word = 0; g_sym = 0; g_frag = 0;
+    g_ids = 0; g_ids_cap = 0; g_cpt = 0; g_word = 0; g_sym = 0; g_frag = 0;
     g_ti = 0; g_nt = 0;
     g_nparts = 0; g_data_start = 0;
     g_ar_base = g_ar_cur = g_ar_end = 0;
@@ -3564,7 +3629,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     b_act_qs = (i8 *)ar_alloc((u64)(TM * (wide + 128)));
     w_scores = (float *)ar_alloc(g_gpu_only_kv ? 64ull : 4ull * (u64)ctx);
     w_conv = (float *)ar_alloc(4ull * (u64)M.conv_ch);
-    g_ids = (i32 *)ar_alloc(4ull * MAX_PROMPT_TOKENS);
+    g_ids_cap = ctx > MAX_PROMPT_TOKENS ? ctx : MAX_PROMPT_TOKENS;
+    g_ids = (i32 *)ar_alloc(4ull * (u64)g_ids_cap);
     g_cpt = (u32 *)ar_alloc(4ull * MAX_PROMPT_BYTES);
     g_word = (u8 *)ar_alloc(2ull * MAX_PROMPT_BYTES + 64);
     g_sym = (i32 *)ar_alloc(8ull * 2 * MAX_PROMPT_BYTES);
@@ -3598,8 +3664,8 @@ static void state_clear(void) {
 }
 
 i64 bz_begin(const u8 *prompt, i64 think) {
-    if (!g_init_ok || !g_ids) return -1;
-    i64 n = bz_chat_ids(prompt, think, g_ids, MAX_PROMPT_TOKENS);
+    if (!g_init_ok || !g_ids || g_ids_cap <= 0) return -1;
+    i64 n = bz_chat_ids(prompt, think, g_ids, g_ids_cap);
     if (n <= 0) return n;
     /* context room: start over when this turn + 64 would not fit (recurrent state too) */
     if (s_chat_pos + n + 64 >= g_ctx) { s_chat_pos = 0; }
