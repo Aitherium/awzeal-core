@@ -1,6 +1,6 @@
 /* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard), qwen3
  * dense (Bonsai 1.7B / 4B), and mistral3 dense (AitherCore-14B / Ministral-3 with llama_4_scaling
- * + YaRN); PQ2_0/Q2_0/PTQ1_0/Q1_0/PTQ2_A32/Q6_K/Q8_0 weights plus pre-Hadamard LoRA overlays.
+ * + YaRN); PQ2_0/Q2_0/PTQ1_0/Q1_0/PTQ2_A32/Q4_K/Q6_K/Q8_0 weights plus pre-Hadamard LoRA overlays.
  *
  * One process-wide engine instance. Every entry point is SysV x86-64; the
  * ZealOS glue (glue2.asm) wraps them in the HolyC ABI. No libc: the engine
