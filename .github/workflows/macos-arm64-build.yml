@@ -12,6 +12,7 @@ on:
       - "src/cpu/**"
       - "src/nitrous/**"
       - "src/ple/**"
+      - "src/kvstore/**"
       - "src/vulkan/**"
       - "tests/test_arm64_ptq1_parity.c"
       - "rust/awzeal-d/**"

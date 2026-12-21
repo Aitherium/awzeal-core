@@ -1186,4 +1186,297 @@ int q4_pkv_load_entry(void *handle, const char *path, uint64_t expected_model_si
     return en->P;
 }
 
+/* ---- L2 3FS-KV Tier Export / Import (GPU L1 PKVEntry <-> Host Aligned Blob) ----
+ * Enables spilling evicted GPU Prefix-KV snapshots (all QSA physical KV pages +
+ * pooled indexer keys + 66.2 MB GDN/conv/PLE/QSA recurrent state + token IDs) to
+ * libawzeal_3fs_kv (NVMe io_uring + O_DIRECT / RS(k,m) EC / native hf3fs mount)
+ * and restoring them bit-exact back into GPU VRAM with zero prefill recompute. */
+
+#define PKV_3FS_BLOB_MAGIC 0x3130534633564B50ULL /* "PKV3FS01" */
+#define PKV_3FS_BLOB_VER   1u
+
+struct PKV3FSBlobHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t kv_quant;
+    int32_t  P;
+    int32_t  n_pages;
+    int32_t  is_anchor;
+    int32_t  anchor_tok;
+    uint64_t hash;
+    uint64_t lora_key;
+    uint64_t state_bytes;
+    uint64_t page_bytes;
+};
+
+static inline size_t pkv_serial_page_bytes(const Q4Engine *e) {
+    const size_t h  = pkv_page_heads();
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D * sizeof(__half);
+    if (e->kv_quant == Q4_KV_FMT_K16V3) {
+        return h * Q4_QSA_HD * sizeof(__half) + h * Q4_QSA_HD3B + h * Q4_QSA_TQ3_G * sizeof(__half) + pk;
+    }
+    if (e->kv_quant >= 1) {
+        const size_t qb = h * q4_kvq_head_bytes(e);
+        const size_t sn = h * q4_kvs_head_count(e) * sizeof(__half);
+        return 2u * qb + 2u * sn + pk;
+    }
+    return 2u * h * Q4_QSA_HD * sizeof(__half) + pk;
+}
+
+static inline uint64_t pkv_fnv1a_64(const uint8_t *p, size_t n) {
+    uint64_t hv = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) {
+        hv ^= (uint64_t)p[i];
+        hv *= 0x100000001b3ull;
+    }
+    return hv;
+}
+
+/* Query exact serialized byte length for live GPU entry `entry` (or 0 if empty/invalid). */
+size_t q4_pkv_export_entry_size(void *handle, int entry) {
+    const Q4Engine *e = (const Q4Engine *)handle;
+    const PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s || entry < 0 || entry >= s->max_entries || !s->ent[entry].used) return 0u;
+    const PKVEntry *en = &s->ent[entry];
+    return sizeof(PKV3FSBlobHeader)
+         + (size_t)en->P * sizeof(int32_t)
+         + pkv_state_bytes()
+         + (size_t)en->n_pages * pkv_serial_page_bytes(e)
+         + sizeof(uint64_t);
+}
+
+/* Export entry metadata (P, lora_key, hash) without touching GPU memory. Returns 1 if live, 0 empty, <0 error. */
+int q4_pkv_entry_meta(void *handle, int entry, int *out_P, uint64_t *out_lora_key, uint64_t *out_hash) {
+    const Q4Engine *e = (const Q4Engine *)handle;
+    const PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s) return -1;
+    if (entry < 0 || entry >= s->max_entries) return -9;
+    const PKVEntry *en = &s->ent[entry];
+    if (!en->used) return 0;
+    if (out_P)        *out_P        = en->P;
+    if (out_lora_key) *out_lora_key = en->lora_key;
+    if (out_hash)     *out_hash     = en->hash;
+    return 1;
+}
+
+/* Export live GPU Prefix-KV entry `entry` into caller host buffer `dst[0..cap)`.
+ * Returns serialized byte count (>0) on success, or negative error code. */
+long long q4_pkv_export_entry(void *handle, int entry, void *dst, size_t cap) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s || !dst) return -1;
+    if (entry < 0 || entry >= s->max_entries || !s->ent[entry].used) return -9;
+    const PKVEntry *en = &s->ent[entry];
+    const size_t pb   = pkv_serial_page_bytes(e);
+    const size_t sb   = pkv_state_bytes();
+    const size_t tb   = (size_t)en->P * sizeof(int32_t);
+    const size_t need = sizeof(PKV3FSBlobHeader) + tb + sb + (size_t)en->n_pages * pb + sizeof(uint64_t);
+    if (cap < need) return -2;
+
+    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return -10;
+
+    uint8_t *out = (uint8_t *)dst;
+    PKV3FSBlobHeader hdr;
+    hdr.magic       = PKV_3FS_BLOB_MAGIC;
+    hdr.version     = PKV_3FS_BLOB_VER;
+    hdr.kv_quant    = (uint32_t)e->kv_quant;
+    hdr.P           = en->P;
+    hdr.n_pages     = en->n_pages;
+    hdr.is_anchor   = en->is_anchor;
+    hdr.anchor_tok  = en->anchor_tok;
+    hdr.hash        = en->hash;
+    hdr.lora_key    = en->lora_key;
+    hdr.state_bytes = sb;
+    hdr.page_bytes  = pb;
+
+    size_t off = 0u;
+    memcpy(out + off, &hdr, sizeof(hdr)); off += sizeof(hdr);
+    memcpy(out + off, en->toks, tb);      off += tb;
+    if (cudaMemcpy(out + off, en->d_state, sb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+    off += sb;
+
+    const size_t h  = pkv_page_heads();
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
+    for (int ip = 0; ip < en->n_pages; ip++) {
+        const int32_t phys = en->pages[ip];
+        if (phys < 0 || phys >= e->max_pages) return -12;
+        if (e->kv_quant == Q4_KV_FMT_K16V3) {
+            const size_t kb = h * Q4_QSA_HD * sizeof(__half);
+            const size_t vb = h * Q4_QSA_HD3B;
+            const size_t vs = h * Q4_QSA_TQ3_G * sizeof(__half);
+            if (cudaMemcpy(out + off, e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD, kb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += kb;
+            if (cudaMemcpy(out + off, e->d_kv_vq  + (size_t)phys * h * Q4_QSA_HD3B, vb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += vb;
+            if (cudaMemcpy(out + off, e->d_kv_vs  + (size_t)phys * h * Q4_QSA_TQ3_G, vs, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += vs;
+        } else if (e->kv_quant >= 1) {
+            const size_t qb = h * q4_kvq_head_bytes(e);
+            const size_t sn = h * q4_kvs_head_count(e);
+            const size_t sb_h = sn * sizeof(__half);
+            if (cudaMemcpy(out + off, e->d_kv_kq + (size_t)phys * qb, qb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += qb;
+            if (cudaMemcpy(out + off, e->d_kv_vq + (size_t)phys * qb, qb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += qb;
+            if (cudaMemcpy(out + off, e->d_kv_ks + (size_t)phys * sn, sb_h, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += sb_h;
+            if (cudaMemcpy(out + off, e->d_kv_vs + (size_t)phys * sn, sb_h, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += sb_h;
+        } else {
+            const size_t kvb = h * Q4_QSA_HD * sizeof(__half);
+            if (cudaMemcpy(out + off, e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD, kvb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += kvb;
+            if (cudaMemcpy(out + off, e->d_kv_v16 + (size_t)phys * h * Q4_QSA_HD, kvb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+            off += kvb;
+        }
+        const size_t pkb = pk * sizeof(__half);
+        if (cudaMemcpy(out + off, e->d_pool_k + (size_t)phys * pk, pkb, cudaMemcpyDeviceToHost) != cudaSuccess) return -11;
+        off += pkb;
+    }
+
+    uint64_t chk = pkv_fnv1a_64(out, off);
+    memcpy(out + off, &chk, sizeof(chk));
+    off += sizeof(chk);
+    return (long long)off;
+}
+
+/* Import a serialized L2 3FS-KV Prefix-KV blob back into GPU L1 PKVState.
+ * Fails closed on magic, version, kv_quant, geometry, or integrity mismatch.
+ * Returns live GPU entry id (>= 0) ready for q4_pkv_restore(), or negative error. */
+int q4_pkv_import_entry(void *handle, const void *src, size_t len) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s || !src) return -1;
+    if (s->max_entries <= 0) return -6;
+    if (len < sizeof(PKV3FSBlobHeader) + sizeof(uint64_t)) return -5;
+
+    PKV3FSBlobHeader hdr;
+    memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != PKV_3FS_BLOB_MAGIC || hdr.version != PKV_3FS_BLOB_VER) return -13;
+    if (hdr.kv_quant != (uint32_t)e->kv_quant) return -14;
+    if (hdr.P <= 0 || hdr.n_pages != (hdr.P + Q4_PAGE_SIZE - 1) / Q4_PAGE_SIZE) return -5;
+    const size_t sb = pkv_state_bytes();
+    const size_t pb = pkv_serial_page_bytes(e);
+    if (hdr.state_bytes != sb || hdr.page_bytes != pb) return -14;
+
+    const size_t tb = (size_t)hdr.P * sizeof(int32_t);
+    const size_t need = sizeof(PKV3FSBlobHeader) + tb + sb + (size_t)hdr.n_pages * pb + sizeof(uint64_t);
+    if (len != need) return -5;
+
+    const uint8_t *in = (const uint8_t *)src;
+    uint64_t expected_chk = 0ull;
+    memcpy(&expected_chk, in + need - sizeof(uint64_t), sizeof(uint64_t));
+    if (pkv_fnv1a_64(in, need - sizeof(uint64_t)) != expected_chk) return -15;
+
+    const int32_t *toks = (const int32_t *)(in + sizeof(PKV3FSBlobHeader));
+    if (pkv_hash_tokens(hdr.lora_key, toks, hdr.P) != hdr.hash) return -15;
+
+    /* Already resident in GPU L1? Reuse it immediately. */
+    for (int i = 0; i < s->max_entries; i++) {
+        PKVEntry *en = &s->ent[i];
+        if (en->used && en->P == hdr.P && en->lora_key == hdr.lora_key && en->hash == hdr.hash &&
+            !memcmp(en->toks, toks, tb)) {
+            en->lru = ++s->tick;
+            return i;
+        }
+    }
+
+    const int victim = pkv_pick_victim(s, hdr.is_anchor);
+    if (victim < 0) return -6;
+
+    /* Count pages available after evicting victim (fail closed if insufficient free pages) */
+    int avail_pages = e->free_top;
+    if (s->ent[victim].used) {
+        for (int i = 0; i < s->ent[victim].n_pages; i++) {
+            const int32_t ph = s->ent[victim].pages[i];
+            if (ph >= 0 && ph < e->max_pages && s->extra_ref[ph] <= 0) avail_pages++;
+        }
+    }
+    if (avail_pages < hdr.n_pages) return -3;
+
+    if (s->ent[victim].used) {
+        pkv_entry_free(e, &s->ent[victim]);
+        s->n_evicts++;
+    }
+    if (e->free_top < hdr.n_pages) return -3;
+
+    PKVEntry *en = &s->ent[victim];
+    uint8_t *d = en->d_state;
+    if (!d) return -7;
+    int32_t *new_toks  = (int32_t *)malloc(tb);
+    int32_t *new_pages = (int32_t *)malloc((size_t)hdr.n_pages * sizeof(int32_t));
+    if (!new_toks || !new_pages) { free(new_toks); free(new_pages); return -8; }
+    memcpy(new_toks, toks, tb);
+    for (int ip = 0; ip < hdr.n_pages; ip++) {
+        new_pages[ip] = e->free_pages[--e->free_top];
+    }
+
+    size_t off = sizeof(PKV3FSBlobHeader) + tb;
+    cudaStream_t st = e->stream;
+    int copy_err = 0;
+    if (cudaMemcpyAsync(d, in + off, sb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+    off += sb;
+
+    const size_t h  = pkv_page_heads();
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
+    for (int ip = 0; ip < hdr.n_pages && !copy_err; ip++) {
+        const int32_t phys = new_pages[ip];
+        if (e->kv_quant == Q4_KV_FMT_K16V3) {
+            const size_t kb = h * Q4_QSA_HD * sizeof(__half);
+            const size_t vb = h * Q4_QSA_HD3B;
+            const size_t vs = h * Q4_QSA_TQ3_G * sizeof(__half);
+            if (cudaMemcpyAsync(e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD, in + off, kb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += kb;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_vq + (size_t)phys * h * Q4_QSA_HD3B, in + off, vb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += vb;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_vs + (size_t)phys * h * Q4_QSA_TQ3_G, in + off, vs, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += vs;
+        } else if (e->kv_quant >= 1) {
+            const size_t qb = h * q4_kvq_head_bytes(e);
+            const size_t sn = h * q4_kvs_head_count(e);
+            const size_t sb_h = sn * sizeof(__half);
+            if (cudaMemcpyAsync(e->d_kv_kq + (size_t)phys * qb, in + off, qb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += qb;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_vq + (size_t)phys * qb, in + off, qb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += qb;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_ks + (size_t)phys * sn, in + off, sb_h, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += sb_h;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_vs + (size_t)phys * sn, in + off, sb_h, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += sb_h;
+        } else {
+            const size_t kvb = h * Q4_QSA_HD * sizeof(__half);
+            if (cudaMemcpyAsync(e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD, in + off, kvb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += kvb;
+            if (!copy_err && cudaMemcpyAsync(e->d_kv_v16 + (size_t)phys * h * Q4_QSA_HD, in + off, kvb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+            off += kvb;
+        }
+        const size_t pkb = pk * sizeof(__half);
+        if (!copy_err && cudaMemcpyAsync(e->d_pool_k + (size_t)phys * pk, in + off, pkb, cudaMemcpyHostToDevice, st) != cudaSuccess) copy_err = 1;
+        off += pkb;
+    }
+    if (!copy_err && cudaStreamSynchronize(st) != cudaSuccess) copy_err = 1;
+
+    if (copy_err) {
+        for (int ip = 0; ip < hdr.n_pages; ip++) e->free_pages[e->free_top++] = new_pages[ip];
+        free(new_toks);
+        free(new_pages);
+        return -11;
+    }
+
+    en->toks       = new_toks;
+    en->pages      = new_pages;
+    en->n_pages    = hdr.n_pages;
+    en->d_state    = d;
+    en->P          = hdr.P;
+    en->is_anchor  = hdr.is_anchor ? 1 : 0;
+    en->anchor_tok = hdr.is_anchor ? hdr.anchor_tok : -1;
+    en->hash       = hdr.hash;
+    en->lora_key   = hdr.lora_key;
+    en->used       = 1;
+    en->lru        = ++s->tick;
+    s->n_inserts++;
+    if (en->is_anchor) s->n_anchor_inserts++;
+    return victim;
+}
+
 } /* extern "C" */

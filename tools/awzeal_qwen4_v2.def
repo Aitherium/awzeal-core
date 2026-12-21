@@ -46,3 +46,7 @@ EXPORTS
     awzeal_prefix_kv_snapshot_anchor_keyed
     awzeal_prefix_kv_anchor_stats
     awzeal_prefix_kv_entry_info
+    q4_pkv_export_entry_size
+    q4_pkv_entry_meta
+    q4_pkv_export_entry
+    q4_pkv_import_entry
