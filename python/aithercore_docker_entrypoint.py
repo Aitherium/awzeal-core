@@ -7,6 +7,17 @@ and AitherZeal-35B (LB2 / 128E / v2.1 / Orchestrator / Engineer) — or a custom
 selects the matching native C/CUDA engine (``awzeal_serve.py`` or ``awzeal_qwen4_v2_serve.py``)
 with ``aitherkvcache`` (``KV_QUANT=tq2``) and dynamic ``CTX=auto`` context sizing,
 and execs an OpenAI-compatible API server on ``http://0.0.0.0:${PORT}/v1``.
+
+Optional bonsai sidecars (``engine == "bonsai"``):
+  - ``LORA``: comma-separated ``PATH`` or ``ALIAS=PATH`` pre-Hadamard LoRA GGUF(s),
+    wired via ``--lora`` on both CPU (``bz_lora_*``, dense GQA + FFN targets) and CUDA.
+    Note: ``AitherBits-4B-v3-Omni-AudioVision-LoRA.gguf`` targets GDN recurrent projections
+    alongside ``AudioProj`` + ``mmproj`` and is not used by ``awzeal_serve.py`` CPU text mode.
+  - ``MMPROJ``: Qwen3-VL vision projector GGUF, wired via ``--mmproj`` when CUDA
+    (``libawzeal_cuda.so``) is active; ignored with a warning on CPU (CUDA-only).
+  - ``AUDIO_PROJ``: native ``.audioproj.gguf`` audio grafting is not yet supported in
+    ``awzeal_serve.py`` (CPU or CUDA); ignored with a warning so text/tool-calling stays healthy.
+  - ``ARENA_MB``: optional override for ``awzeal_serve.py --arena-mb`` (default 512).
 """
 from __future__ import annotations
 
@@ -17,7 +28,7 @@ import shlex
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Mapping, Tuple
 
 CATALOG: Dict[str, Dict[str, Any]] = {
     # ── AitherCore (Dense Hadamard Mistral 3 — CPU & CUDA, 262K YaRN) ────────
@@ -90,7 +101,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "alias": "aitherbits-4b-v3-omni",
         "n_ctx_train": 262144,
         "default_kv_quant": "tq2",
-        "desc": "1.40 GiB · AitherBits-4B-v3-Omni Hadamard PTQ2_A32 · 262K native (1.03 GiB TQ2 KV @ 262K, CPU or GPU)",
+        "desc": "1.40 GiB · AitherBits-4B-v3-Omni Hadamard PTQ2_A32 · 262K native (1.03 GiB TQ2 KV @ 262K, CPU text/tools or GPU)",
     },
     "aitherbits-4b": {
         "engine": "bonsai",
@@ -160,6 +171,8 @@ PRESET_ALIASES: Dict[str, str] = {
     "aithercore-8b": "8b",
     "aithercore-14b": "14b",
     "aitherbits-4b-v3": "aitherbits-4b-omni",
+    "aitherbits-4b-v3-omni": "aitherbits-4b-omni",
+    "aitherbits-4b-v2": "aitherbits-4b",
     "bits": "aitherbits-4b-omni",
     "bits-omni": "aitherbits-4b-omni",
     "zeal": "aitherzeal-35b",
@@ -324,6 +337,102 @@ def _has_nvidia_gpu() -> bool:
     return Path("/dev/nvidia0").exists() or Path("/dev/dxg").exists()
 
 
+def _apply_bonsai_sidecars(
+    cmd: List[str],
+    *,
+    use_cuda: bool,
+    env: Mapping[str, str],
+) -> List[str]:
+    """Wire optional bonsai sidecars (LORA, MMPROJ, AUDIO_PROJ) with safe CPU/CUDA warnings."""
+    warnings: List[str] = []
+
+    lora_raw = (env.get("LORA") or "").strip()
+    if lora_raw:
+        for spec in (part.strip() for part in lora_raw.split(",")):
+            if spec:
+                cmd.extend(["--lora", spec])
+
+    mmproj_raw = (env.get("MMPROJ") or "").strip()
+    if mmproj_raw:
+        if use_cuda:
+            cmd.extend(["--mmproj", mmproj_raw])
+        else:
+            warnings.append(
+                f"MMPROJ={mmproj_raw!r} ignored on CPU: awzeal_serve.py vision mmproj requires "
+                "CUDA (libawzeal_cuda.so); serving text/tool-calling on CPU."
+            )
+
+    audio_proj_raw = (env.get("AUDIO_PROJ") or "").strip()
+    if audio_proj_raw:
+        warnings.append(
+            f"AUDIO_PROJ={audio_proj_raw!r} ignored: native .audioproj.gguf audio grafting is "
+            "not supported by awzeal_serve.py; serving text/tool-calling."
+        )
+
+    return warnings
+
+
+def _build_bonsai_cmd(
+    *,
+    python_exe: str,
+    serve_py: Path,
+    bonsai_so: Path,
+    cuda_so: Path,
+    model_path: Path,
+    alias: str,
+    host: str,
+    port: int,
+    ctx: int | str,
+    slots: int,
+    threads: int,
+    gpu_permille: int,
+    use_cuda: bool,
+    env: Mapping[str, str],
+) -> Tuple[List[str], str, List[str], str | None]:
+    """Build the ``awzeal_serve.py`` command line with safe CPU/CUDA sidecar handling."""
+    cmd: List[str] = [
+        python_exe,
+        str(serve_py),
+        "--model",
+        str(model_path),
+        "--lib",
+        str(bonsai_so),
+        "--alias",
+        alias,
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--ctx",
+        str(ctx),
+        "--slots",
+        str(slots),
+        "--threads",
+        str(threads),
+    ]
+    arena_mb_raw = (env.get("ARENA_MB") or "").strip()
+    if arena_mb_raw:
+        cmd.extend(["--arena-mb", str(int(arena_mb_raw))])
+
+    if use_cuda:
+        cmd.extend(["--cuda-lib", str(cuda_so), "--gpu-permille", str(gpu_permille)])
+        backend = f"CUDA (gpu_permille={gpu_permille})"
+    else:
+        backend = f"CPU ({threads} threads)"
+
+    warnings = _apply_bonsai_sidecars(cmd, use_cuda=use_cuda, env=env)
+
+    api_key = (env.get("API_KEY") or env.get("AWZEAL_API_TOKEN") or "").strip()
+    require_auth = (env.get("REQUIRE_AUTH") or "").strip().lower() in ("1", "true", "yes")
+    api_key_out: str | None = None
+    if api_key:
+        api_key_out = api_key
+    elif not require_auth:
+        cmd.append("--no-auth")
+
+    return cmd, backend, warnings, api_key_out
+
+
 def normalize_ctx_env(raw: str | None) -> str:
     """Normalize CTX env var: 'auto'/'max'/'0'/'' -> 'auto'; positive integer -> canonical int string."""
     s = (raw or "auto").strip().lower()
@@ -354,6 +463,8 @@ def build_launch_command(
     require_auth: bool = False,
     extra_args: list[str] | None = None,
     python_exe: str = sys.executable,
+    env: Mapping[str, str] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """Construct the native server exec argv and backend summary (pure & unit-testable)."""
     bonsai_so = prefix / "out-bonsai" / "libawzeal_bonsai.so"
@@ -420,11 +531,17 @@ def build_launch_command(
             "--threads",
             str(threads),
         ]
-        if cuda_so.is_file() and has_gpu:
+        use_cuda = bool(cuda_so.is_file() and has_gpu)
+        if use_cuda:
             cmd.extend(["--cuda-lib", str(cuda_so), "--gpu-permille", str(gpu_permille)])
             backend = f"CUDA (gpu_permille={gpu_permille}, kv={bonsai_kv}, ctx={ctx_arg})"
         else:
             backend = f"CPU ({threads} threads, kv={bonsai_kv}, ctx={ctx_arg})"
+
+        if env is not None:
+            sidecar_warnings = _apply_bonsai_sidecars(cmd, use_cuda=use_cuda, env=env)
+            if warnings_out is not None:
+                warnings_out.extend(sidecar_warnings)
 
         if not api_key and not require_auth:
             cmd.append("--no-auth")
@@ -463,7 +580,7 @@ def main() -> int:
     port = int(os.environ.get("PORT", "8000"))
     ctx_spec = normalize_ctx_env(os.environ.get("CTX", "auto"))
     kv_quant = (os.environ.get("KV_QUANT") or os.environ.get("AWZEAL_KV_QUANT") or "tq2").strip().lower()
-    arena_mb = int(os.environ.get("ARENA_MB", "0"))
+    arena_mb = int((os.environ.get("ARENA_MB") or "0").strip() or "0")
     slots = int(os.environ.get("SLOTS", "1"))
     threads = int(os.environ.get("THREADS", str(min(8, os.cpu_count() or 4))))
     gpu_permille = int(os.environ.get("GPU_PERMILLE", "1000"))
@@ -481,6 +598,7 @@ def main() -> int:
     if len(sys.argv) > 1:
         extra_list.extend(sys.argv[1:])
 
+    sidecar_warnings: list[str] = []
     cmd, backend = build_launch_command(
         engine=engine,
         model_path=model_path,
@@ -498,7 +616,11 @@ def main() -> int:
         api_key=api_key,
         require_auth=require_auth,
         extra_args=extra_list,
+        env=os.environ,
+        warnings_out=sidecar_warnings,
     )
+    for msg in sidecar_warnings:
+        print(f"[aithercore] WARNING: {msg}", flush=True)
 
     print("=" * 72, flush=True)
     print(f"  Aither Model Family on awzeal-core | {alias} ({backend})", flush=True)

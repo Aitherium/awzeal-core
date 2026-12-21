@@ -20,6 +20,7 @@ import codecs
 import collections
 import contextlib
 import ctypes
+from dataclasses import dataclass
 import errno
 import hashlib
 import hmac
@@ -2772,6 +2773,7 @@ def resolve_bonsai_ctx_and_arena(
     arena_mb: int = 0,
     vram_headroom_gib: float = 0.75,
     ram_headroom_gib: float = 1.0,
+    lora_vram_budget_mb: int = 0,
     meta_override: dict[str, Any] | None = None,
     free_vram_override: int | None = None,
     free_ram_override: int | None = None,
@@ -2814,6 +2816,8 @@ def resolve_bonsai_ctx_and_arena(
         weights_bytes = int(meta.get("model_bytes") or 0)
         scratch_bytes = 350 * 1024 * 1024
         headroom_bytes = int(max(0.1, float(vram_headroom_gib)) * (1024**3))
+        if int(lora_vram_budget_mb or 0) > 0:
+            headroom_bytes = max(headroom_bytes, int(lora_vram_budget_mb) * 1024 * 1024)
         if free_vram > 0 and active_bpt > 0:
             avail_for_kv = max(0, free_vram - weights_bytes - scratch_bytes - alloc_slots * rec_per_slot - headroom_bytes)
             max_fit_ctx = avail_for_kv // (alloc_slots * active_bpt)
@@ -2942,6 +2946,255 @@ def _engine_kv_metadata(engine: Any) -> dict[str, Any]:
     }
 
 
+BZ_LORA_MAX_ADAPTERS = 8
+_DEFAULT_LORA_VRAM_BUDGET_MB = 1024
+
+
+class LoraSlotsBusyError(RuntimeError):
+    """Raised when all hardware LoRA slots are pinned by active inference requests."""
+
+
+class LoraAdapterNotFoundError(FileNotFoundError):
+    """Raised when a requested LoRA adapter ID or file cannot be found."""
+
+
+class LoraInUseError(RuntimeError):
+    """Raised when attempting to unload/delete a LoRA adapter that is currently pinned."""
+
+
+class LoraVramBudgetExceededError(ValueError):
+    """Raised when a LoRA adapter exceeds the configured LoRA VRAM byte budget."""
+
+
+_SAFETENSORS_CANONICAL_RE = re.compile(
+    r"^blk\.(?P<layer>\d+)\.(?P<target>[a-z0-9_]+)(?:\.weight)?\.lora_(?P<side>[ab])$"
+)
+_SAFETENSORS_PEFT_RE = re.compile(
+    r"^layers\.(?P<layer>\d+)\.(?P<mod>.+?)\.lora_(?P<side>[aAbB])(?:\.weight)?$"
+)
+_PEFT_TO_AWZEAL_TARGET: dict[str, str] = {
+    "self_attn.q_proj": "attn_q",
+    "self_attn.k_proj": "attn_k",
+    "self_attn.v_proj": "attn_v",
+    "self_attn.o_proj": "attn_output",
+    "linear_attn.in_proj_qkvz": "ssm_qkv_gate",
+    "linear_attn.out_proj": "ssm_out",
+    "mlp.shared_expert.gate_proj": "ffn_gate_shexp",
+    "mlp.shared_experts.gate_proj": "ffn_gate_shexp",
+    "mlp.shared_expert.up_proj": "ffn_up_shexp",
+    "mlp.shared_experts.up_proj": "ffn_up_shexp",
+    "mlp.shared_expert.down_proj": "ffn_down_shexp",
+    "mlp.shared_experts.down_proj": "ffn_down_shexp",
+    "mlp.gate_proj": "ffn_gate",
+    "mlp.up_proj": "ffn_up",
+    "mlp.down_proj": "ffn_down",
+}
+
+
+def _read_lora_safetensors_numpy(safetensors_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pure stdlib + NumPy `.safetensors` reader (zero PyTorch required)."""
+    import numpy as np
+
+    with open(safetensors_path, "rb") as fp:
+        hdr_len_b = fp.read(8)
+        if len(hdr_len_b) < 8:
+            raise ValueError(f"Invalid safetensors file: {safetensors_path}")
+        hdr_len = struct.unpack("<Q", hdr_len_b)[0]
+        if hdr_len > (128 * 1024 * 1024):
+            raise ValueError(f"Safetensors header too large ({hdr_len} bytes): {safetensors_path}")
+        hdr_raw = fp.read(hdr_len)
+        if len(hdr_raw) < hdr_len:
+            raise ValueError(f"Truncated safetensors header: {safetensors_path}")
+        header = json.loads(hdr_raw.decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError(f"Invalid safetensors header JSON: {safetensors_path}")
+        data_base = 8 + hdr_len
+        tensors: dict[str, Any] = {}
+        dtype_map = {
+            "F32": np.dtype("<f4"),
+            "F16": np.dtype("<f2"),
+            "F64": np.dtype("<f8"),
+            "I32": np.dtype("<i4"),
+            "I64": np.dtype("<i8"),
+            "I16": np.dtype("<i2"),
+            "I8": np.dtype("<i1"),
+            "U8": np.dtype("<u1"),
+        }
+        raw_meta = header.get("__metadata__")
+        meta_hdr = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        for key, info in header.items():
+            if key == "__metadata__" or not isinstance(info, dict):
+                continue
+            dt_str = str(info["dtype"]).upper()
+            shape = tuple(int(d) for d in info["shape"])
+            start, end = info["data_offsets"]
+            fp.seek(data_base + int(start))
+            buf = fp.read(int(end) - int(start))
+            if dt_str == "BF16":
+                u16 = np.frombuffer(buf, dtype="<u2")
+                arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
+            elif dt_str in dtype_map:
+                arr = np.frombuffer(buf, dtype=dtype_map[dt_str]).reshape(shape).astype(np.float32, copy=True)
+            else:
+                raise ValueError(f"Unsupported safetensors dtype '{dt_str}' for '{key}'")
+            tensors[key] = np.ascontiguousarray(arr, dtype=np.float32)
+        return tensors, meta_hdr
+
+
+def _map_peft_or_canonical_lora_key(key: str) -> tuple[int, str, str] | None:
+    """Map canonical `blk.L.<target>` or PEFT `layers.L.<mod>.lora_{A,B}` key to `(layer, target_name, side)`."""
+    if re.search(r"(^|\.)(mlp\.experts\.\d+|ffn_(gate|up|down)_exps)\.", key):
+        raise ValueError(f"Routed MoE expert LoRA tensor {key!r} is unsupported in awzeal LoRA")
+    m_can = _SAFETENSORS_CANONICAL_RE.match(key)
+    if m_can:
+        return int(m_can.group("layer")), m_can.group("target"), m_can.group("side").lower()
+    stripped = key
+    for pref in ("base_model.model.", "language_model.", "model."):
+        while stripped.startswith(pref):
+            stripped = stripped[len(pref):]
+    m_peft = _SAFETENSORS_PEFT_RE.match(stripped)
+    if not m_peft:
+        return None
+    target_name = _PEFT_TO_AWZEAL_TARGET.get(m_peft.group("mod"))
+    if target_name is None:
+        return None
+    return int(m_peft.group("layer")), target_name, m_peft.group("side").lower()
+
+
+def _load_lora_adapter(path: str | Path) -> Any:
+    """Load a LoRA adapter from `.gguf`, `.safetensors`, or a cartridge/PEFT directory (zero PyTorch)."""
+    import numpy as np
+    from awzeal_lora_gguf import LORA_TARGET_IDS, LoraAdapterGGUF, LoraPair, load_lora_gguf
+
+    p = Path(path)
+    if p.is_dir():
+        for cand_name in ("adapter.gguf", "lora.gguf"):
+            cand = p / cand_name
+            if cand.is_file():
+                p = cand
+                break
+        else:
+            ggufs = sorted(p.glob("*.gguf"))
+            if len(ggufs) == 1:
+                p = ggufs[0]
+            else:
+                for cand_name in ("lora.safetensors", "adapter_model.safetensors"):
+                    cand = p / cand_name
+                    if cand.is_file():
+                        p = cand
+                        break
+                else:
+                    st_files = sorted(p.glob("*.safetensors"))
+                    if len(st_files) == 1:
+                        p = st_files[0]
+                    else:
+                        raise LoraAdapterNotFoundError(f"No LoRA .gguf or .safetensors found in directory: {p}")
+
+    if not p.is_file():
+        raise LoraAdapterNotFoundError(f"LoRA adapter not found: {p}")
+
+    if p.suffix.lower() == ".gguf":
+        return load_lora_gguf(p)
+
+    if p.suffix.lower() != ".safetensors":
+        raise ValueError(f"Unsupported LoRA adapter format {p.suffix!r} (expected .gguf or .safetensors): {p}")
+
+    tensors, meta_hdr = _read_lora_safetensors_numpy(p)
+    alpha = 0.0
+    arch = str(meta_hdr.get("general.architecture") or "mistral3")
+    for k_alpha in ("adapter.lora.alpha", "lora_alpha", "alpha"):
+        if k_alpha in meta_hdr:
+            try:
+                alpha = float(meta_hdr[k_alpha])
+                break
+            except (TypeError, ValueError):
+                pass
+    for cfg_name in ("adapter_config.json", "cert.json"):
+        cfg_p = p.parent / cfg_name
+        if cfg_p.is_file():
+            try:
+                cfg_data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    if alpha <= 0.0:
+                        for k_a in ("lora_alpha", "alpha"):
+                            if cfg_data.get(k_a) is not None:
+                                alpha = float(cfg_data[k_a])
+                                break
+                    if cfg_data.get("model_type") or cfg_data.get("architecture"):
+                        arch = str(cfg_data.get("model_type") or cfg_data.get("architecture"))
+            except Exception:
+                pass
+
+    grouped: dict[tuple[int, str], dict[str, Any]] = {}
+    for tname, arr in tensors.items():
+        mapped = _map_peft_or_canonical_lora_key(tname)
+        if mapped is None:
+            continue
+        layer, target_name, side = mapped
+        if target_name not in LORA_TARGET_IDS:
+            raise ValueError(f"{p}: unsupported LoRA target {target_name!r} in {tname!r}")
+        if arr.ndim != 2:
+            raise ValueError(f"{p}: LoRA tensor {tname!r} must be 2D, got shape {arr.shape}")
+        grouped.setdefault((layer, target_name), {})[side] = arr
+
+    pairs: list[LoraPair] = []
+    global_rank = 0
+    for (layer, target_name), ab in sorted(grouped.items()):
+        if "a" not in ab or "b" not in ab:
+            raise ValueError(f"{p}: incomplete LoRA pair for L{layer}.{target_name}")
+        a_mat = np.ascontiguousarray(ab["a"], dtype=np.float32)
+        b_mat = np.ascontiguousarray(ab["b"], dtype=np.float32)
+        if a_mat.shape[0] != b_mat.shape[1]:
+            raise ValueError(
+                f"{p}: rank mismatch for L{layer}.{target_name}: lora_a={a_mat.shape}, lora_b={b_mat.shape}"
+            )
+        global_rank = global_rank or int(a_mat.shape[0])
+        pairs.append(
+            LoraPair(
+                layer=layer,
+                target_name=target_name,
+                target_id=LORA_TARGET_IDS[target_name],
+                lora_a=a_mat,
+                lora_b=b_mat,
+            )
+        )
+    if not pairs:
+        raise ValueError(f"{p}: safetensors contains no recognized LoRA tensor pairs")
+    if alpha <= 0.0 and global_rank > 0:
+        alpha = float(global_rank)
+    return LoraAdapterGGUF(
+        path=str(p),
+        architecture=arch,
+        alpha=alpha,
+        rank=global_rank,
+        metadata=meta_hdr,
+        pairs=pairs,
+    )
+
+
+class _LoraPinToken:
+    """Idempotent refcount guard keeping resident LoRA hardware slots pinned across request lifetime."""
+
+    def __init__(self, engine: AwzealBonsaiEngine, aids: tuple[int, ...]) -> None:
+        self._engine = engine
+        self._aids = tuple(int(a) for a in aids if int(a) >= 0)
+        self._released = False
+        self.handed_to_batch = False
+        self._lock = threading.Lock()
+
+    @property
+    def aids(self) -> tuple[int, ...]:
+        return self._aids
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        if self._aids:
+            self._engine._release_lora_pins(self._aids)
+
+
 class AwzealBonsaiEngine:
     def __init__(
         self,
@@ -2956,6 +3209,7 @@ class AwzealBonsaiEngine:
         slots: int = 4,
         vram_headroom_gib: float = 0.75,
         ram_headroom_gib: float = 1.0,
+        lora_vram_budget_mb: int = 0,
     ) -> None:
         self.lib_path = lib_path
         self.model_path = model_path
@@ -2970,6 +3224,7 @@ class AwzealBonsaiEngine:
             arena_mb=arena_mb,
             vram_headroom_gib=vram_headroom_gib,
             ram_headroom_gib=ram_headroom_gib,
+            lora_vram_budget_mb=lora_vram_budget_mb,
         )
         self.ctx = int(sizing["ctx"])
         self.n_ctx_train = int(sizing["n_ctx_train"])
@@ -3065,6 +3320,9 @@ class AwzealBonsaiEngine:
         self._lora_active_scales: dict[int, float] = {}
         self._molora_router: dict[str, Any] | None = None
         self._molora_active: bool = False
+        self._ensure_lora_cache_state()
+        if int(lora_vram_budget_mb or 0) > 0:
+            self._lora_max_vram_bytes = int(lora_vram_budget_mb) * 1024 * 1024
         self._hf_tokenizer: Any = None
         self._tokenizer_json_path: str | None = None
         self._is_mistral3: bool = False
@@ -3399,53 +3657,520 @@ class AwzealBonsaiEngine:
                 self._start_batch_scheduler()
                 self._batch_ready = True
 
-    def attach_lora(self, spec: str) -> dict[str, Any]:
-        """Attach a pre-Hadamard LoRA adapter GGUF into the next free slot (0..7).
+    def _ensure_lora_cache_state(self) -> None:
+        """Lazily initialize bounded LRU LoRA cache & pin state (safe for `object.__new__` tests)."""
+        if not hasattr(self, "_lock") or self._lock is None:
+            self._lock = threading.RLock()
+        if not hasattr(self, "_slot_cache_lock") or self._slot_cache_lock is None:
+            self._slot_cache_lock = threading.Lock()
+        if not hasattr(self, "_slot_cached_ids") or self._slot_cached_ids is None:
+            self._slot_cached_ids = {}
+        if not hasattr(self, "_slot_cached_lora") or self._slot_cached_lora is None:
+            self._slot_cached_lora = {}
+        if not hasattr(self, "_slot_last_reused") or self._slot_last_reused is None:
+            self._slot_last_reused = {}
+        if not hasattr(self, "_lora_adapters") or self._lora_adapters is None:
+            self._lora_adapters = []
+        if not hasattr(self, "_lora_keepalive") or self._lora_keepalive is None:
+            self._lora_keepalive = []
+        if not hasattr(self, "_lora_default_scales") or self._lora_default_scales is None:
+            self._lora_default_scales = {}
+        if not hasattr(self, "_lora_active_scales") or self._lora_active_scales is None:
+            self._lora_active_scales = {}
+        if not hasattr(self, "_lora_cond") or self._lora_cond is None:
+            self._lora_cond = threading.Condition(self._lock)
+        if not hasattr(self, "_lora_io_lock") or self._lora_io_lock is None:
+            self._lora_io_lock = threading.Lock()
+        if not hasattr(self, "_lora_max_slots"):
+            try:
+                raw_slots = int(os.environ.get("AWZEAL_LORA_MAX_SLOTS", str(BZ_LORA_MAX_ADAPTERS)) or BZ_LORA_MAX_ADAPTERS)
+            except ValueError:
+                raw_slots = BZ_LORA_MAX_ADAPTERS
+            self._lora_max_slots = max(1, min(BZ_LORA_MAX_ADAPTERS, raw_slots))
+        if not hasattr(self, "_lora_max_vram_bytes"):
+            try:
+                raw_mb = int(os.environ.get("AWZEAL_LORA_VRAM_BUDGET_MB", str(_DEFAULT_LORA_VRAM_BUDGET_MB)) or _DEFAULT_LORA_VRAM_BUDGET_MB)
+            except ValueError:
+                raw_mb = _DEFAULT_LORA_VRAM_BUDGET_MB
+            self._lora_max_vram_bytes = max(0, raw_mb) * 1024 * 1024
+        if not hasattr(self, "_lora_pin_wait_s"):
+            try:
+                self._lora_pin_wait_s = max(0.0, float(os.environ.get("AWZEAL_LORA_PIN_WAIT_S", "0.25") or "0.25"))
+            except ValueError:
+                self._lora_pin_wait_s = 0.25
+        if not hasattr(self, "_lora_slots") or self._lora_slots is None:
+            self._lora_slots: dict[int, dict[str, Any]] = {}
+        if not hasattr(self, "_lora_lru") or self._lora_lru is None:
+            self._lora_lru: collections.OrderedDict[str, int] = collections.OrderedDict()
+        if not hasattr(self, "_lora_uid_seq"):
+            self._lora_uid_seq: int = 0
+        if not hasattr(self, "_lora_registry") or self._lora_registry is None:
+            self._lora_registry: dict[str, dict[str, Any]] = {}
+        if not hasattr(self, "_lora_dir"):
+            raw_dir = os.environ.get("AWZEAL_LORA_DIR", "").strip()
+            self._lora_dir: Path | None = Path(raw_dir).resolve() if raw_dir else None
+        if not hasattr(self, "_lora_slot_keepalive") or self._lora_slot_keepalive is None:
+            self._lora_slot_keepalive: dict[int, Any] = {}
+        if not hasattr(self, "_lora_pin_counts") or self._lora_pin_counts is None:
+            self._lora_pin_counts: dict[int, int] = {}
+        if not hasattr(self, "_lora_stats") or self._lora_stats is None:
+            self._lora_stats: dict[str, int] = {"hits": 0, "misses": 0, "evictions": 0, "loads": 0}
+        if not hasattr(self, "_lora_tenant_stats") or self._lora_tenant_stats is None:
+            self._lora_tenant_stats: dict[str, dict[str, int]] = {}
+        # Sync any pre-populated _lora_adapters entries into _lora_slots/_lora_lru
+        if self._lora_adapters and not self._lora_slots:
+            for ad in self._lora_adapters:
+                aid = int(ad["id"])
+                cid = str(ad.get("lora_id") or ad.get("alias") or ad.get("name") or ad.get("stem") or f"lora_{aid}")
+                self._lora_uid_seq += 1
+                row = dict(ad)
+                row.setdefault("lora_id", cid)
+                row.setdefault("uid", self._lora_uid_seq)
+                self._lora_slots[aid] = row
+                self._lora_lru[cid] = aid
+                self._lora_pin_counts.setdefault(aid, 0)
 
-        `spec` may be either `/path/to/adapter.gguf` or `alias=/path/to/adapter.gguf`.
-        Default scale is 0.0 (bit-identical base model until activated per request or via POST /lora-adapters).
-        """
-        import numpy as np
-        from awzeal_lora_gguf import load_lora_gguf
+    def _has_lora_support(self) -> bool:
+        self._ensure_lora_cache_state()
+        return bool(
+            self._lora_slots
+            or self._lora_adapters
+            or self._lora_registry
+            or self._lora_dir is not None
+            or getattr(self, "_molora_router", None) is not None
+        )
 
-        raw_spec = str(spec or "").strip()
-        if not raw_spec:
-            raise ValueError("empty --lora spec")
-        explicit_alias: str | None = None
-        if "=" in raw_spec and not os.path.exists(raw_spec):
-            left, right = raw_spec.split("=", 1)
-            if left.strip() and right.strip():
-                explicit_alias = left.strip()
-                path_str = right.strip()
-            else:
-                path_str = raw_spec
-        else:
-            path_str = raw_spec
-        p = Path(path_str)
-        if not p.is_file():
-            raise FileNotFoundError(f"LoRA adapter GGUF not found: {p}")
-
-        ad = load_lora_gguf(p)
+    def configure_lora_cache(
+        self,
+        *,
+        max_slots: int | None = None,
+        vram_budget_mb: int | None = None,
+        lora_dir: str | Path | None = None,
+        registry: dict[str, Any] | list[dict[str, Any]] | None = None,
+        pin_wait_s: float | None = None,
+    ) -> None:
+        self._ensure_lora_cache_state()
         with self._lock:
-            aid = len(self._lora_adapters)
-            if aid >= 8:
-                raise ValueError("Maximum 8 pre-Hadamard LoRA adapters reached (BZ_LORA_MAX_ADAPTERS=8)")
-            use_cuda = bool(self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_register"))
-            use_cuda_f16 = bool(use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_tensor_f16"))
-            use_cpu = hasattr(self.lib, "bz_lora_register")
-            if not use_cuda and not use_cpu:
-                raise RuntimeError("Neither CUDA nor CPU library exports pre-Hadamard LoRA symbols")
+            if max_slots is not None:
+                self._lora_max_slots = max(1, min(BZ_LORA_MAX_ADAPTERS, int(max_slots)))
+            if vram_budget_mb is not None:
+                self._lora_max_vram_bytes = max(0, int(vram_budget_mb)) * 1024 * 1024
+            if lora_dir is not None:
+                s_dir = str(lora_dir).strip()
+                self._lora_dir = Path(s_dir).resolve() if s_dir else None
+            if pin_wait_s is not None:
+                self._lora_pin_wait_s = max(0.0, float(pin_wait_s))
+            if registry is not None:
+                self.register_lora_entries(registry)
 
-            if use_cuda:
-                rc = int(self._cuda_lib.awzeal_cuda_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
-                if rc != 0:
-                    raise RuntimeError(f"awzeal_cuda_lora_register(aid={aid}) failed rc={rc}")
-            if use_cpu:
-                rc = int(self.lib.bz_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
-                if rc != 0:
-                    raise RuntimeError(f"bz_lora_register(aid={aid}) failed rc={rc}")
+    def register_lora_entries(self, registry: dict[str, Any] | list[dict[str, Any]]) -> None:
+        """Register LoRA adapter ID -> path mappings for dynamic hot-swap on cache miss."""
+        self._ensure_lora_cache_state()
+        entries: list[dict[str, Any]] = []
+        if isinstance(registry, dict):
+            for k, v in registry.items():
+                if isinstance(v, dict):
+                    item = dict(v)
+                    item.setdefault("lora_id", str(k))
+                    entries.append(item)
+                elif isinstance(v, (str, Path)):
+                    entries.append({"lora_id": str(k), "path": str(v)})
+        elif isinstance(registry, list):
+            for item in registry:
+                if isinstance(item, dict):
+                    entries.append(dict(item))
+        with self._lock:
+            for item in entries:
+                lid = str(item.get("lora_id") or item.get("alias") or item.get("name") or "").strip()
+                p_raw = str(item.get("path") or "").strip()
+                if not lid or not p_raw:
+                    continue
+                rec_tid = item.get("tenant_id")
+                tid_norm = str(rec_tid).strip() if (rec_tid is not None and str(rec_tid).strip() != "") else None
+                rec = {
+                    "lora_id": lid,
+                    "alias": str(item.get("alias") or lid),
+                    "path": p_raw,
+                    "tenant_id": tid_norm,
+                    "aliases": list(item.get("aliases") or ()),
+                }
+                reg_key = self._scoped_lora_key(lid, tid_norm)
+                self._lora_registry[reg_key] = rec
 
-            keep_arrays: list[Any] = []
+    def _sync_lora_adapters_list_locked(self) -> None:
+        self._lora_adapters[:] = [dict(self._lora_slots[aid]) for aid in sorted(self._lora_slots)]
+
+    def _set_slot_scale_locked(self, aid: int, scale: float) -> None:
+        use_cuda = bool(self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"))
+        use_cpu = hasattr(self.lib, "bz_lora_set_scale")
+        if use_cuda:
+            rc = int(self._cuda_lib.awzeal_cuda_lora_set_scale(aid, ctypes.c_float(scale)))
+            if rc != 0:
+                raise RuntimeError(f"awzeal_cuda_lora_set_scale(aid={aid}, scale={scale}) failed rc={rc}")
+        elif use_cpu:
+            rc = int(self.lib.bz_lora_set_scale(aid, ctypes.c_float(scale)))
+            if rc != 0:
+                raise RuntimeError(f"bz_lora_set_scale(aid={aid}, scale={scale}) failed rc={rc}")
+        self._lora_active_scales[aid] = float(scale)
+
+    def _reset_single_lora_slot_locked(self, aid: int, alpha: float = 1.0, rank: int = 1) -> None:
+        """Safely zero scale BEFORE clearing/resetting a single hardware slot `aid` (never calls clear_all)."""
+        self._set_slot_scale_locked(aid, 0.0)
+        use_cuda = bool(self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_register"))
+        use_cpu = hasattr(self.lib, "bz_lora_register")
+        if use_cuda:
+            rc = int(self._cuda_lib.awzeal_cuda_lora_register(aid, ctypes.c_float(float(alpha)), int(rank)))
+            if rc != 0:
+                raise RuntimeError(f"awzeal_cuda_lora_register(aid={aid}) failed rc={rc}")
+        if use_cpu:
+            rc = int(self.lib.bz_lora_register(aid, ctypes.c_float(float(alpha)), int(rank)))
+            if rc != 0:
+                raise RuntimeError(f"bz_lora_register(aid={aid}) failed rc={rc}")
+
+    def _invalidate_kv_cache_for_lora_slot(self, aid: int) -> None:
+        """Invalidate KV prefix cache entries referencing hardware LoRA slot `aid` to prevent cross-tenant bleed."""
+        with self._slot_cache_lock:
+            to_clear: list[int] = []
+            for sid, cached_lk in self._slot_cached_lora.items():
+                if any(int(item[0]) == int(aid) for item in (cached_lk or ())):
+                    to_clear.append(sid)
+            for sid in to_clear:
+                self._slot_cached_ids[sid] = []
+                self._slot_cached_lora.pop(sid, None)
+
+    def _versioned_lora_key(self, lora_key: tuple[tuple[int, float], ...]) -> tuple[tuple[int, int, float], ...]:
+        """Convert `((aid, scale), ...)` to `((aid, uid, scale), ...)` so reused slots never collide in KV cache."""
+        if not lora_key:
+            return ()
+        self._ensure_lora_cache_state()
+        with self._lock:
+            out: list[tuple[int, int, float]] = []
+            for aid, sc in lora_key:
+                aid_i = int(aid)
+                if aid_i < 0:
+                    out.append((aid_i, -1, float(sc)))
+                else:
+                    slot = self._lora_slots.get(aid_i)
+                    uid = int(slot.get("uid", 0)) if slot is not None else -1
+                    out.append((aid_i, uid, float(sc)))
+            return tuple(out)
+
+    def _is_slot_evictable_locked(self, aid: int) -> bool:
+        if int(self._lora_pin_counts.get(aid, 0)) > 0:
+            return False
+        molora = getattr(self, "_molora_router", None)
+        if molora is not None and aid < int(molora.get("n_experts") or 0):
+            return False
+        return True
+
+    def _release_lora_pins(self, aids: tuple[int, ...]) -> None:
+        if not aids:
+            return
+        self._ensure_lora_cache_state()
+        with self._lock:
+            for aid in aids:
+                aid_i = int(aid)
+                cur = int(self._lora_pin_counts.get(aid_i, 0))
+                if cur > 1:
+                    self._lora_pin_counts[aid_i] = cur - 1
+                else:
+                    self._lora_pin_counts[aid_i] = 0
+                slot = self._lora_slots.get(aid_i)
+                if slot is not None:
+                    slot["pin_count"] = self._lora_pin_counts[aid_i]
+            self._lora_cond.notify_all()
+
+    @staticmethod
+    def _scoped_lora_key(lora_id: str, tenant_id: str | None = None) -> str:
+        lid = str(lora_id or "").strip()
+        tid = str(tenant_id).strip() if tenant_id is not None else ""
+        if tid and not lid.startswith(f"{tid}/"):
+            return f"{tid}\x00{lid}"
+        return lid
+
+    def _bump_lora_stat_locked(self, metric: str, tenant_id: str | None = None) -> None:
+        self._lora_stats[metric] = int(self._lora_stats.get(metric, 0)) + 1
+        tid = str(tenant_id).strip() if tenant_id is not None else ""
+        if tid:
+            bucket = self._lora_tenant_stats.setdefault(
+                tid, {"hits": 0, "misses": 0, "evictions": 0, "loads": 0}
+            )
+            bucket[metric] = int(bucket.get(metric, 0)) + 1
+
+    def _match_resident_key_locked(
+        self,
+        target: Any,
+        *,
+        tenant_id: str | None = None,
+    ) -> tuple[str, int] | None:
+        if tenant_id is not None:
+            if isinstance(target, int) and not isinstance(target, bool):
+                return None
+            s = str(target or "").strip()
+            if not s or s.isdigit():
+                return None
+            scoped = self._scoped_lora_key(s, tenant_id)
+            for cand_k in (scoped, s):
+                if cand_k in self._lora_lru:
+                    aid = int(self._lora_lru[cand_k])
+                    slot = self._lora_slots.get(aid)
+                    if slot is not None:
+                        slot_tid = slot.get("tenant_id")
+                        if slot_tid is None or str(slot_tid).strip() == "" or str(slot_tid) == tenant_id:
+                            return cand_k, aid
+            # Only match explicit tenant-owned or shared aliases (never stem/filename/case/underscore fuzzy matches)
+            for aid, ad in self._lora_slots.items():
+                slot_tid = ad.get("tenant_id")
+                if slot_tid is not None and str(slot_tid).strip() != "" and str(slot_tid) != tenant_id:
+                    continue
+                if s == str(ad.get("lora_id", "")) or s == str(ad.get("alias", "")):
+                    k = str(ad.get("cache_key") or self._scoped_lora_key(str(ad["lora_id"]), slot_tid))
+                    return k, int(aid)
+            return None
+
+        if isinstance(target, int) and not isinstance(target, bool):
+            slot = self._lora_slots.get(target)
+            if slot is not None:
+                k = str(slot.get("cache_key") or self._scoped_lora_key(str(slot["lora_id"]), slot.get("tenant_id")))
+                return k, int(target)
+            return None
+        s = str(target or "").strip()
+        if not s:
+            return None
+        if s.isdigit():
+            tid = int(s)
+            slot = self._lora_slots.get(tid)
+            if slot is not None:
+                k = str(slot.get("cache_key") or self._scoped_lora_key(str(slot["lora_id"]), slot.get("tenant_id")))
+                return k, tid
+            return None
+        if s in self._lora_lru:
+            return s, int(self._lora_lru[s])
+        low = s.lower()
+        norm = low.replace("_", "-")
+        for aid, ad in self._lora_slots.items():
+            cands = {
+                str(ad.get("lora_id", "")).lower(),
+                str(ad.get("lora_id", "")).lower().replace("_", "-"),
+                str(ad.get("alias", "")).lower(),
+                str(ad.get("alias", "")).lower().replace("_", "-"),
+                str(ad.get("name", "")).lower(),
+                str(ad.get("name", "")).lower().replace("_", "-"),
+                str(ad.get("stem", "")).lower(),
+                str(ad.get("stem", "")).lower().replace("_", "-"),
+                Path(str(ad.get("path", ""))).name.lower(),
+            }
+            if low in cands or norm in cands:
+                k = str(ad.get("cache_key") or self._scoped_lora_key(str(ad["lora_id"]), ad.get("tenant_id")))
+                return k, int(aid)
+        return None
+
+    def _lookup_registry_entry_locked(
+        self,
+        target_str: str,
+        *,
+        tenant_id: str | None = None,
+        allow_foreign_match: bool = True,
+    ) -> dict[str, Any] | None:
+        s = str(target_str or "").strip()
+        if not s:
+            return None
+        if tenant_id is not None:
+            scoped_rec = self._lora_registry.get(self._scoped_lora_key(s, tenant_id))
+            if scoped_rec is not None:
+                return scoped_rec
+            for rec_cand in self._lora_registry.values():
+                rtid = rec_cand.get("tenant_id")
+                if rtid is None or str(rtid).strip() != tenant_id:
+                    continue
+                if s == str(rec_cand.get("alias") or "") or s in (rec_cand.get("aliases") or ()):
+                    return rec_cand
+            unscoped = self._lora_registry.get(s)
+            if unscoped is not None:
+                urtid = unscoped.get("tenant_id")
+                if urtid is None or str(urtid).strip() == "" or str(urtid) == tenant_id:
+                    return unscoped
+            if allow_foreign_match:
+                for rec_cand in self._lora_registry.values():
+                    if (
+                        s == str(rec_cand.get("lora_id") or "")
+                        or s == str(rec_cand.get("alias") or "")
+                        or s in (rec_cand.get("aliases") or ())
+                    ):
+                        return rec_cand
+            return None
+        rec = self._lora_registry.get(s)
+        if rec is not None:
+            return rec
+        low = s.lower()
+        norm = low.replace("_", "-")
+        for _rk, rec_cand in self._lora_registry.items():
+            lid = str(rec_cand.get("lora_id") or _rk)
+            cands = {
+                lid.lower(),
+                lid.lower().replace("_", "-"),
+                str(rec_cand.get("alias") or "").lower(),
+                str(rec_cand.get("alias") or "").lower().replace("_", "-"),
+            }
+            for al in rec_cand.get("aliases") or ():
+                cands.add(str(al).lower())
+                cands.add(str(al).lower().replace("_", "-"))
+            if low in cands or norm in cands:
+                return rec_cand
+        return None
+
+    def _resolve_lora_path_from_registry(
+        self,
+        target_str: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> tuple[str, Path, str | None] | None:
+        s = str(target_str or "").strip()
+        if not s or "\x00" in s:
+            return None
+        if ".." in s.replace("\\", "/").split("/") or "\\" in s or s.startswith("/"):
+            raise PermissionError(f"invalid LoRA adapter identifier {s!r}")
+
+        with self._lock:
+            matched_rec = self._lookup_registry_entry_locked(
+                s, tenant_id=tenant_id, allow_foreign_match=False
+            )
+            lora_dir = self._lora_dir
+
+        if matched_rec is not None:
+            reg_tenant = matched_rec.get("tenant_id")
+            if tenant_id is not None and reg_tenant is not None and str(reg_tenant).strip() != "" and str(reg_tenant) != tenant_id:
+                raise PermissionError(f"LoRA adapter {matched_rec['lora_id']!r} belongs to another tenant")
+            p = Path(str(matched_rec["path"]))
+            if lora_dir is not None and not p.is_absolute():
+                p = _resolve_confined_path(str(p), lora_dir)
+            if not p.exists():
+                raise LoraAdapterNotFoundError(f"Registered LoRA file missing on disk: {p}")
+            return str(matched_rec["lora_id"]), p, reg_tenant
+
+        if lora_dir is not None:
+            rel_candidates = [
+                s,
+                f"{s}.gguf",
+                f"{s}.safetensors",
+                f"{s}/adapter.gguf",
+                f"{s}/lora.safetensors",
+                f"{s}/adapter_model.safetensors",
+            ]
+            if tenant_id is not None:
+                if not _is_safe_tenant_path_segment(tenant_id):
+                    raise PermissionError(f"invalid tenant_id {tenant_id!r}")
+                tenant_root = _resolve_confined_path(tenant_id, lora_dir)
+                for rel in rel_candidates:
+                    cand = _resolve_confined_path(rel, lora_dir)
+                    if cand.is_relative_to(tenant_root) and cand.exists():
+                        return s, cand, tenant_id
+                if "/" not in s:
+                    for rel in rel_candidates:
+                        cand = _resolve_confined_path(rel, tenant_root)
+                        if cand.is_relative_to(tenant_root) and cand.exists():
+                            return s, cand, tenant_id
+                with self._lock:
+                    foreign_rec = self._lookup_registry_entry_locked(
+                        s, tenant_id=tenant_id, allow_foreign_match=True
+                    )
+                if foreign_rec is not None:
+                    f_tenant = foreign_rec.get("tenant_id")
+                    if f_tenant is not None and str(f_tenant).strip() != "" and str(f_tenant) != tenant_id:
+                        raise PermissionError(f"LoRA adapter {foreign_rec['lora_id']!r} belongs to another tenant")
+                return None
+            for rel in rel_candidates:
+                cand = _resolve_confined_path(rel, lora_dir)
+                if cand.exists():
+                    return s, cand, None
+        else:
+            with self._lock:
+                foreign_rec = self._lookup_registry_entry_locked(
+                    s, tenant_id=tenant_id, allow_foreign_match=True
+                )
+            if foreign_rec is not None:
+                f_tenant = foreign_rec.get("tenant_id")
+                if tenant_id is not None and f_tenant is not None and str(f_tenant).strip() != "" and str(f_tenant) != tenant_id:
+                    raise PermissionError(f"LoRA adapter {foreign_rec['lora_id']!r} belongs to another tenant")
+        return None
+
+    def _evict_specific_lora_locked(
+        self,
+        victim_key: str,
+        victim_aid: int,
+        *,
+        evicting_tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Always zero scale BEFORE re-registering/clearing slot `victim_aid` (never call clear_all)
+        self._set_slot_scale_locked(victim_aid, 0.0)
+        self._lora_active_scales.pop(victim_aid, None)
+        self._lora_default_scales.pop(victim_aid, None)
+        self._lora_slot_keepalive.pop(victim_aid, None)
+        self._lora_pin_counts.pop(victim_aid, None)
+        self._lora_lru.pop(victim_key, None)
+        old_entry = self._lora_slots.pop(victim_aid, None)
+        self._invalidate_kv_cache_for_lora_slot(victim_aid)
+        self._bump_lora_stat_locked(
+            "evictions",
+            evicting_tenant_id or (old_entry.get("tenant_id") if old_entry else None),
+        )
+        self._sync_lora_adapters_list_locked()
+        return {
+            "slot_id": victim_aid,
+            "lora_id": str(old_entry.get("lora_id") or victim_key) if old_entry else victim_key,
+            "uid": old_entry.get("uid") if old_entry else None,
+            "vram_bytes": old_entry.get("vram_bytes", 0) if old_entry else 0,
+        }
+
+    def _evict_one_lora_locked(self, *, evicting_tenant_id: str | None = None) -> dict[str, Any] | None:
+        victim_key: str | None = None
+        victim_aid: int | None = None
+        for k, aid in self._lora_lru.items():
+            if self._is_slot_evictable_locked(int(aid)):
+                victim_key = k
+                victim_aid = int(aid)
+                break
+        if victim_aid is None or victim_key is None:
+            return None
+        return self._evict_specific_lora_locked(
+            victim_key, victim_aid, evicting_tenant_id=evicting_tenant_id
+        )
+
+    def _upload_lora_to_slot_locked(
+        self,
+        aid: int,
+        ad: Any,
+        p: Path,
+        *,
+        canonical_id: str,
+        alias: str,
+        tenant_id: str | None,
+        est_bytes: int,
+        acting_tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        import numpy as np
+
+        use_cuda = bool(self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_register"))
+        use_cuda_f16 = bool(use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_tensor_f16"))
+        use_cpu = hasattr(self.lib, "bz_lora_register")
+        if not use_cuda and not use_cpu:
+            raise RuntimeError("Neither CUDA nor CPU library exports pre-Hadamard LoRA symbols")
+
+        # Defensive: ensure slot scale is 0.0 before register (updates decode graphs & lora_any_active)
+        if aid in self._lora_active_scales or use_cuda or use_cpu:
+            self._set_slot_scale_locked(aid, 0.0)
+
+        if use_cuda:
+            rc = int(self._cuda_lib.awzeal_cuda_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
+            if rc != 0:
+                raise RuntimeError(f"awzeal_cuda_lora_register(aid={aid}) failed rc={rc}")
+        if use_cpu:
+            rc = int(self.lib.bz_lora_register(aid, ctypes.c_float(ad.alpha), int(ad.rank)))
+            if rc != 0:
+                raise RuntimeError(f"bz_lora_register(aid={aid}) failed rc={rc}")
+
+        keep_arrays: list[Any] = []
+        try:
             for pair in ad.pairs:
                 if use_cuda_f16:
                     a_h = np.ascontiguousarray(pair.lora_a, dtype=np.float16)
@@ -3478,73 +4203,625 @@ class AwzealBonsaiEngine:
                     if rc != 0:
                         raise RuntimeError(f"bz_lora_set_tensor failed rc={rc} at L{pair.layer}.{pair.target_name}")
                     keep_arrays.append((a_f, b_f))
+        except Exception:
+            try:
+                self._reset_single_lora_slot_locked(aid, 1.0, 1)
+            except Exception:
+                pass
+            self._lora_slot_keepalive.pop(aid, None)
+            raise
 
-            vram_bytes = 0
-            if use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_vram_bytes"):
-                vram_bytes = int(self._cuda_lib.awzeal_cuda_lora_vram_bytes(aid))
+        vram_bytes = 0
+        if use_cuda and hasattr(self._cuda_lib, "awzeal_cuda_lora_vram_bytes"):
+            vram_bytes = int(self._cuda_lib.awzeal_cuda_lora_vram_bytes(aid))
+        if vram_bytes <= 0:
+            vram_bytes = est_bytes
+
+        if self._lora_max_vram_bytes > 0 and vram_bytes > self._lora_max_vram_bytes:
+            try:
+                self._reset_single_lora_slot_locked(aid, 1.0, 1)
+            except Exception:
+                pass
+            raise LoraVramBudgetExceededError(
+                f"LoRA adapter {canonical_id!r} requires {vram_bytes} bytes > budget {self._lora_max_vram_bytes} bytes"
+            )
+
+        self._lora_uid_seq += 1
+        uid = self._lora_uid_seq
+        stem = p.stem.lower()
+        entry = {
+            "id": aid,
+            "lora_id": canonical_id,
+            "uid": uid,
+            "name": alias,
+            "alias": alias,
+            "stem": stem,
+            "path": str(p.resolve()),
+            "tenant_id": tenant_id,
+            "cache_key": self._scoped_lora_key(canonical_id, tenant_id),
+            "architecture": ad.architecture,
+            "alpha": float(ad.alpha),
+            "rank": int(ad.rank),
+            "n_tensors": len(ad.pairs) * 2,
+            "vram_bytes": int(vram_bytes),
+            "scale": 0.0,
+            "default_scale": 0.0,
+            "pin_count": int(self._lora_pin_counts.get(aid, 0)),
+        }
+        lru_key = entry["cache_key"]
+        self._lora_slots[aid] = entry
+        self._lora_lru[lru_key] = aid
+        self._lora_lru.move_to_end(lru_key)
+        if keep_arrays:
+            self._lora_slot_keepalive[aid] = keep_arrays
+            self._lora_keepalive = list(self._lora_slot_keepalive.values())
+        else:
+            self._lora_slot_keepalive.pop(aid, None)
+        self._lora_default_scales[aid] = 0.0
+        self._lora_active_scales[aid] = 0.0
+        self._lora_pin_counts.setdefault(aid, 0)
+        self._sync_lora_adapters_list_locked()
+        self._bump_lora_stat_locked("loads", acting_tenant_id or tenant_id)
+        return dict(entry)
+
+    def attach_lora(self, spec: str) -> dict[str, Any]:
+        """Attach a pre-Hadamard LoRA adapter (.gguf, .safetensors, or dir) into the next free slot (0..7).
+
+        `spec` may be either `/path/to/adapter.gguf` or `alias=/path/to/adapter.gguf`.
+        Default scale is 0.0 (bit-identical base model until activated per request or via POST /lora-adapters).
+        """
+        self._ensure_lora_cache_state()
+        raw_spec = str(spec or "").strip()
+        if not raw_spec:
+            raise ValueError("empty --lora spec")
+        explicit_alias: str | None = None
+        if "=" in raw_spec and not os.path.exists(raw_spec):
+            left, right = raw_spec.split("=", 1)
+            if left.strip() and right.strip():
+                explicit_alias = left.strip()
+                path_str = right.strip()
             else:
-                vram_bytes = sum((int(pr.lora_a.size) + int(pr.lora_b.size)) * 2 for pr in ad.pairs)
+                path_str = raw_spec
+        else:
+            path_str = raw_spec
+        p = Path(path_str)
+        if not p.exists():
+            raise FileNotFoundError(f"LoRA adapter not found: {p}")
 
-            stem = p.stem.lower()
-            alias = explicit_alias or stem
-            entry = {
-                "id": aid,
-                "name": alias,
-                "alias": alias,
-                "stem": stem,
-                "path": str(p.resolve()),
-                "architecture": ad.architecture,
-                "alpha": float(ad.alpha),
-                "rank": int(ad.rank),
-                "n_tensors": len(ad.pairs) * 2,
-                "vram_bytes": vram_bytes,
-                "scale": 0.0,
-                "default_scale": 0.0,
+        ad = _load_lora_adapter(p)
+        est_bytes = sum((int(pr.lora_a.size) + int(pr.lora_b.size)) * 2 for pr in ad.pairs)
+        stem = p.stem.lower()
+        alias = explicit_alias or stem
+        with self._lock:
+            aid = next((i for i in range(self._lora_max_slots) if i not in self._lora_slots), None)
+            if aid is None:
+                raise ValueError(f"Maximum {self._lora_max_slots} pre-Hadamard LoRA adapters reached (BZ_LORA_MAX_ADAPTERS=8)")
+            self._lora_registry.setdefault(
+                alias,
+                {"lora_id": alias, "alias": alias, "path": str(p.resolve()), "tenant_id": None, "aliases": [stem]},
+            )
+            return self._upload_lora_to_slot_locked(
+                aid, ad, p, canonical_id=alias, alias=alias, tenant_id=None, est_bytes=est_bytes
+            )
+
+    def _foreign_lora_conflict_locked(
+        self,
+        lid: str,
+        p_arg_res: Path | None,
+        tenant_id: str,
+    ) -> str | None:
+        if "/" in lid:
+            foreign_rec = self._lookup_registry_entry_locked(
+                lid, tenant_id=tenant_id, allow_foreign_match=True
+            )
+            if foreign_rec is not None:
+                ftid = foreign_rec.get("tenant_id")
+                if ftid is not None and str(ftid).strip() != "" and str(ftid) != tenant_id:
+                    return f"LoRA adapter {foreign_rec['lora_id']!r} belongs to another tenant"
+        if p_arg_res is not None:
+            for rec_cand in self._lora_registry.values():
+                ftid = rec_cand.get("tenant_id")
+                if ftid is None or str(ftid).strip() == "" or str(ftid) == tenant_id:
+                    continue
+                rp_raw = str(rec_cand.get("path") or "").strip()
+                if not rp_raw:
+                    continue
+                rp = Path(rp_raw)
+                if self._lora_dir is not None and not rp.is_absolute():
+                    try:
+                        rp = _resolve_confined_path(str(rp), self._lora_dir)
+                    except PermissionError:
+                        continue
+                try:
+                    if rp.resolve() == p_arg_res:
+                        return f"LoRA adapter path {str(p_arg_res)!r} belongs to another tenant"
+                except OSError:
+                    continue
+        return None
+
+    def load_or_swap_lora(
+        self,
+        lora_id: str,
+        path: str | Path | None = None,
+        *,
+        tenant_id: str | None = None,
+        allow_path_override: bool = True,
+        wait_timeout_s: float | None = None,
+        pin_after_load: bool = False,
+    ) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
+        """Ensure `lora_id` is resident in the bounded LRU VRAM cache (atomic optional pin)."""
+        self._ensure_lora_cache_state()
+        lid = str(lora_id or "").strip()
+        if not lid:
+            raise ValueError("lora_id is required")
+
+        p_arg: Path | None = Path(path) if path is not None else None
+        p_arg_res: Path | None = p_arg.resolve() if p_arg is not None else None
+
+        # Fast-path resident hit & ownership check
+        with self._lock:
+            reg_rec = self._lookup_registry_entry_locked(
+                lid, tenant_id=tenant_id, allow_foreign_match=False
+            )
+            if reg_rec is None and tenant_id is not None:
+                conflict_msg = self._foreign_lora_conflict_locked(lid, p_arg_res, tenant_id)
+                if conflict_msg is not None:
+                    raise PermissionError(conflict_msg)
+            if reg_rec is not None:
+                reg_tenant = reg_rec.get("tenant_id")
+                if (
+                    tenant_id is not None
+                    and reg_tenant is not None
+                    and str(reg_tenant).strip() != ""
+                    and str(reg_tenant) != tenant_id
+                ):
+                    raise PermissionError(f"LoRA adapter {reg_rec['lora_id']!r} belongs to another tenant")
+                if p_arg_res is not None and not allow_path_override and reg_rec.get("path"):
+                    reg_p = Path(str(reg_rec["path"]))
+                    if self._lora_dir is not None and not reg_p.is_absolute():
+                        reg_p = _resolve_confined_path(str(reg_p), self._lora_dir)
+                    if p_arg_res != reg_p.resolve():
+                        raise PermissionError(
+                            f"cannot override registered path for LoRA adapter {reg_rec['lora_id']!r}"
+                        )
+            if tenant_id is not None and lid in self._lora_lru:
+                existing_aid = int(self._lora_lru[lid])
+                existing_slot = self._lora_slots.get(existing_aid)
+                if (
+                    existing_slot is not None
+                    and existing_slot.get("tenant_id") is not None
+                    and str(existing_slot.get("tenant_id")).strip() != ""
+                    and str(existing_slot.get("tenant_id")) != tenant_id
+                ):
+                    raise PermissionError(f"LoRA adapter {lid!r} belongs to another tenant")
+
+            hit = self._match_resident_key_locked(lid, tenant_id=tenant_id)
+            if hit is not None:
+                can_id, aid = hit
+                slot_rec = self._lora_slots[aid]
+                slot_path = slot_rec.get("path")
+                same_file = bool(
+                    p_arg_res is not None
+                    and slot_path
+                    and Path(str(slot_path)).resolve() == p_arg_res
+                )
+                if p_arg_res is None or same_file:
+                    self._lora_lru.move_to_end(can_id)
+                    self._bump_lora_stat_locked("hits", tenant_id or slot_rec.get("tenant_id"))
+                    if pin_after_load:
+                        self._lora_pin_counts[aid] = int(self._lora_pin_counts.get(aid, 0)) + 1
+                        self._lora_slots[aid]["pin_count"] = self._lora_pin_counts[aid]
+                        self._sync_lora_adapters_list_locked()
+                    return aid, dict(self._lora_slots[aid]), []
+                if not self._is_slot_evictable_locked(aid):
+                    raise LoraInUseError(f"LoRA adapter {slot_rec.get('lora_id') or can_id!r} (slot {aid}) is currently in use")
+
+        # Resolve disk path
+        resolved_tenant = tenant_id
+        if p_arg is not None:
+            if not p_arg.exists():
+                raise LoraAdapterNotFoundError(f"LoRA adapter file not found: {p_arg}")
+            p = p_arg
+            p_res = p_arg_res if p_arg_res is not None else p.resolve()
+            canonical_id = str(reg_rec["lora_id"]) if reg_rec is not None else lid
+            if reg_rec is not None:
+                reg_tid = reg_rec.get("tenant_id")
+                resolved_tenant = (
+                    str(reg_tid).strip()
+                    if (reg_tid is not None and str(reg_tid).strip() != "")
+                    else None
+                )
+        else:
+            found = self._resolve_lora_path_from_registry(lid, tenant_id=tenant_id)
+            if found is None:
+                raise LoraAdapterNotFoundError(f"Unknown LoRA adapter {lid!r}")
+            canonical_id, p, reg_tenant = found
+            p_res = p.resolve()
+            resolved_tenant = (
+                str(reg_tenant).strip()
+                if (reg_tenant is not None and str(reg_tenant).strip() != "")
+                else None
+            )
+
+        with self._lora_io_lock:
+            # Re-check cache hit before reading disk in case a peer thread just loaded it
+            with self._lock:
+                scoped_can = self._scoped_lora_key(canonical_id, resolved_tenant)
+                if tenant_id is not None and scoped_can in self._lora_lru:
+                    existing_aid = int(self._lora_lru[scoped_can])
+                    existing_slot = self._lora_slots.get(existing_aid)
+                    if (
+                        existing_slot is not None
+                        and existing_slot.get("tenant_id") is not None
+                        and str(existing_slot.get("tenant_id")).strip() != ""
+                        and str(existing_slot.get("tenant_id")) != tenant_id
+                    ):
+                        raise PermissionError(f"LoRA adapter {canonical_id!r} belongs to another tenant")
+                hit = self._match_resident_key_locked(canonical_id, tenant_id=tenant_id)
+                if hit is not None:
+                    can_id, aid = hit
+                    slot_rec = self._lora_slots[aid]
+                    slot_path = slot_rec.get("path")
+                    same_file = bool(
+                        p_arg_res is not None
+                        and slot_path
+                        and Path(str(slot_path)).resolve() == p_res
+                    )
+                    if p_arg_res is None or same_file:
+                        self._lora_lru.move_to_end(can_id)
+                        self._bump_lora_stat_locked("hits", tenant_id or slot_rec.get("tenant_id"))
+                        if pin_after_load:
+                            self._lora_pin_counts[aid] = int(self._lora_pin_counts.get(aid, 0)) + 1
+                            self._lora_slots[aid]["pin_count"] = self._lora_pin_counts[aid]
+                            self._sync_lora_adapters_list_locked()
+                        return aid, dict(self._lora_slots[aid]), []
+
+            ad = _load_lora_adapter(p)
+            est_bytes = sum((int(pr.lora_a.size) + int(pr.lora_b.size)) * 2 for pr in ad.pairs)
+
+            with self._lock:
+                # Re-validate registry ownership & path override under _lock
+                reg_rec2 = self._lookup_registry_entry_locked(
+                    canonical_id, tenant_id=tenant_id, allow_foreign_match=False
+                )
+                if reg_rec2 is None and tenant_id is not None:
+                    conflict_msg2 = self._foreign_lora_conflict_locked(
+                        canonical_id, p_arg_res, tenant_id
+                    )
+                    if conflict_msg2 is not None:
+                        raise PermissionError(conflict_msg2)
+                if reg_rec2 is not None:
+                    reg_tenant2 = reg_rec2.get("tenant_id")
+                    if (
+                        tenant_id is not None
+                        and reg_tenant2 is not None
+                        and str(reg_tenant2).strip() != ""
+                        and str(reg_tenant2) != tenant_id
+                    ):
+                        raise PermissionError(f"LoRA adapter {canonical_id!r} belongs to another tenant")
+                    if p_arg_res is not None and not allow_path_override and reg_rec2.get("path"):
+                        reg_p2 = Path(str(reg_rec2["path"]))
+                        if self._lora_dir is not None and not reg_p2.is_absolute():
+                            reg_p2 = _resolve_confined_path(str(reg_p2), self._lora_dir)
+                        if p_res != reg_p2.resolve():
+                            raise PermissionError(
+                                f"cannot override registered path for LoRA adapter {canonical_id!r}"
+                            )
+                    resolved_tenant = (
+                        str(reg_tenant2).strip()
+                        if (reg_tenant2 is not None and str(reg_tenant2).strip() != "")
+                        else None
+                    )
+                scoped_can = self._scoped_lora_key(canonical_id, resolved_tenant)
+                if tenant_id is not None and scoped_can in self._lora_lru:
+                    existing_aid = int(self._lora_lru[scoped_can])
+                    existing_slot = self._lora_slots.get(existing_aid)
+                    if (
+                        existing_slot is not None
+                        and existing_slot.get("tenant_id") is not None
+                        and str(existing_slot.get("tenant_id")).strip() != ""
+                        and str(existing_slot.get("tenant_id")) != tenant_id
+                    ):
+                        raise PermissionError(f"LoRA adapter {canonical_id!r} belongs to another tenant")
+
+                # Re-check resident slot under _lock
+                hit = self._match_resident_key_locked(canonical_id, tenant_id=tenant_id)
+                evicted: list[dict[str, Any]] = []
+                if hit is not None:
+                    can_id, old_aid = hit
+                    old_slot = self._lora_slots[old_aid]
+                    old_path = old_slot.get("path")
+                    same_file = bool(
+                        p_arg_res is not None
+                        and old_path
+                        and Path(str(old_path)).resolve() == p_res
+                    )
+                    if p_arg_res is None or same_file:
+                        self._lora_lru.move_to_end(can_id)
+                        self._bump_lora_stat_locked("hits", tenant_id or old_slot.get("tenant_id"))
+                        if pin_after_load:
+                            self._lora_pin_counts[old_aid] = int(self._lora_pin_counts.get(old_aid, 0)) + 1
+                            self._lora_slots[old_aid]["pin_count"] = self._lora_pin_counts[old_aid]
+                            self._sync_lora_adapters_list_locked()
+                        return old_aid, dict(self._lora_slots[old_aid]), []
+                    # Reloading with a different path: evict old slot cleanly before allocating replacement
+                    if not self._is_slot_evictable_locked(old_aid):
+                        raise LoraInUseError(f"LoRA adapter {old_slot.get('lora_id') or can_id!r} (slot {old_aid}) is currently in use")
+                    if self._lora_max_vram_bytes > 0 and est_bytes > self._lora_max_vram_bytes:
+                        raise LoraVramBudgetExceededError(
+                            f"LoRA adapter {canonical_id!r} requires {est_bytes} bytes > budget {self._lora_max_vram_bytes} bytes"
+                        )
+                    evicted.append(self._evict_specific_lora_locked(can_id, old_aid))
+
+                if self._lora_max_vram_bytes > 0 and est_bytes > self._lora_max_vram_bytes:
+                    raise LoraVramBudgetExceededError(
+                        f"LoRA adapter {canonical_id!r} requires {est_bytes} bytes > budget {self._lora_max_vram_bytes} bytes"
+                    )
+
+                self._bump_lora_stat_locked("misses", resolved_tenant or tenant_id)
+                wait_s = self._lora_pin_wait_s if wait_timeout_s is None else max(0.0, float(wait_timeout_s))
+                deadline = time.monotonic() + wait_s
+
+                while True:
+                    free_aid = next((i for i in range(self._lora_max_slots) if i not in self._lora_slots), None)
+                    used_vram = sum(int(s.get("vram_bytes") or 0) for s in self._lora_slots.values())
+                    need_slot = free_aid is None
+                    need_vram = bool(self._lora_max_vram_bytes > 0 and (used_vram + est_bytes) > self._lora_max_vram_bytes)
+                    if not need_slot and not need_vram:
+                        target_aid = int(free_aid)
+                        break
+
+                    ev_info = self._evict_one_lora_locked(
+                        evicting_tenant_id=tenant_id or resolved_tenant
+                    )
+                    if ev_info is not None:
+                        evicted.append(ev_info)
+                        continue
+
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise LoraSlotsBusyError(
+                            f"All {len(self._lora_slots)}/{self._lora_max_slots} LoRA slots are pinned by active requests"
+                        )
+                    self._lora_cond.wait(timeout=min(0.05, rem))
+
+                # Ensure registry records this adapter for future reloads after eviction
+                reg_key = self._scoped_lora_key(canonical_id, resolved_tenant)
+                self._lora_registry.setdefault(
+                    reg_key,
+                    {"lora_id": canonical_id, "alias": canonical_id, "path": str(p_res), "tenant_id": resolved_tenant, "aliases": []},
+                )
+                if path is not None:
+                    self._lora_registry[reg_key] = {
+                        "lora_id": canonical_id,
+                        "alias": canonical_id,
+                        "path": str(p_res),
+                        "tenant_id": resolved_tenant,
+                        "aliases": list(self._lora_registry.get(reg_key, {}).get("aliases") or ()),
+                    }
+
+                entry = self._upload_lora_to_slot_locked(
+                    target_aid,
+                    ad,
+                    p,
+                    canonical_id=canonical_id,
+                    alias=canonical_id,
+                    tenant_id=resolved_tenant,
+                    est_bytes=est_bytes,
+                    acting_tenant_id=tenant_id,
+                )
+                if pin_after_load:
+                    self._lora_pin_counts[target_aid] = int(self._lora_pin_counts.get(target_aid, 0)) + 1
+                    self._lora_slots[target_aid]["pin_count"] = self._lora_pin_counts[target_aid]
+                    entry["pin_count"] = self._lora_pin_counts[target_aid]
+                # Reconcile actual measured CUDA VRAM against _lora_max_vram_bytes
+                if self._lora_max_vram_bytes > 0:
+                    while sum(int(s.get("vram_bytes") or 0) for s in self._lora_slots.values()) > self._lora_max_vram_bytes:
+                        ev_post = None
+                        for k_cand, aid_cand in list(self._lora_lru.items()):
+                            if int(aid_cand) != int(target_aid) and self._is_slot_evictable_locked(int(aid_cand)):
+                                ev_post = self._evict_specific_lora_locked(
+                                    k_cand,
+                                    int(aid_cand),
+                                    evicting_tenant_id=tenant_id or resolved_tenant,
+                                )
+                                break
+                        if ev_post is not None:
+                            evicted.append(ev_post)
+                            continue
+                        # Cannot satisfy VRAM budget while remaining slots are pinned -> roll back target_aid
+                        try:
+                            self._reset_single_lora_slot_locked(target_aid, 1.0, 1)
+                        except Exception:
+                            pass
+                        self._lora_active_scales.pop(target_aid, None)
+                        self._lora_default_scales.pop(target_aid, None)
+                        self._lora_slot_keepalive.pop(target_aid, None)
+                        self._lora_pin_counts.pop(target_aid, None)
+                        self._lora_lru.pop(self._scoped_lora_key(canonical_id, resolved_tenant), None)
+                        self._lora_slots.pop(target_aid, None)
+                        self._sync_lora_adapters_list_locked()
+                        raise LoraSlotsBusyError(
+                            f"LoRA VRAM budget ({self._lora_max_vram_bytes} bytes) exhausted by pinned slots"
+                        )
+                self._sync_lora_adapters_list_locked()
+                return target_aid, entry, evicted
+
+    def unload_lora(self, lora_id: str, *, tenant_id: str | None = None) -> dict[str, Any]:
+        """Explicitly unload/evict a resident LoRA adapter by ID/alias (409 if pinned)."""
+        self._ensure_lora_cache_state()
+        s = str(lora_id or "").strip()
+        if not s:
+            raise ValueError("lora_id is required")
+        with self._lock:
+            hit = self._match_resident_key_locked(s, tenant_id=tenant_id)
+            if hit is None:
+                raise LoraAdapterNotFoundError(f"LoRA adapter {s!r} is not currently loaded")
+            can_id, aid = hit
+            slot = self._lora_slots.get(aid)
+            if tenant_id is not None:
+                slot_tid = slot.get("tenant_id") if slot is not None else None
+                if slot_tid != tenant_id:
+                    raise PermissionError(f"LoRA adapter {slot.get('lora_id') if slot else can_id!r} is not owned by tenant {tenant_id!r}")
+            if not self._is_slot_evictable_locked(aid):
+                raise LoraInUseError(f"LoRA adapter {s!r} (slot {aid}) is currently in use")
+            self._reset_single_lora_slot_locked(aid, 1.0, 1)
+            self._lora_active_scales.pop(aid, None)
+            self._lora_default_scales.pop(aid, None)
+            self._lora_slot_keepalive.pop(aid, None)
+            self._lora_pin_counts.pop(aid, None)
+            self._lora_lru.pop(can_id, None)
+            self._lora_slots.pop(aid, None)
+            self._invalidate_kv_cache_for_lora_slot(aid)
+            self._sync_lora_adapters_list_locked()
+            self._lora_cond.notify_all()
+            return {"deleted": True, "lora_id": str(slot.get("lora_id") or can_id) if slot else can_id, "slot_id": aid}
+
+    def lora_cache_stats(self, *, auth_ctx: TenantAuthContext | None = None) -> dict[str, Any]:
+        self._ensure_lora_cache_state()
+        with self._lock:
+            is_non_admin = auth_ctx is not None and not auth_ctx.is_admin
+            slots_list: list[dict[str, Any]] = []
+            for lru_k, aid in self._lora_lru.items():
+                slot = self._lora_slots.get(int(aid))
+                if slot is None:
+                    continue
+                lid = str(slot.get("lora_id") or lru_k)
+                if is_non_admin:
+                    slot_tid = slot.get("tenant_id")
+                    if slot_tid is not None and str(slot_tid).strip() != "" and str(slot_tid) != auth_ctx.tenant_id:
+                        continue
+                    if not auth_ctx.allows_lora(lid):
+                        continue
+                row = {
+                    "slot_id": int(aid),
+                    "lora_id": lid,
+                    "uid": int(slot.get("uid") or 0),
+                    "tenant_id": slot.get("tenant_id"),
+                    "pin_count": int(self._lora_pin_counts.get(int(aid), 0)),
+                    "vram_bytes": int(slot.get("vram_bytes") or 0),
+                    "scale": float(self._lora_active_scales.get(int(aid), 0.0)),
+                    "rank": int(slot.get("rank") or 0),
+                    "alpha": float(slot.get("alpha") or 0.0),
+                }
+                if auth_ctx is None or auth_ctx.is_admin:
+                    row["path"] = slot.get("path")
+                slots_list.append(row)
+
+            if is_non_admin:
+                used_slots = len(slots_list)
+                used_vram = sum(int(r["vram_bytes"]) for r in slots_list)
+                pinned_slots = sum(1 for r in slots_list if int(r["pin_count"]) > 0)
+                t_stats = self._lora_tenant_stats.get(auth_ctx.tenant_id, {})
+                reg_count = sum(
+                    1
+                    for rec in self._lora_registry.values()
+                    if (
+                        rec.get("tenant_id") is None
+                        or str(rec.get("tenant_id")).strip() == ""
+                        or str(rec.get("tenant_id")) == auth_ctx.tenant_id
+                    )
+                    and auth_ctx.allows_lora(str(rec.get("lora_id") or ""))
+                )
+                return {
+                    "max_slots": int(self._lora_max_slots),
+                    "used_slots": used_slots,
+                    "max_vram_bytes": int(self._lora_max_vram_bytes),
+                    "used_vram_bytes": int(used_vram),
+                    "vram_budget_bytes": int(self._lora_max_vram_bytes),
+                    "vram_used_bytes": int(used_vram),
+                    "hits": int(t_stats.get("hits", 0)),
+                    "misses": int(t_stats.get("misses", 0)),
+                    "evictions": int(t_stats.get("evictions", 0)),
+                    "loads": int(t_stats.get("loads", 0)),
+                    "pinned_slots": int(pinned_slots),
+                    "registered_count": int(reg_count),
+                    "slots": slots_list,
+                }
+
+            used_vram = sum(int(s.get("vram_bytes") or 0) for s in self._lora_slots.values())
+            pinned_slots = sum(1 for aid in self._lora_slots if int(self._lora_pin_counts.get(aid, 0)) > 0)
+            return {
+                "max_slots": int(self._lora_max_slots),
+                "used_slots": len(self._lora_slots),
+                "max_vram_bytes": int(self._lora_max_vram_bytes),
+                "used_vram_bytes": int(used_vram),
+                "vram_budget_bytes": int(self._lora_max_vram_bytes),
+                "vram_used_bytes": int(used_vram),
+                "hits": int(self._lora_stats["hits"]),
+                "misses": int(self._lora_stats["misses"]),
+                "evictions": int(self._lora_stats["evictions"]),
+                "loads": int(self._lora_stats["loads"]),
+                "pinned_slots": int(pinned_slots),
+                "registered_count": len(self._lora_registry),
+                "slots": slots_list,
             }
-            self._lora_adapters.append(entry)
-            if keep_arrays:
-                self._lora_keepalive.append(keep_arrays)
-            self._lora_default_scales[aid] = 0.0
-            self._lora_active_scales[aid] = 0.0
-            return dict(entry)
 
-    def list_lora_adapters(self) -> list[dict[str, Any]]:
+    def list_lora_adapters(
+        self,
+        *,
+        auth_ctx: TenantAuthContext | None = None,
+        include_unloaded: bool = False,
+    ) -> list[dict[str, Any]]:
+        self._ensure_lora_cache_state()
         with self._lock:
             out: list[dict[str, Any]] = []
-            for ad in self._lora_adapters:
+            seen_keys: set[tuple[str, str | None]] = set()
+            for aid in sorted(self._lora_slots):
+                ad = self._lora_slots[aid]
+                lid = str(ad.get("lora_id") or ad.get("alias") or ad.get("name") or "")
+                slot_tid = ad.get("tenant_id")
+                if auth_ctx is not None and not auth_ctx.is_admin:
+                    if slot_tid is not None and str(slot_tid).strip() != "" and str(slot_tid) != auth_ctx.tenant_id:
+                        continue
+                    if not auth_ctx.allows_lora(lid):
+                        continue
                 row = dict(ad)
-                aid = int(ad["id"])
+                row.pop("cache_key", None)
                 row["default_scale"] = float(self._lora_default_scales.get(aid, 0.0))
                 row["scale"] = float(self._lora_active_scales.get(aid, 0.0))
+                row["pin_count"] = int(self._lora_pin_counts.get(aid, 0))
+                row["loaded"] = True
+                if auth_ctx is not None and not auth_ctx.is_admin:
+                    row.pop("path", None)
                 out.append(row)
+                seen_keys.add((lid, str(slot_tid) if slot_tid is not None else None))
+            if include_unloaded:
+                for _rk, rec in sorted(self._lora_registry.items()):
+                    lid = str(rec.get("lora_id") or _rk)
+                    rec_tid = rec.get("tenant_id")
+                    rec_tid_norm = str(rec_tid).strip() if (rec_tid is not None and str(rec_tid).strip() != "") else None
+                    if (lid, rec_tid_norm) in seen_keys:
+                        continue
+                    if auth_ctx is not None and not auth_ctx.is_admin:
+                        if rec_tid_norm is not None and rec_tid_norm != auth_ctx.tenant_id:
+                            continue
+                        if not auth_ctx.allows_lora(lid):
+                            continue
+                    row = {
+                        "id": None,
+                        "lora_id": lid,
+                        "name": str(rec.get("alias") or lid),
+                        "alias": str(rec.get("alias") or lid),
+                        "tenant_id": rec_tid_norm,
+                        "scale": 0.0,
+                        "default_scale": 0.0,
+                        "pin_count": 0,
+                        "loaded": False,
+                    }
+                    if auth_ctx is None or auth_ctx.is_admin:
+                        row["path"] = rec.get("path")
+                    out.append(row)
             return out
 
     def _match_lora_id(self, target: Any) -> int | None:
-        if isinstance(target, int) and not isinstance(target, bool):
-            return target if 0 <= target < len(self._lora_adapters) else None
-        s = str(target or "").strip()
-        if not s:
-            return None
-        if s.isdigit():
-            tid = int(s)
-            return tid if 0 <= tid < len(self._lora_adapters) else None
-        low = s.lower()
-        norm = low.replace("_", "-")
-        for ad in self._lora_adapters:
-            cands = {
-                str(ad.get("alias", "")).lower(),
-                str(ad.get("alias", "")).lower().replace("_", "-"),
-                str(ad.get("name", "")).lower(),
-                str(ad.get("name", "")).lower().replace("_", "-"),
-                str(ad.get("stem", "")).lower(),
-                str(ad.get("stem", "")).lower().replace("_", "-"),
-                Path(str(ad.get("path", ""))).name.lower(),
-            }
-            if low in cands or norm in cands:
-                return int(ad["id"])
-        return None
+        self._ensure_lora_cache_state()
+        with self._lock:
+            hit = self._match_resident_key_locked(target)
+            return int(hit[1]) if hit is not None else None
 
     def set_default_lora_scales(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._ensure_lora_cache_state()
         if not isinstance(updates, list):
             raise ValueError("body must be a JSON array of {\"id\": int|str, \"scale\": float}")
         parsed: list[tuple[int, float]] = []
@@ -3553,7 +4830,7 @@ class AwzealBonsaiEngine:
                 raise ValueError("each lora update entry must be an object")
             target = item.get("id")
             if target is None:
-                target = item.get("name") or item.get("alias") or item.get("path")
+                target = item.get("lora_id") or item.get("name") or item.get("alias") or item.get("path")
             aid = self._match_lora_id(target)
             if aid is None:
                 raise ValueError(f"unknown LoRA adapter: {target!r}")
@@ -3707,81 +4984,273 @@ class AwzealBonsaiEngine:
             out["per_layer_counts"] = per_layer
             return out
 
-    def resolve_request_lora(self, req_model: str, req_lora: Any = None) -> tuple[tuple[int, float], ...]:
-        """Resolve effective `(adapter_id, scale)` tuple for a chat request (sentinel `((-1, 1.0),)` for MoLoRA).
-
-        Priority:
-          1. Explicit `req["lora"]` array/object/string (matches `awzeal-d` / `awzeal_lora_router.py`).
-             Passing `lora: []` forces raw base weights (`()`). Passing `lora: "auto"` enables MoLoRA.
-          2. `req["model"]` matching loaded MoLoRA router alias (e.g. `aithercore/auto`) -> `((-1, 1.0),)`.
-          3. `req["model"]` matching a loaded LoRA adapter's `alias`/`name`/`stem` -> `(aid, 1.0)`.
-          4. Server default scales (`POST /lora-adapters`, default `()`).
-        """
-        if not self._lora_adapters:
-            return ()
+    def _parse_lora_request_spec(
+        self,
+        req_model: str,
+        req_lora: Any = None,
+        req_lora_id: Any = None,
+        *,
+        ignore_defaults: bool = False,
+        require_known_model: bool = False,
+        tenant_id: str | None = None,
+    ) -> tuple[str, list[tuple[Any, float]]]:
+        """Parse request LoRA fields into `("molora", [])`, `("base", [])`, or `("adapters", [(target, scale), ...])`."""
+        self._ensure_lora_cache_state()
         molora = getattr(self, "_molora_router", None)
+
+        if req_lora_id is not None:
+            if isinstance(req_lora_id, bool):
+                raise ValueError("invalid lora_id")
+            lid_s = str(req_lora_id).strip()
+            if not lid_s:
+                raise ValueError("lora_id must not be empty")
+            if req_lora is not None:
+                if req_lora == []:
+                    raise ValueError("conflicting lora=[] and lora_id in request")
+                _, sub_targets = self._parse_lora_request_spec(
+                    req_model, req_lora, None, ignore_defaults=True, tenant_id=tenant_id
+                )
+                if not sub_targets:
+                    raise ValueError("conflicting lora and lora_id in request")
+                for sub_t, _ in sub_targets:
+                    if str(sub_t).strip().lower() != lid_s.lower():
+                        raise ValueError(f"conflicting lora={sub_t!r} and lora_id={lid_s!r}")
+                return "adapters", sub_targets
+            return "adapters", [(lid_s, 1.0)]
+
         if req_lora is not None:
             if isinstance(req_lora, str) and req_lora.strip().lower() in ("auto", "molora"):
                 if molora is None:
                     raise ValueError("MoLoRA requested but no --molora-router is loaded")
-                return ((-1, 1.0),)
+                return "molora", []
             if isinstance(req_lora, dict) and str(req_lora.get("mode") or "").strip().lower() in ("auto", "molora"):
                 if molora is None:
                     raise ValueError("MoLoRA requested but no --molora-router is loaded")
-                return ((-1, 1.0),)
-            resolved: dict[int, float] = {}
+                return "molora", []
+            if req_lora == []:
+                return "base", []
             items = req_lora if isinstance(req_lora, list) else [req_lora]
+            targets: list[tuple[Any, float]] = []
             for item in items:
                 if isinstance(item, dict):
-                    target = item.get("id")
+                    target = item.get("lora_id")
+                    if target is None:
+                        target = item.get("id")
                     if target is None:
                         target = item.get("name") or item.get("alias") or item.get("path")
-                    aid = self._match_lora_id(target)
-                    if aid is None:
+                    if target is None or isinstance(target, bool):
                         raise ValueError(f"unknown LoRA adapter in request: {target!r}")
                     sc = float(item.get("scale", 1.0))
                     if not math.isfinite(sc):
                         raise ValueError(f"invalid LoRA scale: {sc!r}")
-                    if sc != 0.0:
-                        resolved[aid] = round(sc, 6)
-                    else:
-                        resolved.pop(aid, None)
+                    sc_r = round(sc, 6)
+                    if sc_r != 0.0:
+                        targets.append((target, sc_r))
                 elif isinstance(item, (int, str)) and not isinstance(item, bool):
-                    aid = self._match_lora_id(item)
-                    if aid is None:
-                        raise ValueError(f"unknown LoRA adapter in request: {item!r}")
-                    resolved[aid] = 1.0
-            return tuple(sorted(resolved.items()))
+                    if isinstance(item, str) and not item.strip():
+                        raise ValueError("empty LoRA adapter identifier in request")
+                    targets.append((item, 1.0))
+                else:
+                    raise ValueError(f"invalid LoRA entry in request: {item!r}")
+            return ("adapters", targets) if targets else ("base", [])
 
         if req_model:
+            rm_raw = str(req_model).strip()
+            rm = rm_raw.lower()
             if molora is not None:
-                rm = str(req_model).strip().lower()
                 malias = str(molora.get("alias") or "").strip().lower()
                 if rm and (rm == malias or rm == "molora"):
-                    return ((-1, 1.0),)
-            aid = self._match_lora_id(req_model)
-            if aid is not None:
-                return ((aid, 1.0),)
+                    return "molora", []
+            base_aliases = {
+                str(getattr(self, "alias", "") or "").strip().lower(),
+                *(str(a).strip().lower() for a in (getattr(self, "extra_aliases", None) or ())),
+                *(str(a).strip().lower() for a in (getattr(self, "compat_aliases", None) or ())),
+            }
+            if rm and rm not in base_aliases:
+                with self._lock:
+                    hit = self._match_resident_key_locked(rm_raw, tenant_id=tenant_id)
+                if hit is not None:
+                    return "adapters", [(rm_raw, 1.0)]
+                found = self._resolve_lora_path_from_registry(rm_raw, tenant_id=tenant_id)
+                if found is not None:
+                    return "adapters", [(rm_raw, 1.0)]
+                if require_known_model:
+                    raise LoraAdapterNotFoundError(f"Unknown model or LoRA adapter {rm_raw!r}")
 
-        return tuple(sorted((aid, round(sc, 6)) for aid, sc in self._lora_default_scales.items() if sc != 0.0))
+        if not ignore_defaults and self._lora_default_scales:
+            defs = [
+                (aid, round(sc, 6))
+                for aid, sc in sorted(self._lora_default_scales.items())
+                if round(sc, 6) != 0.0 and aid in self._lora_slots
+            ]
+            if defs:
+                return "adapters", defs
+        return "base", []
+
+    def validate_lora_request(
+        self,
+        req_model: str,
+        req_lora: Any = None,
+        req_lora_id: Any = None,
+        *,
+        ignore_defaults: bool = False,
+        require_known_model: bool = False,
+        tenant_id: str | None = None,
+    ) -> None:
+        """Validate requested LoRA targets exist in cache/registry/lora_dir before acquiring a scheduler lease."""
+        self._ensure_lora_cache_state()
+        if not self._has_lora_support() and req_lora_id is None and not require_known_model:
+            return
+        mode, targets = self._parse_lora_request_spec(
+            req_model,
+            req_lora,
+            req_lora_id,
+            ignore_defaults=ignore_defaults,
+            require_known_model=require_known_model,
+            tenant_id=tenant_id,
+        )
+        if mode != "adapters":
+            return
+        for target, _sc in targets:
+            if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
+                if tenant_id is not None:
+                    raise PermissionError(f"tenant {tenant_id!r} cannot address raw LoRA slot index {target!r}")
+                aid = self._match_lora_id(target)
+                if aid is None:
+                    raise ValueError(f"unknown LoRA adapter in request: {target!r}")
+                continue
+            with self._lock:
+                hit = self._match_resident_key_locked(target, tenant_id=tenant_id)
+            if hit is not None:
+                continue
+            found = self._resolve_lora_path_from_registry(str(target), tenant_id=tenant_id)
+            if found is None:
+                if self._lora_registry or self._lora_dir is not None or req_lora_id is not None or require_known_model:
+                    raise LoraAdapterNotFoundError(f"Unknown LoRA adapter in request: {target!r}")
+                raise ValueError(f"unknown LoRA adapter in request: {target!r}")
+
+    def acquire_and_pin_lora_request(
+        self,
+        req_model: str,
+        req_lora: Any = None,
+        req_lora_id: Any = None,
+        *,
+        ignore_defaults: bool = False,
+        wait_timeout_s: float | None = None,
+        require_known_model: bool = False,
+        tenant_id: str | None = None,
+    ) -> tuple[tuple[tuple[int, float], ...], _LoraPinToken]:
+        """Resolve, hot-swap (if needed), and pin hardware LoRA slot(s) for one inference request."""
+        self._ensure_lora_cache_state()
+        if not self._has_lora_support() and req_lora_id is None and not require_known_model:
+            return (), _LoraPinToken(self, ())
+
+        mode, targets = self._parse_lora_request_spec(
+            req_model,
+            req_lora,
+            req_lora_id,
+            ignore_defaults=ignore_defaults,
+            require_known_model=require_known_model,
+            tenant_id=tenant_id,
+        )
+        if mode == "base":
+            return (), _LoraPinToken(self, ())
+        if mode == "molora":
+            molora = getattr(self, "_molora_router", None)
+            if molora is None:
+                raise ValueError("MoLoRA requested but no --molora-router is loaded")
+            n_exp = int(molora.get("n_experts") or 0)
+            pinned_exp: list[int] = []
+            with self._lock:
+                for aid in range(n_exp):
+                    if aid in self._lora_slots:
+                        self._lora_pin_counts[aid] = int(self._lora_pin_counts.get(aid, 0)) + 1
+                        self._lora_slots[aid]["pin_count"] = self._lora_pin_counts[aid]
+                        pinned_exp.append(aid)
+            return ((-1, 1.0),), _LoraPinToken(self, tuple(pinned_exp))
+
+        pinned_aids: list[int] = []
+        resolved: dict[int, float] = {}
+        try:
+            for target, sc in targets:
+                sc_r = round(float(sc), 6)
+                if sc_r == 0.0:
+                    continue
+                if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
+                    if tenant_id is not None:
+                        raise PermissionError(f"tenant {tenant_id!r} cannot address raw LoRA slot index {target!r}")
+                    with self._lock:
+                        hit = self._match_resident_key_locked(target)
+                        if hit is None:
+                            raise ValueError(f"unknown LoRA adapter in request: {target!r}")
+                        can_id, aid = hit
+                        self._lora_lru.move_to_end(can_id)
+                        self._lora_stats["hits"] += 1
+                        self._lora_pin_counts[aid] = int(self._lora_pin_counts.get(aid, 0)) + 1
+                        self._lora_slots[aid]["pin_count"] = self._lora_pin_counts[aid]
+                        pinned_aids.append(aid)
+                else:
+                    try:
+                        aid, _entry, _ev = self.load_or_swap_lora(
+                            str(target),
+                            tenant_id=tenant_id,
+                            wait_timeout_s=wait_timeout_s,
+                            pin_after_load=True,
+                        )
+                    except LoraAdapterNotFoundError:
+                        if not (self._lora_registry or self._lora_dir is not None or req_lora_id is not None or require_known_model):
+                            raise ValueError(f"unknown LoRA adapter in request: {target!r}")
+                        raise
+                    pinned_aids.append(aid)
+                resolved[aid] = sc_r
+            if not resolved:
+                return (), _LoraPinToken(self, ())
+            return tuple(sorted(resolved.items())), _LoraPinToken(self, tuple(pinned_aids))
+        except Exception:
+            if pinned_aids:
+                self._release_lora_pins(tuple(pinned_aids))
+            raise
+
+    def resolve_request_lora(
+        self,
+        req_model: str,
+        req_lora: Any = None,
+        req_lora_id: Any = None,
+        *,
+        tenant_id: str | None = None,
+    ) -> tuple[tuple[int, float], ...]:
+        """Resolve effective `(adapter_id, scale)` tuple for a chat request (sentinel `((-1, 1.0),)` for MoLoRA).
+
+        Priority:
+          1. Explicit `req["lora_id"]` or `req["lora"]` array/object/string.
+             Passing `lora: []` forces raw base weights (`()`). Passing `lora: "auto"` enables MoLoRA.
+          2. `req["model"]` matching loaded MoLoRA router alias (e.g. `aithercore/auto`) -> `((-1, 1.0),)`.
+          3. `req["model"]` matching a loaded or registered LoRA adapter -> `(aid, 1.0)`.
+          4. Server default scales (`POST /lora-adapters`, default `()`).
+        """
+        self._ensure_lora_cache_state()
+        if not self._has_lora_support() and req_lora_id is None:
+            return ()
+        lora_key, pin_token = self.acquire_and_pin_lora_request(
+            req_model,
+            req_lora,
+            req_lora_id,
+            ignore_defaults=False,
+            tenant_id=tenant_id,
+        )
+        pin_token.release()
+        return lora_key
 
     def _apply_lora_key_locked(self, lora_key: tuple[tuple[int, float], ...]) -> None:
-        if not self._lora_adapters:
+        self._ensure_lora_cache_state()
+        if not self._has_lora_support():
             return
         want_molora = (len(lora_key) == 1 and int(lora_key[0][0]) == -1)
+        slot_ids = sorted(set(self._lora_slots.keys()) | set(self._lora_active_scales.keys()))
         if want_molora:
-            for ad in self._lora_adapters:
-                aid = int(ad["id"])
+            for aid in slot_ids:
                 if self._lora_active_scales.get(aid, 0.0) != 0.0:
-                    if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"):
-                        rc = int(self._cuda_lib.awzeal_cuda_lora_set_scale(aid, ctypes.c_float(0.0)))
-                        if rc != 0:
-                            raise RuntimeError(f"awzeal_cuda_lora_set_scale(aid={aid}, scale=0.0) failed rc={rc}")
-                    elif hasattr(self.lib, "bz_lora_set_scale"):
-                        rc = int(self.lib.bz_lora_set_scale(aid, ctypes.c_float(0.0)))
-                        if rc != 0:
-                            raise RuntimeError(f"bz_lora_set_scale(aid={aid}, scale=0.0) failed rc={rc}")
-                    self._lora_active_scales[aid] = 0.0
+                    self._set_slot_scale_locked(aid, 0.0)
             if not getattr(self, "_molora_active", False):
                 if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_molora_enable"):
                     rc = int(self._cuda_lib.awzeal_cuda_molora_enable(1))
@@ -3798,20 +5267,11 @@ class AwzealBonsaiEngine:
             self._molora_active = False
 
         wanted = dict(lora_key)
-        for ad in self._lora_adapters:
-            aid = int(ad["id"])
+        for aid in slot_ids:
             target_scale = float(wanted.get(aid, 0.0))
             if self._lora_active_scales.get(aid, 0.0) == target_scale:
                 continue
-            if self._cuda_lib is not None and hasattr(self._cuda_lib, "awzeal_cuda_lora_set_scale"):
-                rc = int(self._cuda_lib.awzeal_cuda_lora_set_scale(aid, ctypes.c_float(target_scale)))
-                if rc != 0:
-                    raise RuntimeError(f"awzeal_cuda_lora_set_scale(aid={aid}, scale={target_scale}) failed rc={rc}")
-            elif hasattr(self.lib, "bz_lora_set_scale"):
-                rc = int(self.lib.bz_lora_set_scale(aid, ctypes.c_float(target_scale)))
-                if rc != 0:
-                    raise RuntimeError(f"bz_lora_set_scale(aid={aid}, scale={target_scale}) failed rc={rc}")
-            self._lora_active_scales[aid] = target_scale
+            self._set_slot_scale_locked(aid, target_scale)
 
     def attach_mmproj(self, mmproj_path: str) -> None:
         if not self._cuda_lib or not hasattr(self._cuda_lib, "awzeal_mmproj_load"):
@@ -4743,15 +6203,26 @@ class AwzealBonsaiEngine:
             sid = req_d.get("slot")
             if sid is not None:
                 sid_i = int(sid)
+                ev_toks = req_d.get("eval_tokens")
+                commit_vlk = (
+                    self._versioned_lora_key(tuple(req_d.get("lora_key") or ()))
+                    if (commit_cache and isinstance(ev_toks, list) and ev_toks)
+                    else None
+                )
                 with self._slot_cache_lock:
-                    ev_toks = req_d.get("eval_tokens")
-                    if commit_cache and isinstance(ev_toks, list) and ev_toks:
+                    if commit_vlk is not None:
                         self._slot_cached_ids[sid_i] = ev_toks
-                        self._slot_cached_lora[sid_i] = tuple(req_d.get("lora_key") or ())
+                        self._slot_cached_lora[sid_i] = commit_vlk
                     else:
                         self._slot_cached_ids[sid_i] = []
                         self._slot_cached_lora.pop(sid_i, None)
                 in_use_slots.discard(sid_i)
+            pin_tok = req_d.pop("pin_token", None)
+            if pin_tok is not None and hasattr(pin_tok, "release"):
+                try:
+                    pin_tok.release()
+                except Exception:
+                    pass
             done_ev = req_d.get("done_event")
             if done_ev is not None:
                 done_ev.set()
@@ -4804,9 +6275,22 @@ class AwzealBonsaiEngine:
                     except Exception:
                         pass
 
-        def _has_pending_interactive() -> bool:
+        def _has_admittable_pending_interactive(cur_lora_key: tuple[tuple[int, float], ...] | None) -> bool:
+            lora_on = self._has_lora_support()
             with self._sched_cond:
-                return any(r.get("is_interactive") and not r.get("cancel") for r in self._sched_pending)
+                for r in self._sched_pending:
+                    if not (r.get("is_interactive") and not r.get("cancel")):
+                        continue
+                    if lora_on and cur_lora_key is not None and tuple(r.get("lora_key") or ()) != cur_lora_key:
+                        continue
+                    aslot = r.get("assigned_slot")
+                    if aslot is not None:
+                        aslot_i = int(aslot)
+                        if 0 <= aslot_i < max_b and aslot_i not in in_use_slots:
+                            return True
+                    elif len(in_use_slots) < max_b:
+                        return True
+                return False
 
         def _maybe_fire_edit(req_d: dict[str, Any], row_idx: int, cur_tid: int) -> int:
             if not has_read_h or self._edit_bank.count() == 0:
@@ -4866,7 +6350,7 @@ class AwzealBonsaiEngine:
                         remaining_pending.append(req)
                         continue
                     req_lk = tuple(req.get("lora_key") or ())
-                    if self._lora_adapters and batch_lora_key is not None and req_lk != batch_lora_key:
+                    if self._has_lora_support() and batch_lora_key is not None and req_lk != batch_lora_key:
                         # Isolate distinct LoRA adapter sets at batch boundaries (zero cross-adapter bleed).
                         remaining_pending.append(req)
                         continue
@@ -4893,7 +6377,7 @@ class AwzealBonsaiEngine:
                         remaining_pending.append(req)
                 self._sched_pending = remaining_pending
 
-            if self._lora_adapters and batch_lora_key is not None:
+            if self._has_lora_support() and batch_lora_key is not None:
                 with self._lock:
                     self._apply_lora_key_locked(batch_lora_key)
 
@@ -4932,7 +6416,7 @@ class AwzealBonsaiEngine:
                     # 48/64 layers are recurrent DeltaNet SSM; continuation is 100% bit-exact iff
                     # the new prompt strictly extends the exact token sequence already evaluated in `slot`.
                     reuse_len = 0
-                    req_lk = tuple(req.get("lora_key") or ())
+                    req_vlk = self._versioned_lora_key(tuple(req.get("lora_key") or ()))
                     with self._slot_cache_lock:
                         cached = self._slot_cached_ids.get(slot)
                         cached_lk = self._slot_cached_lora.get(slot, ())
@@ -4941,7 +6425,7 @@ class AwzealBonsaiEngine:
                             and rope_delta == 0
                             and pids
                             and cached
-                            and cached_lk == req_lk
+                            and cached_lk == req_vlk
                             and n_p > len(cached)
                             and pids[: len(cached)] == cached
                         ):
@@ -4967,7 +6451,7 @@ class AwzealBonsaiEngine:
                         slot = -1
                         break
                     # Preempt background prefill between 256-token chunks if an interactive request arrives!
-                    if preempt_on and not req.get("is_interactive") and _has_pending_interactive():
+                    if preempt_on and not req.get("is_interactive") and _has_admittable_pending_interactive(None):
                         req["prefill_pos"] = pos
                         paused_prefill.append(req)
                         paused_mid = True
@@ -5065,7 +6549,8 @@ class AwzealBonsaiEngine:
                 continue
 
             # If a pending interactive request arrived while we had background active, loop immediately to admit it first!
-            if preempt_on and not any(r.get("is_interactive") for r in active) and _has_pending_interactive():
+            cur_blk = tuple(active[0].get("lora_key") or ()) if active else None
+            if preempt_on and not any(r.get("is_interactive") for r in active) and _has_admittable_pending_interactive(cur_blk):
                 continue
 
             # 2. ONE bucketed CUDA Graph step — exclusive interactive stepping when interactive_preempt is ON!
@@ -5292,6 +6777,15 @@ class AwzealBonsaiEngine:
                     still_stepped.append(req)
             active = still_stepped + paused_bg_active
 
+        for req_d in active:
+            _release_req_slot(req_d, commit_cache=False)
+        for req_d in paused_prefill:
+            _release_req_slot(req_d, commit_cache=False)
+        with self._sched_cond:
+            for req_d in self._sched_pending:
+                _release_req_slot(req_d, commit_cache=False)
+            self._sched_pending.clear()
+
     def cuda_stats(self) -> dict[str, int]:
         if not self._cuda_lib:
             return {"gpu_permille": 0}
@@ -5506,277 +7000,293 @@ class AwzealBonsaiEngine:
         reasoning_budget: int = 0,
         reasoning_effort: str | None = None,
         lora_key: tuple[tuple[int, float], ...] = (),
+        pin_token: Any = None,
     ):
-        has_images = _messages_have_images(messages)
-        buf = ctypes.create_string_buffer(256)
-        stop_seqs = [s for s in (stop or []) if s]
-        rng_seed = int(seed) if seed is not None else (int(time.time_ns()) & 0xFFFFFFFFFFFFFFFF)
-        if has_images:
-            if not getattr(self, "_batch_ready", False):
-                raise ValueError("multimodal vision requires CUDA batch engine")
-            all_emb, all_thw, rope_delta, n_prompt = self._build_multimodal_prefill(
-                messages, think=think, tools=tools, tool_choice=tool_choice
-            )
-            req_q: queue.Queue = queue.Queue()
-            done_ev = threading.Event()
-            req_obj = {
-                "prompt_embds": all_emb,
-                "pos_thw": all_thw,
-                "rope_delta": rope_delta,
-                "n_prompt": n_prompt,
-                "max_tokens": max_tokens,
-                "stop_seqs": stop_seqs,
-                "q": req_q,
-                "cancel": False,
-                "assigned_slot": slot_id,
-                "done_event": done_ev,
-                "is_interactive": bool(is_interactive),
-                "created_at": time.monotonic(),
-                "cancel_check": cancel_check,
-                "max_slot_age_s": max_slot_age_s,
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "top_k": int(top_k),
-                "min_p": float(min_p),
-                "repeat_penalty": float(repeat_penalty),
-                "presence_penalty": float(presence_penalty),
-                "rng_seed": rng_seed,
-                "in_think": bool(think),
-                "reasoning_budget": int(reasoning_budget or 0),
-                "lora_key": tuple(lora_key or ()),
-            }
-            with self._sched_cond:
-                self._sched_pending.append(req_obj)
-                self._sched_cond.notify()
-            try:
-                while True:
-                    try:
-                        kind, payload = req_q.get(timeout=0.25)
-                    except queue.Empty:
-                        if cancel_check is not None:
-                            try:
-                                if cancel_check():
-                                    req_obj["abort_reason"] = "client_disconnected"
-                                    req_obj["cancel"] = True
-                                    with self._sched_cond:
-                                        self._sched_cond.notify()
-                                    return
-                            except Exception:
-                                pass
-                        continue
-                    if kind == "tok":
-                        yield payload
-                    elif kind == "err":
-                        raise payload
-                    else:
-                        return
-            finally:
-                req_obj["cancel"] = True
-                with self._sched_cond:
-                    self._sched_cond.notify()
-                done_ev.wait(timeout=5.0)
-
-        has_native_tok = hasattr(self.lib, "bz_tokenize")
-        prompt_ids: list[int] | None = None
-        if prompt_ids_override is not None:
-            prompt_ids = list(prompt_ids_override)
-            if not prompt_ids:
-                raise RuntimeError("chat prompt tokenized to 0 tokens")
-            if len(prompt_ids) >= self.ctx:
-                raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
-        elif has_native_tok:
-            prompt_ids = self._build_chat_token_ids(
-                messages, think=think, tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort
-            )
-            if not prompt_ids:
-                raise RuntimeError("chat prompt tokenized to 0 tokens")
-            if len(prompt_ids) >= self.ctx:
-                raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
-
-        if getattr(self, "_batch_ready", False) and not self.draft_url:
-            if prompt_ids is None:
-                prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
-                id_cap = self.ctx
-                ids_buf = (ctypes.c_int32 * id_cap)()
-                with self._lock:
-                    n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
-                if n_prompt <= 0:
-                    raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
-                if n_prompt >= self.ctx:
-                    raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
-                prompt_ids = [int(ids_buf[i]) for i in range(n_prompt)]
-            n_prompt = len(prompt_ids)
-            req_q: queue.Queue = queue.Queue()
-            done_ev = threading.Event()
-            req_obj = {
-                "prompt_ids": prompt_ids,
-                "n_prompt": n_prompt,
-                "max_tokens": max_tokens,
-                "stop_seqs": stop_seqs,
-                "q": req_q,
-                "cancel": False,
-                "assigned_slot": slot_id,
-                "done_event": done_ev,
-                "is_interactive": bool(is_interactive),
-                "created_at": time.monotonic(),
-                "cancel_check": cancel_check,
-                "max_slot_age_s": max_slot_age_s,
-                "temperature": float(temperature),
-                "top_p": float(top_p),
-                "top_k": int(top_k),
-                "min_p": float(min_p),
-                "repeat_penalty": float(repeat_penalty),
-                "presence_penalty": float(presence_penalty),
-                "rng_seed": rng_seed,
-                "in_think": bool(think),
-                "reasoning_budget": int(reasoning_budget or 0),
-                "lora_key": tuple(lora_key or ()),
-            }
-            with self._sched_cond:
-                self._sched_pending.append(req_obj)
-                self._sched_cond.notify()
-            try:
-                while True:
-                    try:
-                        kind, payload = req_q.get(timeout=0.25)
-                    except queue.Empty:
-                        if cancel_check is not None:
-                            try:
-                                if cancel_check():
-                                    req_obj["abort_reason"] = "client_disconnected"
-                                    req_obj["cancel"] = True
-                                    with self._sched_cond:
-                                        self._sched_cond.notify()
-                                    return
-                            except Exception:
-                                pass
-                        continue
-                    if kind == "tok":
-                        yield payload
-                    elif kind == "err":
-                        raise payload
-                    else:
-                        return
-            finally:
-                req_obj["cancel"] = True
-                with self._sched_cond:
-                    self._sched_cond.notify()
-                done_ev.wait(timeout=5.0)
-
-        prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
-        with self._lock:
-            self._apply_lora_key_locked(tuple(lora_key or ()))
-            self.lib.bz_reset()
-            if temperature <= 0.0 and self.draft_url and hasattr(self.lib, "bz_eval_batch_argmax"):
-                yield from self._generate_speculative(
-                    prompt, max_tokens, think, stop_seqs, prompt_ids_override=prompt_ids
+        try:
+            has_images = _messages_have_images(messages)
+            buf = ctypes.create_string_buffer(256)
+            stop_seqs = [s for s in (stop or []) if s]
+            rng_seed = int(seed) if seed is not None else (int(time.time_ns()) & 0xFFFFFFFFFFFFFFFF)
+            if has_images:
+                if not getattr(self, "_batch_ready", False):
+                    raise ValueError("multimodal vision requires CUDA batch engine")
+                all_emb, all_thw, rope_delta, n_prompt = self._build_multimodal_prefill(
+                    messages, think=think, tools=tools, tool_choice=tool_choice
                 )
-                return
-            if temperature <= 0.0 and prompt_ids is None:
-                # Fast path: 1-launch GPU-argmax CUDA Graph (4-byte D2H)
-                self.lib.bz_stat(100 + max(1, min(max_tokens, self.ctx)))
+                req_q: queue.Queue = queue.Queue()
+                done_ev = threading.Event()
+                req_obj = {
+                    "prompt_embds": all_emb,
+                    "pos_thw": all_thw,
+                    "rope_delta": rope_delta,
+                    "n_prompt": n_prompt,
+                    "max_tokens": max_tokens,
+                    "stop_seqs": stop_seqs,
+                    "q": req_q,
+                    "cancel": False,
+                    "assigned_slot": slot_id,
+                    "done_event": done_ev,
+                    "is_interactive": bool(is_interactive),
+                    "created_at": time.monotonic(),
+                    "cancel_check": cancel_check,
+                    "max_slot_age_s": max_slot_age_s,
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "top_k": int(top_k),
+                    "min_p": float(min_p),
+                    "repeat_penalty": float(repeat_penalty),
+                    "presence_penalty": float(presence_penalty),
+                    "rng_seed": rng_seed,
+                    "in_think": bool(think),
+                    "reasoning_budget": int(reasoning_budget or 0),
+                    "lora_key": tuple(lora_key or ()),
+                    "pin_token": pin_token,
+                }
+                with self._sched_cond:
+                    self._sched_pending.append(req_obj)
+                    if pin_token is not None:
+                        pin_token.handed_to_batch = True
+                    pin_token = None
+                    self._sched_cond.notify()
+                try:
+                    while True:
+                        try:
+                            kind, payload = req_q.get(timeout=0.25)
+                        except queue.Empty:
+                            if cancel_check is not None:
+                                try:
+                                    if cancel_check():
+                                        req_obj["abort_reason"] = "client_disconnected"
+                                        req_obj["cancel"] = True
+                                        with self._sched_cond:
+                                            self._sched_cond.notify()
+                                        return
+                                except Exception:
+                                    pass
+                            continue
+                        if kind == "tok":
+                            yield payload
+                        elif kind == "err":
+                            raise payload
+                        else:
+                            return
+                finally:
+                    req_obj["cancel"] = True
+                    with self._sched_cond:
+                        self._sched_cond.notify()
+                    done_ev.wait(timeout=5.0)
+
+            has_native_tok = hasattr(self.lib, "bz_tokenize")
+            prompt_ids: list[int] | None = None
+            if prompt_ids_override is not None:
+                prompt_ids = list(prompt_ids_override)
+                if not prompt_ids:
+                    raise RuntimeError("chat prompt tokenized to 0 tokens")
+                if len(prompt_ids) >= self.ctx:
+                    raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
+            elif has_native_tok:
+                prompt_ids = self._build_chat_token_ids(
+                    messages, think=think, tools=tools, tool_choice=tool_choice, reasoning_effort=reasoning_effort
+                )
+                if not prompt_ids:
+                    raise RuntimeError("chat prompt tokenized to 0 tokens")
+                if len(prompt_ids) >= self.ctx:
+                    raise ValueError(f"Prompt ({len(prompt_ids)} tokens) exceeds context limit ({self.ctx})")
+
+            if getattr(self, "_batch_ready", False) and not self.draft_url:
+                if prompt_ids is None:
+                    prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
+                    id_cap = self.ctx
+                    ids_buf = (ctypes.c_int32 * id_cap)()
+                    with self._lock:
+                        n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
+                    if n_prompt <= 0:
+                        raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+                    if n_prompt >= self.ctx:
+                        raise ValueError(f"Prompt ({n_prompt} tokens) exceeds context limit ({self.ctx})")
+                    prompt_ids = [int(ids_buf[i]) for i in range(n_prompt)]
+                n_prompt = len(prompt_ids)
+                req_q: queue.Queue = queue.Queue()
+                done_ev = threading.Event()
+                req_obj = {
+                    "prompt_ids": prompt_ids,
+                    "n_prompt": n_prompt,
+                    "max_tokens": max_tokens,
+                    "stop_seqs": stop_seqs,
+                    "q": req_q,
+                    "cancel": False,
+                    "assigned_slot": slot_id,
+                    "done_event": done_ev,
+                    "is_interactive": bool(is_interactive),
+                    "created_at": time.monotonic(),
+                    "cancel_check": cancel_check,
+                    "max_slot_age_s": max_slot_age_s,
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "top_k": int(top_k),
+                    "min_p": float(min_p),
+                    "repeat_penalty": float(repeat_penalty),
+                    "presence_penalty": float(presence_penalty),
+                    "rng_seed": rng_seed,
+                    "in_think": bool(think),
+                    "reasoning_budget": int(reasoning_budget or 0),
+                    "lora_key": tuple(lora_key or ()),
+                    "pin_token": pin_token,
+                }
+                with self._sched_cond:
+                    self._sched_pending.append(req_obj)
+                    if pin_token is not None:
+                        pin_token.handed_to_batch = True
+                    pin_token = None
+                    self._sched_cond.notify()
+                try:
+                    while True:
+                        try:
+                            kind, payload = req_q.get(timeout=0.25)
+                        except queue.Empty:
+                            if cancel_check is not None:
+                                try:
+                                    if cancel_check():
+                                        req_obj["abort_reason"] = "client_disconnected"
+                                        req_obj["cancel"] = True
+                                        with self._sched_cond:
+                                            self._sched_cond.notify()
+                                        return
+                                except Exception:
+                                    pass
+                            continue
+                        if kind == "tok":
+                            yield payload
+                        elif kind == "err":
+                            raise payload
+                        else:
+                            return
+                finally:
+                    req_obj["cancel"] = True
+                    with self._sched_cond:
+                        self._sched_cond.notify()
+                    done_ev.wait(timeout=5.0)
+
+            prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
+            with self._lock:
+                self._apply_lora_key_locked(tuple(lora_key or ()))
+                self.lib.bz_reset()
+                if temperature <= 0.0 and self.draft_url and hasattr(self.lib, "bz_eval_batch_argmax"):
+                    yield from self._generate_speculative(
+                        prompt, max_tokens, think, stop_seqs, prompt_ids_override=prompt_ids
+                    )
+                    return
+                if temperature <= 0.0 and prompt_ids is None:
+                    # Fast path: 1-launch GPU-argmax CUDA Graph (4-byte D2H)
+                    self.lib.bz_stat(100 + max(1, min(max_tokens, self.ctx)))
+                    t_prefill0 = time.monotonic()
+                    n_prompt = int(self.lib.bz_begin(prompt, 1 if think else 0))
+                    t_prefill = max(1e-6, time.monotonic() - t_prefill0)
+                    if n_prompt < 0:
+                        raise RuntimeError(f"bz_begin failed rc={n_prompt}")
+                    n_gen = 0
+                    t_dec0 = time.monotonic()
+                    acc_text = ""
+                    while n_gen < max_tokens:
+                        n = int(self.lib.bz_next(buf, 256))
+                        if n < 0:
+                            break
+                        if n > 0:
+                            chunk = buf.raw[:n].decode("utf-8", errors="replace")
+                            n_gen += 1
+                            acc_text += chunk
+                            hit_stop = False
+                            for s in stop_seqs:
+                                if s in acc_text:
+                                    cut = acc_text.index(s) - (len(acc_text) - len(chunk))
+                                    if cut > 0:
+                                        yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                                    hit_stop = True
+                                    break
+                            if hit_stop:
+                                break
+                            yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                    self.lib.bz_end()
+                    return
+
+                # Direct native-token eval path (handles greedy & stochastic sampling with multi-turn templates)
+                rng = random.Random(seed)
                 t_prefill0 = time.monotonic()
-                n_prompt = int(self.lib.bz_begin(prompt, 1 if think else 0))
+                if prompt_ids is not None:
+                    n_prompt = len(prompt_ids)
+                    ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+                else:
+                    id_cap = self.ctx
+                    ids_buf = (ctypes.c_int32 * id_cap)()
+                    n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
+                    if n_prompt <= 0:
+                        raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
+                logits = None
+                pos = 0
+                while pos < n_prompt:
+                    chunk_n = min(256, n_prompt - pos)
+                    want = 1 if (pos + chunk_n == n_prompt) else 0
+                    logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
+                    if not logits:
+                        raise RuntimeError(f"bz_eval failed during prefill at pos={pos}")
+                    pos += chunk_n
                 t_prefill = max(1e-6, time.monotonic() - t_prefill0)
-                if n_prompt < 0:
-                    raise RuntimeError(f"bz_begin failed rc={n_prompt}")
                 n_gen = 0
                 t_dec0 = time.monotonic()
                 acc_text = ""
-                while n_gen < max_tokens:
-                    n = int(self.lib.bz_next(buf, 256))
-                    if n < 0:
-                        break
-                    if n > 0:
-                        chunk = buf.raw[:n].decode("utf-8", errors="replace")
-                        n_gen += 1
-                        acc_text += chunk
-                        hit_stop = False
-                        for s in stop_seqs:
-                            if s in acc_text:
-                                cut = acc_text.index(s) - (len(acc_text) - len(chunk))
-                                if cut > 0:
-                                    yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
-                                hit_stop = True
-                                break
-                        if hit_stop:
-                            break
-                        yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
-                self.lib.bz_end()
-                return
-
-            # Direct native-token eval path (handles greedy & stochastic sampling with multi-turn templates)
-            rng = random.Random(seed)
-            t_prefill0 = time.monotonic()
-            if prompt_ids is not None:
-                n_prompt = len(prompt_ids)
-                ids_buf = (ctypes.c_int32 * n_prompt)(*prompt_ids)
-            else:
-                id_cap = self.ctx
-                ids_buf = (ctypes.c_int32 * id_cap)()
-                n_prompt = int(self.lib.bz_chat_ids(prompt, 1 if think else 0, ids_buf, id_cap))
-                if n_prompt <= 0:
-                    raise RuntimeError(f"bz_chat_ids failed rc={n_prompt}")
-            logits = None
-            pos = 0
-            while pos < n_prompt:
-                chunk_n = min(256, n_prompt - pos)
-                want = 1 if (pos + chunk_n == n_prompt) else 0
-                logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
-                if not logits:
-                    raise RuntimeError(f"bz_eval failed during prefill at pos={pos}")
-                pos += chunk_n
-            t_prefill = max(1e-6, time.monotonic() - t_prefill0)
-            n_gen = 0
-            t_dec0 = time.monotonic()
-            acc_text = ""
-            next_arr = (ctypes.c_int32 * 1)()
-            utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
-            has_bz_argmax = hasattr(self.lib, "bz_argmax")
-            while n_gen < max_tokens and pos < self.ctx:
-                if temperature <= 0.0:
-                    if has_bz_argmax:
-                        tid = int(self.lib.bz_argmax(logits))
+                next_arr = (ctypes.c_int32 * 1)()
+                utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+                has_bz_argmax = hasattr(self.lib, "bz_argmax")
+                while n_gen < max_tokens and pos < self.ctx:
+                    if temperature <= 0.0:
+                        if has_bz_argmax:
+                            tid = int(self.lib.bz_argmax(logits))
+                        else:
+                            arr_f = ctypes.cast(logits, ctypes.POINTER(ctypes.c_float))
+                            best_tid = 0
+                            best_val = arr_f[0]
+                            for vi in range(1, self.vocab_size):
+                                v = arr_f[vi]
+                                if v > best_val:
+                                    best_val = v
+                                    best_tid = vi
+                            tid = best_tid
                     else:
-                        arr_f = ctypes.cast(logits, ctypes.POINTER(ctypes.c_float))
-                        best_tid = 0
-                        best_val = arr_f[0]
-                        for vi in range(1, self.vocab_size):
-                            v = arr_f[vi]
-                            if v > best_val:
-                                best_val = v
-                                best_tid = vi
-                        tid = best_tid
-                else:
-                    tid = _sample_top_p(logits, self.vocab_size, temperature, top_p, rng)
-                if tid < 0 or tid in self._eos_ids:
-                    tail_ch = utf8_dec.decode(b"", final=True)
-                    if tail_ch:
-                        yield tail_ch, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
-                    break
-                raw_b = self._piece_bytes(tid, buf)
-                chunk = utf8_dec.decode(raw_b, final=False) if raw_b else ""
-                n_gen += 1
-                acc_text += chunk
-                hit_stop = False
-                for s in stop_seqs:
-                    if s in acc_text:
-                        cut = acc_text.index(s) - (len(acc_text) - len(chunk))
-                        if cut > 0:
-                            yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
-                        hit_stop = True
+                        tid = _sample_top_p(logits, self.vocab_size, temperature, top_p, rng)
+                    if tid < 0 or tid in self._eos_ids:
+                        tail_ch = utf8_dec.decode(b"", final=True)
+                        if tail_ch:
+                            yield tail_ch, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
                         break
-                if hit_stop:
-                    break
-                if chunk:
-                    yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
-                if n_gen >= max_tokens:
-                    break
-                next_arr[0] = tid
-                logits = self.lib.bz_eval(next_arr, 1, pos, 1)
-                if not logits:
-                    raise RuntimeError(f"bz_eval failed during decode at pos={pos}")
-                pos += 1
+                    raw_b = self._piece_bytes(tid, buf)
+                    chunk = utf8_dec.decode(raw_b, final=False) if raw_b else ""
+                    n_gen += 1
+                    acc_text += chunk
+                    hit_stop = False
+                    for s in stop_seqs:
+                        if s in acc_text:
+                            cut = acc_text.index(s) - (len(acc_text) - len(chunk))
+                            if cut > 0:
+                                yield chunk[:cut], n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                            hit_stop = True
+                            break
+                    if hit_stop:
+                        break
+                    if chunk:
+                        yield chunk, n_prompt, n_gen, t_prefill, max(1e-6, time.monotonic() - t_dec0)
+                    if n_gen >= max_tokens:
+                        break
+                    next_arr[0] = tid
+                    logits = self.lib.bz_eval(next_arr, 1, pos, 1)
+                    if not logits:
+                        raise RuntimeError(f"bz_eval failed during decode at pos={pos}")
+                    pos += 1
+        finally:
+            if pin_token is not None and hasattr(pin_token, "release"):
+                try:
+                    pin_token.release()
+                except Exception:
+                    pass
 
 
 _A2A_RPC_ALLOWED_METHODS: tuple[str, ...] = (
@@ -5918,6 +7428,405 @@ def _resolve_confined_path(raw_path: str, allowed_root: Path) -> Path:
     if not candidate.is_relative_to(root):
         raise PermissionError(f"path escapes allowed root directory: {root}")
     return candidate
+
+
+def _is_unsafe_lora_identifier(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s or "\x00" in s or "\\" in s or s.startswith("/"):
+        return True
+    if ".." in s.split("/"):
+        return True
+    return False
+
+
+_SAFE_TENANT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _is_safe_tenant_path_segment(tenant_id: str) -> bool:
+    s = str(tenant_id or "")
+    if (
+        not s
+        or s != s.strip()
+        or ".." in s
+        or "/" in s
+        or "\\" in s
+        or "\x00" in s
+        or any(ch.isspace() or ord(ch) < 32 for ch in s)
+        or not _SAFE_TENANT_SLUG_RE.fullmatch(s)
+    ):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class TenantAuthContext:
+    tenant_id: str
+    allowed_loras: frozenset[str]
+    is_admin: bool = False
+    allow_base: bool = True
+    auth_source: str = "static"
+
+    def allows_lora(self, lora_id: str) -> bool:
+        s = str(lora_id or "").strip()
+        if _is_unsafe_lora_identifier(s):
+            return False
+        if self.is_admin:
+            return True
+        if "*" in self.allowed_loras or s in self.allowed_loras:
+            return True
+        for pat in self.allowed_loras:
+            if pat.endswith("/*") and s.startswith(pat[:-1]):
+                return True
+        return False
+
+
+class TenantAclRegistry:
+    """Per-tenant authentication and LoRA ACL registry (Bearer token map, HMAC v1 tokens, trusted gateway header)."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        tenants: dict[str, dict[str, Any]] | None = None,
+        static_tokens: list[tuple[str, TenantAuthContext]] | None = None,
+        sha256_tokens: list[tuple[str, TenantAuthContext]] | None = None,
+        admin_tokens: list[str] | None = None,
+        admin_token_sha256: list[str] | None = None,
+        hmac_secret: str | None = None,
+        trust_tenant_header: bool = False,
+        lora_dir: Path | None = None,
+        adapters: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.tenants = dict(tenants or {})
+        self.static_tokens = list(static_tokens or [])
+        self.sha256_tokens = list(sha256_tokens or [])
+        self.admin_tokens = list(admin_tokens or [])
+        self.admin_token_sha256 = [s.lower() for s in (admin_token_sha256 or []) if s]
+        self.hmac_secret = (hmac_secret or "").strip() or None
+        self.trust_tenant_header = bool(trust_tenant_header)
+        self.lora_dir = lora_dir
+        self.adapters = dict(adapters or {})
+
+    @staticmethod
+    def build_hmac_token(secret: str, payload: dict[str, Any]) -> str:
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        sig = hmac.new(secret.encode("utf-8"), f"v1.{b64}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"v1.{b64}.{sig}"
+
+    @classmethod
+    def from_config(
+        cls,
+        *,
+        tenant_acl: TenantAclRegistry | dict[str, Any] | str | Path | None = None,
+        acl_file: str | Path | None = None,
+        hmac_secret: str | None = None,
+        trust_tenant_header: bool = False,
+        lora_dir: str | Path | None = None,
+        lora_registry: str | Path | None = None,
+    ) -> TenantAclRegistry:
+        if isinstance(tenant_acl, cls):
+            if lora_dir and tenant_acl.lora_dir is None:
+                tenant_acl.lora_dir = Path(lora_dir).resolve()
+            return tenant_acl
+
+        cfg: dict[str, Any] | None = None
+        if isinstance(tenant_acl, dict):
+            cfg = dict(tenant_acl)
+        elif isinstance(tenant_acl, (str, Path)) and str(tenant_acl).strip():
+            s_val = str(tenant_acl).strip()
+            cfg = json.loads(s_val) if s_val.startswith("{") else json.loads(Path(s_val).read_text(encoding="utf-8"))
+
+        eff_acl_file = acl_file or os.environ.get("AWZEAL_TENANT_ACL_FILE", "").strip()
+        if cfg is None and eff_acl_file:
+            cfg = json.loads(Path(eff_acl_file).read_text(encoding="utf-8"))
+
+        env_json = os.environ.get("AWZEAL_TENANT_ACLS_JSON", "").strip()
+        if cfg is None and env_json:
+            cfg = json.loads(env_json)
+
+        eff_hmac = (hmac_secret or "").strip() or os.environ.get("AWZEAL_TENANT_HMAC_SECRET", "").strip()
+        if not eff_hmac and isinstance(cfg, dict):
+            eff_hmac = str(cfg.get("hmac_secret") or "").strip()
+
+        eff_trust_hdr = bool(
+            trust_tenant_header
+            or os.environ.get("AWZEAL_TRUST_TENANT_HEADER", "").strip().lower() in ("1", "true", "yes", "on")
+            or (isinstance(cfg, dict) and bool(cfg.get("trust_tenant_header", False)))
+        )
+
+        eff_lora_dir_raw = str(lora_dir or os.environ.get("AWZEAL_LORA_DIR", "")).strip()
+        if not eff_lora_dir_raw and isinstance(cfg, dict):
+            eff_lora_dir_raw = str(cfg.get("lora_dir") or "").strip()
+        eff_lora_dir = Path(eff_lora_dir_raw).resolve() if eff_lora_dir_raw else None
+
+        tenants_map: dict[str, dict[str, Any]] = {}
+        static_tokens: list[tuple[str, TenantAuthContext]] = []
+        sha256_tokens: list[tuple[str, TenantAuthContext]] = []
+        admin_tokens: list[str] = []
+        admin_token_sha256: list[str] = []
+        adapters: dict[str, dict[str, Any]] = {}
+
+        if isinstance(cfg, dict):
+            for tok in cfg.get("admin_tokens") or ():
+                if isinstance(tok, str) and tok.strip():
+                    admin_tokens.append(tok.strip())
+            for h in cfg.get("admin_token_sha256") or ():
+                if isinstance(h, str) and h.strip():
+                    admin_token_sha256.append(h.strip().lower())
+
+            top_adapters = cfg.get("adapters")
+            if isinstance(top_adapters, dict):
+                for lid, val in top_adapters.items():
+                    if isinstance(val, dict):
+                        item = dict(val)
+                        item.setdefault("lora_id", str(lid))
+                        adapters[str(lid)] = item
+                    elif isinstance(val, str):
+                        adapters[str(lid)] = {"lora_id": str(lid), "path": val}
+
+            raw_tenants = cfg.get("tenants")
+            if not isinstance(raw_tenants, dict):
+                # Also accept flat {tenant_id: {tokens, allowed_loras, ...}} maps
+                reserved = {"admin_tokens", "admin_token_sha256", "lora_dir", "hmac_secret", "trust_tenant_header", "adapters"}
+                raw_tenants = {
+                    k: v
+                    for k, v in cfg.items()
+                    if k not in reserved and isinstance(v, dict)
+                }
+
+            for tid, tcfg in (raw_tenants or {}).items():
+                if not isinstance(tcfg, dict):
+                    continue
+                tid_s = str(tid).strip()
+                if not tid_s:
+                    continue
+                allowed = frozenset(str(x).strip() for x in (tcfg.get("allowed_loras") or ()) if str(x).strip())
+                is_admin = bool(tcfg.get("is_admin", False))
+                allow_base = bool(tcfg.get("allow_base", True))
+                tenants_map[tid_s] = {
+                    "tenant_id": tid_s,
+                    "allowed_loras": allowed,
+                    "is_admin": is_admin,
+                    "allow_base": allow_base,
+                }
+                ctx = TenantAuthContext(
+                    tenant_id=tid_s,
+                    allowed_loras=allowed,
+                    is_admin=is_admin,
+                    allow_base=allow_base,
+                    auth_source="static",
+                )
+                for tok in tcfg.get("tokens") or ():
+                    if isinstance(tok, str) and tok.strip():
+                        static_tokens.append((tok.strip(), ctx))
+                if isinstance(tcfg.get("token"), str) and tcfg["token"].strip():
+                    static_tokens.append((tcfg["token"].strip(), ctx))
+                for th in tcfg.get("token_sha256") or ():
+                    if isinstance(th, str) and th.strip():
+                        sha256_tokens.append((th.strip().lower(), ctx))
+                t_adapters = tcfg.get("adapters")
+                if isinstance(t_adapters, dict):
+                    for lid, val in t_adapters.items():
+                        if isinstance(val, dict):
+                            item = dict(val)
+                            item.setdefault("lora_id", str(lid))
+                            item.setdefault("tenant_id", tid_s)
+                            adapters[str(lid)] = item
+                        elif isinstance(val, str):
+                            adapters[str(lid)] = {"lora_id": str(lid), "path": val, "tenant_id": tid_s}
+
+        eff_reg_file = lora_registry or os.environ.get("AWZEAL_LORA_REGISTRY", "").strip()
+        if eff_reg_file:
+            reg_data = json.loads(Path(eff_reg_file).read_text(encoding="utf-8"))
+            if isinstance(reg_data, dict):
+                src_map = reg_data.get("adapters") if isinstance(reg_data.get("adapters"), dict) else reg_data
+                for lid, val in src_map.items():
+                    if isinstance(val, dict):
+                        item = dict(val)
+                        item.setdefault("lora_id", str(lid))
+                        adapters[str(lid)] = item
+                    elif isinstance(val, str):
+                        adapters[str(lid)] = {"lora_id": str(lid), "path": val}
+            elif isinstance(reg_data, list):
+                for item in reg_data:
+                    if isinstance(item, dict):
+                        lid = str(item.get("lora_id") or item.get("alias") or "").strip()
+                        if lid:
+                            adapters[lid] = dict(item)
+
+        enabled = bool(cfg is not None or eff_hmac or eff_trust_hdr)
+        return cls(
+            enabled=enabled,
+            tenants=tenants_map,
+            static_tokens=static_tokens,
+            sha256_tokens=sha256_tokens,
+            admin_tokens=admin_tokens,
+            admin_token_sha256=admin_token_sha256,
+            hmac_secret=eff_hmac or None,
+            trust_tenant_header=eff_trust_hdr,
+            lora_dir=eff_lora_dir,
+            adapters=adapters,
+        )
+
+    def adapter_entries(self) -> dict[str, dict[str, Any]]:
+        return dict(self.adapters)
+
+    def verify_hmac_token(self, token: str) -> TenantAuthContext | None:
+        if not self.hmac_secret or not token.startswith("v1."):
+            return None
+        parts = token.split(".")
+        if len(parts) != 3 or parts[0] != "v1":
+            return None
+        _, b64_payload, sig_hex = parts
+        if not b64_payload or not sig_hex:
+            return None
+        expected_hex = hmac.new(
+            self.hmac_secret.encode("utf-8"),
+            f"v1.{b64_payload}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig_hex.lower(), expected_hex.lower()):
+            return None
+        try:
+            pad = "=" * ((4 - (len(b64_payload) % 4)) % 4)
+            raw_json = base64.urlsafe_b64decode(b64_payload + pad)
+            claims = json.loads(raw_json.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(claims, dict):
+            return None
+        now = time.time()
+        if claims.get("exp") is not None:
+            raw_exp = claims["exp"]
+            if isinstance(raw_exp, bool):
+                return None
+            try:
+                exp_val = float(raw_exp)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(exp_val) or now > exp_val:
+                return None
+        if claims.get("nbf") is not None:
+            raw_nbf = claims["nbf"]
+            if isinstance(raw_nbf, bool):
+                return None
+            try:
+                nbf_val = float(raw_nbf)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(nbf_val) or now < nbf_val:
+                return None
+        tid = str(claims.get("tenant_id") or claims.get("sub") or "").strip()
+        if not tid:
+            return None
+        is_admin = bool(claims.get("admin") or claims.get("is_admin", False))
+        allow_base = bool(claims.get("allow_base", True))
+        raw_loras = claims["allowed_loras"] if "allowed_loras" in claims else claims.get("loras")
+        if raw_loras is None and tid in self.tenants:
+            allowed = frozenset(self.tenants[tid]["allowed_loras"])
+        elif isinstance(raw_loras, (list, tuple, set)):
+            allowed = frozenset(str(x).strip() for x in raw_loras if str(x).strip())
+        elif isinstance(raw_loras, str) and raw_loras.strip():
+            allowed = frozenset(x.strip() for x in raw_loras.split(",") if x.strip())
+        else:
+            allowed = frozenset()
+        return TenantAuthContext(
+            tenant_id=tid,
+            allowed_loras=allowed,
+            is_admin=is_admin,
+            allow_base=allow_base,
+            auth_source="hmac",
+        )
+
+    def authenticate(
+        self, headers: Any, gateway_token: str | None
+    ) -> tuple[bool, TenantAuthContext | None, str | None]:
+        auth = headers.get("Authorization", "")
+        if len(auth) < 8 or auth[:7].lower() != "bearer ":
+            return False, None, "missing or malformed Authorization Bearer token"
+        provided = auth[7:].strip()
+        if not provided:
+            return False, None, "missing or malformed Authorization Bearer token"
+
+        # 1. Opt-in trusted gateway header mode (ONLY after validating gateway Bearer token)
+        if self.trust_tenant_header and gateway_token and hmac.compare_digest(provided, gateway_token):
+            raw_tid = headers.get("X-Tenant-Id")
+            tid = str(raw_tid or "").strip()
+            if not tid:
+                return False, None, "missing X-Tenant-Id header for trusted gateway request"
+            if not _is_safe_tenant_path_segment(tid):
+                return False, None, f"invalid X-Tenant-Id header {tid!r}"
+            tcfg = self.tenants.get(tid)
+            hdr_loras_raw = str(headers.get("X-Allowed-Loras") or "").strip()
+            hdr_loras: frozenset[str] | None = None
+            if hdr_loras_raw:
+                if hdr_loras_raw.startswith("["):
+                    try:
+                        parsed = json.loads(hdr_loras_raw)
+                        if isinstance(parsed, list):
+                            hdr_loras = frozenset(str(x).strip() for x in parsed if str(x).strip())
+                    except Exception:
+                        hdr_loras = frozenset()
+                else:
+                    hdr_loras = frozenset(x.strip() for x in hdr_loras_raw.split(",") if x.strip())
+            if tcfg is not None:
+                cfg_loras = frozenset(tcfg["allowed_loras"])
+                if hdr_loras is not None and not tcfg.get("is_admin", False):
+                    eff_loras = hdr_loras if "*" in cfg_loras else (cfg_loras & hdr_loras)
+                else:
+                    eff_loras = cfg_loras
+                return True, TenantAuthContext(
+                    tenant_id=tid,
+                    allowed_loras=eff_loras,
+                    is_admin=bool(tcfg.get("is_admin", False)),
+                    allow_base=bool(tcfg.get("allow_base", True)),
+                    auth_source="trusted_header",
+                ), None
+            return True, TenantAuthContext(
+                tenant_id=tid,
+                allowed_loras=hdr_loras if hdr_loras is not None else frozenset(),
+                is_admin=False,
+                allow_base=True,
+                auth_source="trusted_header",
+            ), None
+
+        # 2. Static admin tokens (constant-time scan)
+        matched_admin = False
+        for adm_tok in self.admin_tokens:
+            if hmac.compare_digest(provided, adm_tok):
+                matched_admin = True
+        prov_sha = hashlib.sha256(provided.encode("utf-8")).hexdigest().lower()
+        for adm_sha in self.admin_token_sha256:
+            if hmac.compare_digest(prov_sha, adm_sha):
+                matched_admin = True
+        if matched_admin:
+            return True, TenantAuthContext(
+                tenant_id="__admin__",
+                allowed_loras=frozenset({"*"}),
+                is_admin=True,
+                allow_base=True,
+                auth_source="admin",
+            ), None
+
+        # 3. Static per-tenant tokens (constant-time scan)
+        matched_ctx: TenantAuthContext | None = None
+        for tok, ctx in self.static_tokens:
+            if hmac.compare_digest(provided, tok):
+                matched_ctx = ctx
+        for tok_sha, ctx in self.sha256_tokens:
+            if hmac.compare_digest(prov_sha, tok_sha):
+                matched_ctx = ctx
+        if matched_ctx is not None:
+            return True, matched_ctx, None
+
+        # 4. HMAC-signed v1 tenant tokens
+        hmac_ctx = self.verify_hmac_token(provided)
+        if hmac_ctx is not None:
+            return True, hmac_ctx, None
+
+        return False, None, "invalid API bearer token"
 
 
 def _a2a_cors_headers(origin: str | None, allowed_origins: set[str] | None = None) -> dict[str, str]:
@@ -6330,6 +8239,12 @@ def make_handler(
     bind_host: str = "127.0.0.1",
     allowed_origins: set[str] | None = None,
     no_auth: bool = False,
+    tenant_acl: TenantAclRegistry | dict[str, Any] | str | Path | None = None,
+    tenant_acl_file: str | Path | None = None,
+    tenant_hmac_secret: str | None = None,
+    trust_tenant_header: bool = False,
+    lora_dir: str | Path | None = None,
+    lora_registry: str | Path | None = None,
 ):
     plane = control_plane if control_plane is not None else AwzealControlPlane(engine)
     explicit_tok = (api_token or "").strip() or os.environ.get("AWZEAL_API_TOKEN", "").strip()
@@ -6337,10 +8252,23 @@ def make_handler(
         resolved_token = None
     else:
         resolved_token = _resolve_api_token(bind_host=bind_host, explicit_token=api_token)
+    acl_reg = TenantAclRegistry.from_config(
+        tenant_acl=tenant_acl,
+        acl_file=tenant_acl_file,
+        hmac_secret=tenant_hmac_secret,
+        trust_tenant_header=trust_tenant_header,
+        lora_dir=lora_dir,
+        lora_registry=lora_registry,
+    )
+    if acl_reg.lora_dir is not None and hasattr(engine, "configure_lora_cache"):
+        engine.configure_lora_cache(lora_dir=acl_reg.lora_dir)
+    if acl_reg.adapter_entries() and hasattr(engine, "register_lora_entries"):
+        engine.register_lora_entries(acl_reg.adapter_entries())
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30.0
         _required_api_token = resolved_token
+        _tenant_acl_registry = acl_reg
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
@@ -6351,12 +8279,30 @@ def make_handler(
             env_tok = os.environ.get("AWZEAL_API_TOKEN", "").strip()
             return env_tok or None
 
-        def _require_auth(self, path_only: str) -> bool:
+        def _authenticate_request(self, path_only: str) -> tuple[bool, TenantAuthContext | None]:
+            self._auth_ctx: TenantAuthContext | None = None
             if path_only == "/health":
-                return True
+                return True, None
+            if self._tenant_acl_registry.enabled:
+                ok, ctx, err_msg = self._tenant_acl_registry.authenticate(self.headers, self._active_api_token())
+                if not ok:
+                    if err_msg and err_msg.startswith("invalid X-Tenant-Id"):
+                        self._send_json(
+                            400,
+                            {"error": {"message": err_msg, "type": "invalid_request_error"}},
+                        )
+                        return False, None
+                    self._send_json(
+                        401,
+                        {"error": {"message": err_msg or "unauthorized", "type": "authentication_error"}},
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return False, None
+                self._auth_ctx = ctx
+                return True, ctx
             expected = self._active_api_token()
             if not expected:
-                return True
+                return True, None
             auth = self.headers.get("Authorization", "")
             if len(auth) < 8 or auth[:7].lower() != "bearer ":
                 self._send_json(
@@ -6364,7 +8310,7 @@ def make_handler(
                     {"error": {"message": "missing or malformed Authorization Bearer token", "type": "authentication_error"}},
                     extra_headers={"WWW-Authenticate": "Bearer"},
                 )
-                return False
+                return False, None
             provided = auth[7:].strip()
             if not provided or not hmac.compare_digest(provided, expected):
                 self._send_json(
@@ -6372,7 +8318,145 @@ def make_handler(
                     {"error": {"message": "invalid API bearer token", "type": "authentication_error"}},
                     extra_headers={"WWW-Authenticate": "Bearer"},
                 )
-                return False
+                return False, None
+            return True, None
+
+        def _require_auth(self, path_only: str) -> bool:
+            ok, _ctx = self._authenticate_request(path_only)
+            return ok
+
+        def _send_forbidden(self, msg: str) -> bool:
+            self._send_json(403, {"error": {"message": msg, "type": "forbidden"}})
+            return False
+
+        def _require_admin_in_multitenant(self, action: str) -> bool:
+            ctx = getattr(self, "_auth_ctx", None)
+            if ctx is not None and not ctx.is_admin:
+                return self._send_forbidden(
+                    f"forbidden: tenant {ctx.tenant_id!r} requires admin role for {action}"
+                )
+            return True
+
+        def _authorize_lora_request(self, req: dict[str, Any]) -> bool:
+            ctx = getattr(self, "_auth_ctx", None)
+            if ctx is None:
+                return True
+
+            req_lora_id = req.get("lora_id")
+            req_lora = req.get("lora")
+            req_model = str(req.get("model") or engine.alias).strip()
+
+            if req_lora_id is not None:
+                if isinstance(req_lora_id, bool):
+                    return self._send_forbidden(f"forbidden: tenant {ctx.tenant_id!r} supplied invalid lora_id")
+                if isinstance(req_lora_id, int) or (isinstance(req_lora_id, str) and req_lora_id.strip().isdigit()):
+                    if not ctx.is_admin:
+                        return self._send_forbidden(
+                            f"forbidden: tenant {ctx.tenant_id!r} cannot address raw LoRA slot index {req_lora_id!r}"
+                        )
+                lid_s = str(req_lora_id).strip()
+                if not lid_s or not ctx.allows_lora(lid_s):
+                    return self._send_forbidden(
+                        f"forbidden: tenant {ctx.tenant_id!r} is not authorized for lora {lid_s!r}"
+                    )
+
+            if req_lora is not None:
+                if req_lora == []:
+                    if not ctx.allow_base and not ctx.is_admin:
+                        return self._send_forbidden(
+                            f"forbidden: tenant {ctx.tenant_id!r} is not authorized for base model"
+                        )
+                elif (
+                    isinstance(req_lora, str) and req_lora.strip().lower() in ("auto", "molora")
+                ) or (
+                    isinstance(req_lora, dict)
+                    and str(req_lora.get("mode") or "").strip().lower() in ("auto", "molora")
+                ):
+                    if not ctx.is_admin and not ctx.allows_lora("auto") and not ctx.allows_lora("molora"):
+                        return self._send_forbidden(
+                            f"forbidden: tenant {ctx.tenant_id!r} is not authorized for MoLoRA auto routing"
+                        )
+                else:
+                    items = req_lora if isinstance(req_lora, list) else [req_lora]
+                    effective_scales: dict[str, float] = {}
+                    for item in items:
+                        if isinstance(item, dict):
+                            if item.get("path") is not None and not ctx.is_admin:
+                                return self._send_forbidden(
+                                    f"forbidden: tenant {ctx.tenant_id!r} cannot specify raw filesystem path"
+                                )
+                            target = item.get("lora_id")
+                            if target is None:
+                                target = item.get("id")
+                            if target is None:
+                                target = item.get("name") or item.get("alias") or item.get("path")
+                        else:
+                            target = item
+                        if isinstance(target, bool) or target is None:
+                            return self._send_forbidden(
+                                f"forbidden: tenant {ctx.tenant_id!r} supplied invalid lora target"
+                            )
+                        if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
+                            if not ctx.is_admin:
+                                return self._send_forbidden(
+                                    f"forbidden: tenant {ctx.tenant_id!r} cannot address raw LoRA slot index {target!r}"
+                                )
+                            t_key = f"__slot__:{int(target)}"
+                        else:
+                            t_str = str(target).strip()
+                            if not t_str or not ctx.allows_lora(t_str):
+                                return self._send_forbidden(
+                                    f"forbidden: tenant {ctx.tenant_id!r} is not authorized for lora {t_str!r}"
+                                )
+                            t_key = t_str
+                        if isinstance(item, dict):
+                            raw_sc = item.get("scale", 1.0)
+                            if isinstance(raw_sc, bool):
+                                return self._send_forbidden(
+                                    f"forbidden: tenant {ctx.tenant_id!r} supplied invalid lora scale"
+                                )
+                            try:
+                                sc_val = float(raw_sc)
+                            except (TypeError, ValueError):
+                                sc_val = None
+                            if sc_val is not None and math.isfinite(sc_val):
+                                sc_r = round(sc_val, 6)
+                                effective_scales[t_key] = 0.0 if sc_r == 0.0 else sc_r
+                            else:
+                                effective_scales[t_key] = 0.0
+                        else:
+                            effective_scales[t_key] = 1.0
+                    has_nonzero_scale = any(v != 0.0 for v in effective_scales.values())
+                    if not ctx.allow_base and not ctx.is_admin and not has_nonzero_scale:
+                        return self._send_forbidden(
+                            f"forbidden: tenant {ctx.tenant_id!r} is not authorized for base model"
+                        )
+
+            base_aliases = {
+                str(getattr(engine, "alias", "") or "").strip().lower(),
+                *(str(a).strip().lower() for a in (getattr(engine, "extra_aliases", None) or ())),
+                *(str(a).strip().lower() for a in (getattr(engine, "compat_aliases", None) or ())),
+            }
+            rm_low = req_model.lower()
+            if rm_low in base_aliases:
+                if req_lora_id is None and req_lora is None and not ctx.allow_base and not ctx.is_admin:
+                    return self._send_forbidden(
+                        f"forbidden: tenant {ctx.tenant_id!r} is not authorized for base model"
+                    )
+            else:
+                molora = getattr(engine, "_molora_router", None)
+                is_molora_alias = (
+                    molora is not None and rm_low == str(molora.get("alias") or "").strip().lower()
+                ) or rm_low == "molora"
+                if is_molora_alias:
+                    if not ctx.is_admin and not ctx.allows_lora(req_model):
+                        return self._send_forbidden(
+                            f"forbidden: tenant {ctx.tenant_id!r} is not authorized for model {req_model!r}"
+                        )
+                elif not ctx.allows_lora(req_model):
+                    return self._send_forbidden(
+                        f"forbidden: tenant {ctx.tenant_id!r} is not authorized for lora {req_model!r}"
+                    )
             return True
 
         def _cors_headers(self) -> dict[str, str]:
@@ -6509,6 +8593,12 @@ def make_handler(
                     },
                 )
             elif path_only in ("/v1/audio/duplex", "/v1/omni/duplex", "/v1/nitrous/duplex"):
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if auth_ctx is not None and not auth_ctx.is_admin and not auth_ctx.allow_base:
+                    self._send_forbidden(
+                        f"forbidden: tenant {auth_ctx.tenant_id!r} is not authorized for base model"
+                    )
+                    return
                 from awzeal_duplex import DuplexSession, WebSocketHandshakeError, ws_handshake
 
                 is_nitrous_route = (path_only == "/v1/nitrous/duplex")
@@ -6826,11 +8916,17 @@ def make_handler(
                     "features": feats,
                 })
             elif path_only == "/v1/edits":
+                if not self._require_admin_in_multitenant("/v1/edits"):
+                    return
                 recs = engine._edit_bank.list_public()
                 self._send_json(200, {"object": "list", "total_edits": len(recs), "data": recs})
             elif path_only == "/v1/world/status":
+                if not self._require_admin_in_multitenant("/v1/world/status"):
+                    return
                 self._send_json(200, engine._world_model.status())
             elif path_only == "/slots":
+                if not self._require_admin_in_multitenant("/slots"):
+                    return
                 kv_meta = _engine_kv_metadata(engine)
                 st_sz = 0
                 if engine._cuda_lib and hasattr(engine._cuda_lib, "awzeal_cuda_state_size"):
@@ -6859,7 +8955,11 @@ def make_handler(
                 _aud = plane.audio_status()
                 _audio_ready = bool(_aud["ready"])
                 kv_meta = _engine_kv_metadata(engine)
-                all_ids = [engine.alias] + [a for a in engine.extra_aliases if a and a != engine.alias]
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if auth_ctx is not None and not auth_ctx.is_admin and not auth_ctx.allow_base:
+                    all_ids: list[str] = []
+                else:
+                    all_ids = [engine.alias] + [a for a in engine.extra_aliases if a and a != engine.alias]
                 model_rows = [
                     {
                         "id": mid,
@@ -6891,9 +8991,37 @@ def make_handler(
                     for mid in all_ids
                 ]
                 if hasattr(engine, "list_lora_adapters"):
-                    for lad in engine.list_lora_adapters():
-                        lalias = str(lad.get("alias") or "").strip()
-                        if lalias and lalias not in all_ids:
+                    try:
+                        _lad_params = inspect.signature(engine.list_lora_adapters).parameters
+                    except (TypeError, ValueError):
+                        _lad_params = {}
+                    if "auth_ctx" in _lad_params:
+                        lads = engine.list_lora_adapters(
+                            auth_ctx=auth_ctx,
+                            include_unloaded=(auth_ctx is not None),
+                        )
+                    else:
+                        lads = engine.list_lora_adapters()
+                    for lad in lads:
+                        lalias = str(lad.get("alias") or lad.get("lora_id") or "").strip()
+                        if auth_ctx is not None and not auth_ctx.is_admin and not auth_ctx.allows_lora(lalias):
+                            continue
+                        if lalias and lalias not in {r["id"] for r in model_rows}:
+                            lad_meta: dict[str, Any] = {
+                                "base_model": engine.alias,
+                                "n_ctx": engine.ctx,
+                                "n_ctx_train": kv_meta["n_ctx_train"],
+                                "kv_quant": kv_meta["kv_quant"],
+                                "aitherkvcache": kv_meta["aitherkvcache"],
+                                "lora_adapter_id": lad.get("id"),
+                                "lora_rank": lad.get("rank", 0),
+                                "lora_alpha": lad.get("alpha", 0.0),
+                                "lora_vram_bytes": lad.get("vram_bytes", 0),
+                                "loaded": bool(lad.get("loaded", True)),
+                                "gguf": Path(engine.model_path).name,
+                            }
+                            if "path" in lad and (auth_ctx is None or auth_ctx.is_admin):
+                                lad_meta["lora_gguf"] = Path(str(lad["path"])).name
                             model_rows.append({
                                 "id": lalias,
                                 "object": "model",
@@ -6907,24 +9035,16 @@ def make_handler(
                                     "lora": True,
                                     "aitherkvcache": bool(kv_meta["aitherkvcache"]["enabled"]),
                                 },
-                                "meta": {
-                                    "base_model": engine.alias,
-                                    "n_ctx": engine.ctx,
-                                    "n_ctx_train": kv_meta["n_ctx_train"],
-                                    "kv_quant": kv_meta["kv_quant"],
-                                    "aitherkvcache": kv_meta["aitherkvcache"],
-                                    "lora_adapter_id": lad["id"],
-                                    "lora_rank": lad["rank"],
-                                    "lora_alpha": lad["alpha"],
-                                    "lora_vram_bytes": lad.get("vram_bytes", 0),
-                                    "gguf": Path(engine.model_path).name,
-                                    "lora_gguf": Path(str(lad["path"])).name,
-                                },
+                                "meta": lad_meta,
                             })
                 _molora = getattr(engine, "_molora_router", None)
                 if _molora is not None:
                     malias = str(_molora.get("alias") or "").strip()
-                    if malias and malias not in {r["id"] for r in model_rows}:
+                    if (
+                        malias
+                        and malias not in {r["id"] for r in model_rows}
+                        and (auth_ctx is None or auth_ctx.is_admin or auth_ctx.allows_lora(malias))
+                    ):
                         model_rows.append({
                             "id": malias,
                             "object": "model",
@@ -7081,14 +9201,44 @@ def make_handler(
                     })
                 self._send_json(200, {"object": "list", "data": model_rows})
             elif path_only == "/lora-adapters":
-                adapters = engine.list_lora_adapters() if hasattr(engine, "list_lora_adapters") else []
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if hasattr(engine, "list_lora_adapters"):
+                    try:
+                        _lad_params = inspect.signature(engine.list_lora_adapters).parameters
+                    except (TypeError, ValueError):
+                        _lad_params = {}
+                    if "auth_ctx" in _lad_params:
+                        adapters = engine.list_lora_adapters(
+                            auth_ctx=auth_ctx,
+                            include_unloaded=(auth_ctx is not None),
+                        )
+                    else:
+                        adapters = engine.list_lora_adapters()
+                        if auth_ctx is not None and not auth_ctx.is_admin:
+                            adapters = [
+                                {k: v for k, v in dict(a).items() if k != "path"}
+                                for a in adapters
+                                if auth_ctx.allows_lora(str(a.get("lora_id") or a.get("alias") or a.get("name") or ""))
+                            ]
+                else:
+                    adapters = []
                 self._send_json(200, adapters)
+            elif path_only in ("/v1/lora/stats", "/v1/lora/cache"):
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if hasattr(engine, "lora_cache_stats"):
+                    self._send_json(200, engine.lora_cache_stats(auth_ctx=auth_ctx))
+                else:
+                    self._send_json(501, {"error": {"message": "LoRA cache stats unsupported by stub engine", "type": "not_implemented"}})
             elif path_only == "/molora-router":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 reset_flag = str((qs.get("reset") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                if reset_flag and not self._require_admin_in_multitenant("/molora-router?reset=1"):
+                    return
                 st = engine.molora_router_status(reset_stats=reset_flag) if hasattr(engine, "molora_router_status") else {"loaded": False}
                 self._send_json(200, st)
             elif self.path.split("?", 1)[0] == "/v1/audio/music/loras":
+                if not self._require_admin_in_multitenant("/v1/audio/music/loras"):
+                    return
                 acestep_eng = getattr(engine, "_acestep_engine", None)
                 if acestep_eng is None:
                     self._send_json(503, {"error": {"message": "ACE-Step music engine not configured (start awzeal with --acestep-plan)", "type": "service_unavailable"}})
@@ -7105,6 +9255,8 @@ def make_handler(
                     "data": loras,
                 })
             elif self.path.split("?", 1)[0] == "/v1/images/loras":
+                if not self._require_admin_in_multitenant("/v1/images/loras"):
+                    return
                 sana_eng = getattr(engine, "_sana_engine", None)
                 if sana_eng is None:
                     self._send_json(503, {"error": {"message": "SANA image engine not configured (start awzeal with --sana-plan)", "type": "service_unavailable"}})
@@ -7149,17 +9301,64 @@ def make_handler(
             path_only = self.path.split("?", 1)[0]
             if not self._require_auth(path_only):
                 return
-            if self.path == "/v1/edits" or self.path == "/v1/edits/":
+            if path_only in ("/v1/edits", "/v1/edits/"):
+                if not self._require_admin_in_multitenant("/v1/edits"):
+                    return
                 n = engine._edit_bank.delete(None)
                 self._send_json(200, {"deleted": n, "total_edits": engine._edit_bank.count()})
                 return
-            if self.path.startswith("/v1/edits/"):
-                eid = self.path.split("?", 1)[0].split("/v1/edits/", 1)[1].strip()
+            if path_only.startswith("/v1/edits/"):
+                if not self._require_admin_in_multitenant("/v1/edits"):
+                    return
+                eid = path_only.split("/v1/edits/", 1)[1].strip()
                 n = engine._edit_bank.delete(eid)
                 if n == 0:
                     self._send_json(404, {"error": f"edit {eid!r} not found"})
                     return
                 self._send_json(200, {"deleted": n, "id": eid, "total_edits": engine._edit_bank.count()})
+                return
+            if path_only.startswith("/lora-adapters/"):
+                raw_lid = urllib.parse.unquote(path_only.split("/lora-adapters/", 1)[1]).strip()
+                if not raw_lid:
+                    self._send_json(400, {"error": {"message": "lora_id is required", "type": "invalid_request_error"}})
+                    return
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if auth_ctx is not None:
+                    if _is_unsafe_lora_identifier(raw_lid):
+                        self._send_forbidden(f"forbidden: invalid lora_id {raw_lid!r}")
+                        return
+                    if not auth_ctx.is_admin:
+                        if raw_lid.isdigit() or not auth_ctx.allows_lora(raw_lid):
+                            self._send_forbidden(
+                                f"forbidden: tenant {auth_ctx.tenant_id!r} is not authorized to delete lora {raw_lid!r}"
+                            )
+                            return
+                if not hasattr(engine, "unload_lora"):
+                    self._send_json(501, {"error": {"message": "LoRA unload unsupported by engine", "type": "not_implemented"}})
+                    return
+                caller_tenant = (
+                    auth_ctx.tenant_id if (auth_ctx is not None and not auth_ctx.is_admin) else None
+                )
+                try:
+                    try:
+                        _ul_params = inspect.signature(engine.unload_lora).parameters
+                    except (TypeError, ValueError):
+                        _ul_params = {}
+                    if "tenant_id" in _ul_params:
+                        res = engine.unload_lora(raw_lid, tenant_id=caller_tenant)
+                    else:
+                        res = engine.unload_lora(raw_lid)
+                    self._send_json(200, res)
+                except PermissionError as exc:
+                    self._send_forbidden(f"forbidden: {exc}")
+                except LoraAdapterNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except LoraInUseError as exc:
+                    self._send_json(409, {"error": {"message": str(exc), "type": "conflict"}})
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -7432,6 +9631,12 @@ def make_handler(
                 return
 
             if path_only == "/lora-adapters":
+                auth_ctx = getattr(self, "_auth_ctx", None)
+                if auth_ctx is not None and not auth_ctx.is_admin:
+                    self._send_forbidden(
+                        f"forbidden: tenant {auth_ctx.tenant_id!r} requires admin role to modify default lora scales"
+                    )
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 if length > (1 * 1024 * 1024):
                     self._send_json(413, {"error": {"message": "lora request body too large", "type": "invalid_request_error"}})
@@ -7447,7 +9652,134 @@ def make_handler(
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
 
+            if path_only in ("/v1/lora/load", "/lora-adapters/mount"):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > (1 * 1024 * 1024):
+                    self._send_json(413, {"error": {"message": "lora request body too large", "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    lid_raw = req.get("lora_id")
+                    if lid_raw is None:
+                        lid_raw = req.get("alias") or req.get("name") or req.get("id")
+                    lora_id = str(lid_raw or "").strip()
+                    if not lora_id:
+                        raise ValueError("lora_id is required")
+                    raw_path = req.get("path")
+                    req_tenant = req.get("tenant_id")
+                    auth_ctx = getattr(self, "_auth_ctx", None)
+                    resolved_path: Path | None = None
+                    if auth_ctx is not None:
+                        if _is_unsafe_lora_identifier(lora_id):
+                            self._send_forbidden(f"forbidden: invalid lora_id {lora_id!r}")
+                            return
+                        if not auth_ctx.is_admin:
+                            if req_tenant is not None and str(req_tenant).strip() != auth_ctx.tenant_id:
+                                self._send_forbidden(
+                                    f"forbidden: tenant {auth_ctx.tenant_id!r} cannot act on tenant {req_tenant!r}"
+                                )
+                                return
+                            if not auth_ctx.allows_lora(lora_id):
+                                self._send_forbidden(
+                                    f"forbidden: tenant {auth_ctx.tenant_id!r} is not authorized for lora {lora_id!r}"
+                                )
+                                return
+                            if raw_path is not None:
+                                if not _is_safe_tenant_path_segment(auth_ctx.tenant_id):
+                                    self._send_forbidden(
+                                        f"forbidden: invalid tenant_id {auth_ctx.tenant_id!r} for filesystem path"
+                                    )
+                                    return
+                                base_dir = getattr(engine, "_lora_dir", None) or self._tenant_acl_registry.lora_dir
+                                if base_dir is None:
+                                    self._send_forbidden(
+                                        f"forbidden: tenant {auth_ctx.tenant_id!r} cannot specify raw filesystem path"
+                                    )
+                                    return
+                                tenant_root = _resolve_confined_path(auth_ctx.tenant_id, Path(base_dir))
+                                p_in = Path(str(raw_path))
+                                if p_in.is_absolute():
+                                    resolved_path = _resolve_confined_path(str(raw_path), tenant_root)
+                                else:
+                                    cand = _resolve_confined_path(str(raw_path), Path(base_dir))
+                                    resolved_path = _resolve_confined_path(str(cand), tenant_root)
+                        else:
+                            if raw_path is not None:
+                                base_dir = getattr(engine, "_lora_dir", None) or self._tenant_acl_registry.lora_dir
+                                p_in = Path(str(raw_path))
+                                resolved_path = (
+                                    _resolve_confined_path(str(raw_path), base_dir)
+                                    if (base_dir is not None and not p_in.is_absolute())
+                                    else p_in
+                                )
+                    elif raw_path is not None:
+                        base_dir = getattr(engine, "_lora_dir", None) or self._tenant_acl_registry.lora_dir
+                        p_in = Path(str(raw_path))
+                        resolved_path = (
+                            _resolve_confined_path(str(raw_path), base_dir)
+                            if (base_dir is not None and not p_in.is_absolute())
+                            else p_in
+                        )
+                    if not hasattr(engine, "load_or_swap_lora"):
+                        self._send_json(501, {"error": {"message": "LoRA dynamic loading unsupported by engine", "type": "not_implemented"}})
+                        return
+                    is_non_admin = bool(auth_ctx is not None and not auth_ctx.is_admin)
+                    eff_tenant = (
+                        auth_ctx.tenant_id
+                        if is_non_admin
+                        else (str(req_tenant).strip() if req_tenant is not None else None)
+                    )
+                    try:
+                        _los_params = inspect.signature(engine.load_or_swap_lora).parameters
+                    except (TypeError, ValueError):
+                        _los_params = {}
+                    los_kwargs: dict[str, Any] = {
+                        "path": resolved_path,
+                        "tenant_id": eff_tenant,
+                    }
+                    if "allow_path_override" in _los_params:
+                        los_kwargs["allow_path_override"] = not is_non_admin
+                    aid, entry, evicted = engine.load_or_swap_lora(
+                        lora_id,
+                        **los_kwargs,
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "slot_id": aid,
+                            "lora_id": entry["lora_id"],
+                            "vram_bytes": entry["vram_bytes"],
+                            "rank": entry["rank"],
+                            "alpha": entry["alpha"],
+                            "evicted": evicted,
+                            "cache": engine.lora_cache_stats(auth_ctx=auth_ctx),
+                        },
+                    )
+                except PermissionError as exc:
+                    self._send_forbidden(f"forbidden: {exc}")
+                except LoraInUseError as exc:
+                    self._send_json(409, {"error": {"message": str(exc), "type": "conflict"}})
+                except LoraAdapterNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                except LoraSlotsBusyError as exc:
+                    self._send_json(
+                        503,
+                        {"error": {"message": str(exc), "type": "server_overloaded"}},
+                        extra_headers={"Retry-After": "1"},
+                    )
+                except (LoraVramBudgetExceededError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+
             if path_only == "/v1/images/loras/apply":
+                if not self._require_admin_in_multitenant("/v1/images/loras/apply"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 if length > (1 * 1024 * 1024):
                     self._send_json(413, {"error": {"message": "lora request body too large", "type": "invalid_request_error"}})
@@ -7550,6 +9882,8 @@ def make_handler(
                 return
 
             if path_only == "/v1/audio/music/loras/apply":
+                if not self._require_admin_in_multitenant("/v1/audio/music/loras/apply"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 if length > (1 * 1024 * 1024):
                     self._send_json(413, {"error": {"message": "music lora request body too large", "type": "invalid_request_error"}})
@@ -8030,7 +10364,25 @@ def make_handler(
                     if req.get("expected_pubkey_hex") is not None:
                         self._send_json(403, {"error": {"message": "caller-supplied expected_pubkey_hex is forbidden", "type": "forbidden"}})
                         return
-                    tenant_id = str(req.get("tenant_id") or "").strip()
+                    auth_ctx = getattr(self, "_auth_ctx", None)
+                    req_tenant = str(req.get("tenant_id") or "").strip()
+                    if auth_ctx is not None:
+                        if not auth_ctx.is_admin:
+                            if req_tenant and req_tenant != auth_ctx.tenant_id:
+                                self._send_forbidden(
+                                    f"forbidden: tenant {auth_ctx.tenant_id!r} cannot resolve ontology for tenant {req_tenant!r}"
+                                )
+                                return
+                            if req.get("slab_path") is not None:
+                                self._send_forbidden(
+                                    f"forbidden: tenant {auth_ctx.tenant_id!r} cannot override slab_path"
+                                )
+                                return
+                            tenant_id = auth_ctx.tenant_id
+                        else:
+                            tenant_id = req_tenant or auth_ctx.tenant_id
+                    else:
+                        tenant_id = req_tenant
                     if not tenant_id:
                         self._send_json(400, {"error": {"message": "tenant_id is required", "type": "invalid_request_error"}})
                         return
@@ -8080,6 +10432,8 @@ def make_handler(
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
             if self.path == "/v1/world/load":
+                if not self._require_admin_in_multitenant("/v1/world/load"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -8119,6 +10473,8 @@ def make_handler(
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
             if self.path == "/v1/world/observe":
+                if not self._require_admin_in_multitenant("/v1/world/observe"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -8132,6 +10488,8 @@ def make_handler(
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
             if self.path == "/v1/world/predict":
+                if not self._require_admin_in_multitenant("/v1/world/predict"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -8150,6 +10508,8 @@ def make_handler(
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
             if self.path == "/v1/world/rollout":
+                if not self._require_admin_in_multitenant("/v1/world/rollout"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -8165,7 +10525,9 @@ def make_handler(
                 except Exception as exc:
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
-            if self.path == "/v1/edits":
+            if path_only == "/v1/edits":
+                if not self._require_admin_in_multitenant("/v1/edits"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -8185,8 +10547,10 @@ def make_handler(
                 except Exception as exc:
                     self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
                 return
-            if self.path.startswith("/slots/"):
-                slot_part = self.path.split("?", 1)[0].split("/slots/", 1)[1]
+            if path_only.startswith("/slots/"):
+                if not self._require_admin_in_multitenant("/slots"):
+                    return
+                slot_part = path_only.split("/slots/", 1)[1]
                 if not _SLOT_ID_RE.fullmatch(slot_part):
                     self._send_json(400, {"error": f"invalid slot id: {slot_part}"})
                     return
@@ -8317,13 +10681,17 @@ def make_handler(
                         return
                 self._send_json(400, {"error": "specify ?action=save or ?action=restore"})
                 return
-            if self.path == "/v1/mux/seed":
+            if path_only == "/v1/mux/seed":
+                if not self._require_admin_in_multitenant("/v1/mux/seed"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
                 out = engine.mux_seed(int(req.get("slot", 0)), list(req.get("segments") or []))
                 self._send_json(200, out)
                 return
-            if self.path == "/v1/mux/fork_slice":
+            if path_only == "/v1/mux/fork_slice":
+                if not self._require_admin_in_multitenant("/v1/mux/fork_slice"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
                 out = engine.mux_fork_slice_run(
@@ -8334,7 +10702,9 @@ def make_handler(
                 )
                 self._send_json(200, out)
                 return
-            if self.path == "/v1/mux/join":
+            if path_only == "/v1/mux/join":
+                if not self._require_admin_in_multitenant("/v1/mux/join"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
                 out = engine.mux_join(
@@ -8344,7 +10714,9 @@ def make_handler(
                 )
                 self._send_json(200, out)
                 return
-            if self.path == "/v1/draft_step":
+            if path_only == "/v1/draft_step":
+                if not self._require_admin_in_multitenant("/v1/draft_step"):
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 req = json.loads(raw.decode("utf-8")) if raw else {}
@@ -8356,9 +10728,10 @@ def make_handler(
                 )
                 self._send_json(200, {"draft_ids": d_ids})
                 return
-            if self.path != "/v1/chat/completions":
+            if path_only not in ("/v1/chat/completions", "/v1/completions"):
                 self._send_json(404, {"error": "not found"})
                 return
+            is_raw_completion = (path_only == "/v1/completions")
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
@@ -8369,10 +10742,21 @@ def make_handler(
             if not isinstance(req, dict):
                 self._send_json(400, {"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}})
                 return
-            messages = req.get("messages") or []
-            if not isinstance(messages, list) or not messages:
-                self._send_json(400, {"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}})
-                return
+            raw_prompt = ""
+            if is_raw_completion:
+                rp = req.get("prompt")
+                if isinstance(rp, list) and len(rp) == 1 and isinstance(rp[0], str):
+                    rp = rp[0]
+                if not isinstance(rp, str) or not rp:
+                    self._send_json(400, {"error": {"message": "prompt must be a non-empty string", "type": "invalid_request_error"}})
+                    return
+                raw_prompt = rp
+                messages = [{"role": "user", "content": raw_prompt}]
+            else:
+                messages = req.get("messages") or []
+                if not isinstance(messages, list) or not messages:
+                    self._send_json(400, {"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}})
+                    return
             raw_max_tokens = req.get("max_tokens")
             if raw_max_tokens is None:
                 raw_max_tokens = req.get("max_completion_tokens")
@@ -8380,31 +10764,39 @@ def make_handler(
             stream = bool(req.get("stream", False))
             stream_options = req.get("stream_options") or {}
             include_usage = bool(isinstance(stream_options, dict) and stream_options.get("include_usage", False))
-            ctk = req.get("chat_template_kwargs") or {}
-            if not isinstance(ctk, dict):
-                ctk = {}
-            raw_rb = req.get("reasoning_budget")
-            if raw_rb is None:
-                raw_rb = req.get("max_thinking_tokens")
-            if raw_rb is None:
-                raw_rb = ctk.get("reasoning_budget")
-            if raw_rb is None:
-                raw_rb = ctk.get("max_thinking_tokens")
-            reasoning_budget = max(0, int(raw_rb)) if raw_rb is not None else 0
-            raw_re = req.get("reasoning_effort") or ctk.get("reasoning_effort")
-            reasoning_effort = str(raw_re).strip().lower() if raw_re else None
-
-            if "enable_thinking" in req:
-                think = bool(req["enable_thinking"])
-            elif "enable_thinking" in ctk:
-                think = bool(ctk["enable_thinking"])
-            elif raw_rb is not None:
-                think = reasoning_budget > 0
-            else:
+            if is_raw_completion:
                 think = False
-            raw_tools = req.get("tools") or None
-            tool_choice = req.get("tool_choice")
-            active_tools, _ = _resolve_tool_choice(raw_tools, tool_choice)
+                reasoning_budget = 0
+                reasoning_effort = None
+                raw_tools = None
+                tool_choice = None
+                active_tools = []
+            else:
+                ctk = req.get("chat_template_kwargs") or {}
+                if not isinstance(ctk, dict):
+                    ctk = {}
+                raw_rb = req.get("reasoning_budget")
+                if raw_rb is None:
+                    raw_rb = req.get("max_thinking_tokens")
+                if raw_rb is None:
+                    raw_rb = ctk.get("reasoning_budget")
+                if raw_rb is None:
+                    raw_rb = ctk.get("max_thinking_tokens")
+                reasoning_budget = max(0, int(raw_rb)) if raw_rb is not None else 0
+                raw_re = req.get("reasoning_effort") or ctk.get("reasoning_effort")
+                reasoning_effort = str(raw_re).strip().lower() if raw_re else None
+
+                if "enable_thinking" in req:
+                    think = bool(req["enable_thinking"])
+                elif "enable_thinking" in ctk:
+                    think = bool(ctk["enable_thinking"])
+                elif raw_rb is not None:
+                    think = reasoning_budget > 0
+                else:
+                    think = False
+                raw_tools = req.get("tools") or None
+                tool_choice = req.get("tool_choice")
+                active_tools, _ = _resolve_tool_choice(raw_tools, tool_choice)
             temperature = float(req.get("temperature") or 0.0)
             top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
             top_k = max(0, int(req.get("top_k") if req.get("top_k") is not None else 0))
@@ -8414,14 +10806,48 @@ def make_handler(
             raw_stop = req.get("stop")
             stop = [raw_stop] if isinstance(raw_stop, str) else (list(raw_stop) if isinstance(raw_stop, list) else None)
             seed = req.get("seed")
-            req_id = f"chatcmpl-awzeal-{uuid.uuid4().hex[:10]}"
+            req_id = f"{'cmpl' if is_raw_completion else 'chatcmpl'}-awzeal-{uuid.uuid4().hex[:10]}"
             created = int(time.time())
             req_model = str(req.get("model") or engine.alias)
             req_lora = req.get("lora")
-            lora_key: tuple[tuple[int, float], ...] = ()
-            if hasattr(engine, "resolve_request_lora"):
+            req_lora_id = req.get("lora_id")
+            auth_ctx = getattr(self, "_auth_ctx", None)
+            is_multitenant = auth_ctx is not None
+            caller_tenant = (
+                auth_ctx.tenant_id if (auth_ctx is not None and not auth_ctx.is_admin) else None
+            )
+            if not self._authorize_lora_request(req):
+                return
+            if hasattr(engine, "validate_lora_request"):
                 try:
-                    lora_key = engine.resolve_request_lora(req_model, req_lora)
+                    try:
+                        _vlr_params = inspect.signature(engine.validate_lora_request).parameters
+                    except (TypeError, ValueError):
+                        _vlr_params = {}
+                    vlr_kwargs: dict[str, Any] = {
+                        "ignore_defaults": is_multitenant,
+                        "require_known_model": is_multitenant,
+                    }
+                    if "tenant_id" in _vlr_params:
+                        vlr_kwargs["tenant_id"] = caller_tenant
+                    engine.validate_lora_request(
+                        req_model,
+                        req_lora,
+                        req_lora_id,
+                        **vlr_kwargs,
+                    )
+                except PermissionError as exc:
+                    self._send_forbidden(f"forbidden: {exc}")
+                    return
+                except LoraAdapterNotFoundError as exc:
+                    self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
+            elif hasattr(engine, "resolve_request_lora"):
+                try:
+                    engine.resolve_request_lora(req_model, req_lora)
                 except ValueError as exc:
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                     return
@@ -8477,7 +10903,15 @@ def make_handler(
             pretok_ids: list[int] | None = None
             pretok_gen_start: int | None = None
             _eng_lib = getattr(engine, "lib", None)
-            if (
+            if is_raw_completion:
+                if hasattr(engine, "_tokenize_raw") and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize")):
+                    try:
+                        toks = engine._tokenize_raw(raw_prompt)
+                        if toks:
+                            pretok_ids = toks
+                    except Exception:
+                        pretok_ids = None
+            elif (
                 not _messages_have_images(messages)
                 and hasattr(engine, "_build_chat_token_ids_ex")
                 and (_eng_lib is None or hasattr(_eng_lib, "bz_tokenize"))
@@ -8638,7 +11072,84 @@ def make_handler(
                     plane.scheduler.update_slot_tokens(lease.slot_id, engine.slot_cached_tokens(lease.slot_id))
                 plane.scheduler.release(lease)
 
+            lora_key: tuple[tuple[int, float], ...] = ()
+            pin_token: Any = None
+
+            def _release_pin_once() -> None:
+                if (
+                    pin_token is not None
+                    and not getattr(pin_token, "handed_to_batch", False)
+                    and hasattr(pin_token, "release")
+                ):
+                    try:
+                        pin_token.release()
+                    except Exception:
+                        pass
             try:
+                if hasattr(engine, "acquire_and_pin_lora_request"):
+                    try:
+                        try:
+                            _aplr_params = inspect.signature(engine.acquire_and_pin_lora_request).parameters
+                        except (TypeError, ValueError):
+                            _aplr_params = {}
+                        aplr_kwargs: dict[str, Any] = {
+                            "ignore_defaults": is_multitenant,
+                            "require_known_model": is_multitenant,
+                        }
+                        if "tenant_id" in _aplr_params:
+                            aplr_kwargs["tenant_id"] = caller_tenant
+                        lora_key, pin_token = engine.acquire_and_pin_lora_request(
+                            req_model,
+                            req_lora,
+                            req_lora_id,
+                            **aplr_kwargs,
+                        )
+                    except LoraSlotsBusyError as exc:
+                        _release_lease_once()
+                        self._send_json(
+                            503,
+                            {"error": {"message": str(exc), "type": "server_overloaded"}},
+                            extra_headers={"Retry-After": "1"},
+                        )
+                        return
+                    except LoraInUseError as exc:
+                        _release_lease_once()
+                        self._send_json(409, {"error": {"message": str(exc), "type": "conflict"}})
+                        return
+                    except LoraAdapterNotFoundError as exc:
+                        _release_lease_once()
+                        self._send_json(404, {"error": {"message": str(exc), "type": "not_found"}})
+                        return
+                    except PermissionError as exc:
+                        _release_lease_once()
+                        self._send_forbidden(f"forbidden: {exc}")
+                        return
+                    except (LoraVramBudgetExceededError, ValueError) as exc:
+                        _release_lease_once()
+                        self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                        return
+                elif hasattr(engine, "resolve_request_lora"):
+                    try:
+                        lora_key = engine.resolve_request_lora(req_model, req_lora)
+                    except ValueError as exc:
+                        _release_lease_once()
+                        self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                        return
+
+                gen_kwargs: dict[str, Any] = {}
+                try:
+                    _g_params = inspect.signature(engine.generate_stream).parameters
+                    _g_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _g_params.values())
+                except (TypeError, ValueError):
+                    _g_params = {}
+                    _g_has_kw = False
+                if (_g_has_kw or "lora_key" in _g_params) and (
+                    hasattr(engine, "resolve_request_lora") or hasattr(engine, "acquire_and_pin_lora_request")
+                ):
+                    gen_kwargs["lora_key"] = lora_key
+                if _g_has_kw or "pin_token" in _g_params:
+                    gen_kwargs["pin_token"] = pin_token
+
                 gen = engine.generate_stream(
                     messages,
                     max_tokens=max_tokens,
@@ -8660,7 +11171,7 @@ def make_handler(
                     presence_penalty=presence_penalty,
                     reasoning_budget=reasoning_budget,
                     reasoning_effort=reasoning_effort,
-                    **({"lora_key": lora_key} if hasattr(engine, "resolve_request_lora") else {}),
+                    **gen_kwargs,
                 )
 
                 if stream:
@@ -8759,13 +11270,29 @@ def make_handler(
 
                     def _emit_delta(delta_obj: dict[str, Any]) -> None:
                         nonlocal last_sse_write
-                        ev = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": engine.alias,
-                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                        }
+                        if is_raw_completion:
+                            ev = {
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": engine.alias,
+                                "choices": [
+                                    {
+                                        "text": str(delta_obj.get("content") or ""),
+                                        "index": 0,
+                                        "logprobs": None,
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        else:
+                            ev = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": engine.alias,
+                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                            }
                         self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                         self.wfile.flush()
                         last_sse_write = time.monotonic()
@@ -8797,7 +11324,8 @@ def make_handler(
                     slot_timed_out = False
                     stream_runtime_error: str | None = None
                     try:
-                        _emit_delta({"role": "assistant"})
+                        if not is_raw_completion:
+                            _emit_delta({"role": "assistant"})
 
                         def _iter_items():
                             if first_item is not None:
@@ -8808,16 +11336,25 @@ def make_handler(
                             last_np = _np
                             last_ng = _ng
                             last_td = _td
-                            evts = parser.feed(chunk)
-                            if evts:
-                                _emit_parser_events(evts)
-                            elif time.monotonic() - last_sse_write >= 2.0:
-                                self.wfile.write(b": keepalive\n\n")
-                                self.wfile.flush()
-                                last_sse_write = time.monotonic()
+                            if is_raw_completion:
+                                if chunk:
+                                    stream_content_parts.append(chunk)
+                                    _emit_delta({"content": chunk})
+                                elif time.monotonic() - last_sse_write >= 2.0:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                    last_sse_write = time.monotonic()
+                            else:
+                                evts = parser.feed(chunk)
+                                if evts:
+                                    _emit_parser_events(evts)
+                                elif time.monotonic() - last_sse_write >= 2.0:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                    last_sse_write = time.monotonic()
                         if _client_disconnected():
                             disconnected = True
-                        else:
+                        elif not is_raw_completion:
                             _emit_parser_events(parser.finalize())
                     except TimeoutError:
                         if _client_disconnected():
@@ -8873,6 +11410,7 @@ def make_handler(
                                 reasoning="".join(stream_reasoning_parts),
                                 raw_turn_ids=eval_toks[pretok_gen_start:],
                             )
+                    _release_pin_once()
                     _release_lease_once()
                     plane.scheduler.record_prefix_reuse(cached_tokens)
                     plane.telemetry.perf.record(
@@ -8899,13 +11437,22 @@ def make_handler(
                     if disconnected:
                         return
 
-                    done: dict[str, Any] = {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": engine.alias,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    }
+                    if is_raw_completion:
+                        done: dict[str, Any] = {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": engine.alias,
+                            "choices": [{"text": "", "index": 0, "logprobs": None, "finish_reason": finish_reason}],
+                        }
+                    else:
+                        done = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": engine.alias,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        }
                     if include_usage:
                         done["usage"] = {
                             "prompt_tokens": last_np,
@@ -9000,30 +11547,37 @@ def make_handler(
                     return
 
                 text = "".join(chunks)
-                started_in_think = bool(think and not getattr(engine, "_is_mistral3", False))
-                reasoning_content, visible_text = _split_thinking(text, started_in_think=started_in_think)
-                if active_tools:
-                    cleaned, tool_calls = _parse_tool_calls(visible_text, tools=active_tools)
-                else:
-                    cleaned, tool_calls = visible_text, []
-                if tool_calls:
-                    msg: dict[str, Any] = {"role": "assistant", "content": cleaned or None, "tool_calls": tool_calls}
-                    finish_reason = "tool_calls"
-                    for idx, tc in enumerate(tool_calls):
-                        plane.flux.emit(
-                            "tool_call",
-                            req_id=req_id,
-                            priority=priority.label,
-                            slot_id=lease.slot_id,
-                            tool_name=tc["function"]["name"],
-                            tool_index=idx,
-                            model=engine.alias,
-                        )
-                else:
+                if is_raw_completion:
+                    cleaned = text
+                    reasoning_content = ""
+                    tool_calls = []
                     msg = {"role": "assistant", "content": cleaned}
                     finish_reason = "length" if (n_gen >= max_tokens and max_tokens > 0) else "stop"
-                if reasoning_content:
-                    msg["reasoning_content"] = reasoning_content
+                else:
+                    started_in_think = bool(think and not getattr(engine, "_is_mistral3", False))
+                    reasoning_content, visible_text = _split_thinking(text, started_in_think=started_in_think)
+                    if active_tools:
+                        cleaned, tool_calls = _parse_tool_calls(visible_text, tools=active_tools)
+                    else:
+                        cleaned, tool_calls = visible_text, []
+                    if tool_calls:
+                        msg: dict[str, Any] = {"role": "assistant", "content": cleaned or None, "tool_calls": tool_calls}
+                        finish_reason = "tool_calls"
+                        for idx, tc in enumerate(tool_calls):
+                            plane.flux.emit(
+                                "tool_call",
+                                req_id=req_id,
+                                priority=priority.label,
+                                slot_id=lease.slot_id,
+                                tool_name=tc["function"]["name"],
+                                tool_index=idx,
+                                model=engine.alias,
+                            )
+                    else:
+                        msg = {"role": "assistant", "content": cleaned}
+                        finish_reason = "length" if (n_gen >= max_tokens and max_tokens > 0) else "stop"
+                    if reasoning_content:
+                        msg["reasoning_content"] = reasoning_content
 
                 cached_tokens = (
                     engine.slot_last_reused_tokens(lease.slot_id)
@@ -9045,7 +11599,8 @@ def make_handler(
                             reasoning=reasoning_content,
                             raw_turn_ids=eval_toks[pretok_gen_start:],
                         )
-                # Release GPU slot BEFORE socket write so a stalled/CLOSE_WAIT peer can never pin a slot!
+                # Release GPU slot & LoRA pin BEFORE socket write so a stalled/CLOSE_WAIT peer or fast follow-up probe never sees a still-pinned slot!
+                _release_pin_once()
                 _release_lease_once()
                 plane.scheduler.record_prefix_reuse(cached_tokens)
                 decode_tps = round(n_gen / max(1e-6, t_dec), 2) if n_gen > 0 else None
@@ -9076,9 +11631,32 @@ def make_handler(
                 }
                 if shed_mode:
                     extra_hdrs["X-Awzeal-Shed"] = shed_mode
-                self._send_json(
-                    200,
-                    {
+                if is_raw_completion:
+                    resp_body = {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": engine.alias,
+                        "choices": [{
+                            "text": cleaned,
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": n_prompt,
+                            "completion_tokens": n_gen,
+                            "total_tokens": n_prompt + n_gen,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        },
+                        "timings": {
+                            "prompt_per_second": round(n_prompt / t_prefill, 2),
+                            "predicted_per_second": round(n_gen / t_dec, 2),
+                            "predicted_ms": round(t_dec * 1000, 1),
+                        },
+                    }
+                else:
+                    resp_body = {
                         "id": req_id,
                         "object": "chat.completion",
                         "created": created,
@@ -9099,10 +11677,14 @@ def make_handler(
                             "predicted_per_second": round(n_gen / t_dec, 2),
                             "predicted_ms": round(t_dec * 1000, 1),
                         },
-                    },
+                    }
+                self._send_json(
+                    200,
+                    resp_body,
                     extra_headers=extra_hdrs,
                 )
             finally:
+                _release_pin_once()
                 _release_lease_once()
 
     return Handler
@@ -9149,6 +11731,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--draft-k", type=int, default=4, help="Draft lookahead tokens K for speculative decoding")
     ap.add_argument("--cuda-lib", default=None, help="Path to libawzeal_cuda.so to enable Blackwell/Ada CUDA hooks")
     ap.add_argument("--lora", action="append", default=[], help="Pre-Hadamard LoRA adapter GGUF (repeatable, up to 8): PATH or ALIAS=PATH")
+    ap.add_argument("--lora-dir", default=os.environ.get("AWZEAL_LORA_DIR") or None, help="Confined directory for dynamic multi-tenant LoRA hot-swap (env: AWZEAL_LORA_DIR)")
+    ap.add_argument("--lora-registry", default=os.environ.get("AWZEAL_LORA_REGISTRY") or None, help="JSON mapping lora_id -> path for dynamic LoRA hot-swap (env: AWZEAL_LORA_REGISTRY)")
+    ap.add_argument("--lora-cache-slots", type=int, default=int(os.environ.get("AWZEAL_LORA_MAX_SLOTS", "8") or 8), help="Bounded LRU hardware LoRA cache slot count (1..8, default 8)")
+    ap.add_argument("--lora-vram-budget-mb", type=int, default=int(os.environ.get("AWZEAL_LORA_VRAM_BUDGET_MB", "1024") or 1024), help="Max VRAM budget in MiB for cached LoRAs (0 = slot-cap only, default 1024)")
+    ap.add_argument("--tenant-acl-file", default=os.environ.get("AWZEAL_TENANT_ACL_FILE") or None, help="JSON file defining per-tenant Bearer/SHA-256 tokens and allowed_loras ACLs (env: AWZEAL_TENANT_ACL_FILE)")
+    ap.add_argument("--tenant-hmac-secret", default=os.environ.get("AWZEAL_TENANT_HMAC_SECRET") or None, help="HMAC-SHA256 secret for v1.<b64>.<sig> per-tenant tokens (env: AWZEAL_TENANT_HMAC_SECRET)")
+    ap.add_argument("--trust-tenant-header", action="store_true", default=os.environ.get("AWZEAL_TRUST_TENANT_HEADER", "").strip().lower() in ("1", "true", "yes", "on"), help="Trust X-Tenant-Id / X-Allowed-Loras headers ONLY after validating gateway AWZEAL_API_TOKEN (env: AWZEAL_TRUST_TENANT_HEADER=1)")
     ap.add_argument("--molora-router", default=None, help="Token-Level MoLoRA per-layer router GGUF: PATH or ALIAS=PATH (requires --lora experts)")
     ap.add_argument("--molora-alias", default="aithercore/auto", help="Default OpenAI model alias for --molora-router when ALIAS= is omitted")
     ap.add_argument("--tokenizer-json", default=None, help="Optional HuggingFace tokenizer.json for exact Tekken/BPE pre-tokenization")
@@ -9543,6 +12132,18 @@ def main() -> int:
     ap = build_arg_parser()
     a = ap.parse_args()
 
+    lora_hotswap_enabled = bool(
+        getattr(a, "lora", None)
+        or getattr(a, "lora_dir", None)
+        or getattr(a, "lora_registry", None)
+        or getattr(a, "tenant_acl_file", None)
+        or getattr(a, "tenant_hmac_secret", None)
+        or getattr(a, "trust_tenant_header", False)
+        or os.environ.get("AWZEAL_TENANT_ACL_FILE", "").strip()
+        or os.environ.get("AWZEAL_TENANT_ACLS_JSON", "").strip()
+        or os.environ.get("AWZEAL_LORA_DIR", "").strip()
+        or os.environ.get("AWZEAL_LORA_REGISTRY", "").strip()
+    )
     eng = AwzealBonsaiEngine(
         a.lib,
         a.model,
@@ -9555,6 +12156,12 @@ def main() -> int:
         slots=a.slots,
         vram_headroom_gib=a.vram_headroom_gib,
         ram_headroom_gib=a.ram_headroom_gib,
+        lora_vram_budget_mb=(a.lora_vram_budget_mb if lora_hotswap_enabled else 0),
+    )
+    eng.configure_lora_cache(
+        max_slots=a.lora_cache_slots,
+        vram_budget_mb=a.lora_vram_budget_mb,
+        lora_dir=a.lora_dir,
     )
     eng.num_slots = max(1, a.slots)
     eng.draft_url = a.draft_url
@@ -9637,9 +12244,16 @@ def main() -> int:
         control_plane=plane,
         bind_host=a.host,
         no_auth=bool(getattr(a, "no_auth", False)),
+        tenant_acl_file=getattr(a, "tenant_acl_file", None),
+        tenant_hmac_secret=getattr(a, "tenant_hmac_secret", None),
+        trust_tenant_header=bool(getattr(a, "trust_tenant_header", False)),
+        lora_dir=getattr(a, "lora_dir", None),
+        lora_registry=getattr(a, "lora_registry", None),
     )
     if getattr(handler_cls, "_required_api_token", None):
         print("[awzeal-serve] API Bearer authentication ENABLED", flush=True)
+    if getattr(getattr(handler_cls, "_tenant_acl_registry", None), "enabled", False):
+        print("[awzeal-serve] Multi-tenant LoRA ACL enforcement ENABLED", flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), handler_cls)
     embed_srv = None
     if getattr(a, "embed_port", 0) and int(a.embed_port) != int(a.port):
