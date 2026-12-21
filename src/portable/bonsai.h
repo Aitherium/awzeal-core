@@ -1,6 +1,6 @@
-/* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard) and qwen3
- * dense (Bonsai 1.7B / 4B); PQ2_0/Q2_0/PTQ1_0/Q1_0 weights, plus unrotated Q8_0 mixed with
- * Hadamard-folded PTQ1_0 (awzeal QAT exports, e.g. AitherBits-4B).
+/* bonsai.h -- freestanding Bonsai engine: qwen35 (Ternary Bonsai 2 27B / 4B, Hadamard), qwen3
+ * dense (Bonsai 1.7B / 4B), and mistral3 dense (AitherCore-14B / Ministral-3 with llama_4_scaling
+ * + YaRN); PQ2_0/Q2_0/PTQ1_0/Q1_0/PTQ2_A32/Q4_K/Q6_K/Q8_0 weights plus pre-Hadamard LoRA overlays.
  *
  * One process-wide engine instance. Every entry point is SysV x86-64; the
  * ZealOS glue (glue2.asm) wraps them in the HolyC ABI. No libc: the engine
@@ -17,15 +17,18 @@
 #define BONSAI_H
 #include <stdint.h>
 
-#define BZ_TMAX 32               /* tokens per batched forward pass (prefill chunk) */
+#define BZ_TMAX 32               /* tokens per CPU batched forward pass (stack buffers) */
+#define BZ_GPU_TMAX 256          /* tokens per GPU-resident prefill chunk (matches AWZEAL_PREFILL_TMAX) */
 
 int64_t bz_init(const uint8_t *model, uint64_t size, uint8_t *arena, uint64_t arena_size, int64_t ctx);
 void    bz_set_gpu_only_kv(int on);                       /* skip CPU FP16 KV alloc when GPU-resident TurboQuant KV is used */
+void    bz_set_kv_quant(int mode);                        /* CPU AitherKVCache format: 0=fp16 (default), 1=tq2 (1.58-bit Hadamard TurboQuant) */
+int     bz_get_kv_quant(void);                            /* effective CPU KV format after bz_init: 0=fp16, 1=tq2 */
 int64_t bz_begin(const uint8_t *prompt, int64_t think);   /* chat turn + prefill -> n_prompt (<0 error) */
 int64_t bz_next(uint8_t *buf, int64_t cap);               /* pending token bytes, then one decode step; -1 = done */
 int64_t bz_end(void);                                     /* close the turn (<|im_end|>\n) -> ctx pos */
 int64_t bz_reset(void);                                   /* forget the conversation */
-int64_t bz_stat(int64_t which);                           /* 0 pos 1 ctx 2 arena used 3 vocab 4 n_gen 5 last token 6 arena needed; 100+n max tokens */
+int64_t bz_stat(int64_t which);                           /* 0 pos 1 ctx 2 arena used 3 vocab 4 n_gen 5 last token 6 arena needed 7 ctx_train 8 n_attn 9 n_head_kv 10 head_dim 11 kv_quant 12 yarn 13 n_rec; 100+n max tokens */
 int64_t bz_threads(int64_t n);                            /* cores per matmul (caller + n-1 workers) */
 int64_t bz_worker(int64_t tid);                           /* worker loop for CPU tid; returns after ~20 ms idle */
 
@@ -78,9 +81,32 @@ typedef struct {
     const float *out_norm;
     bz_layer_desc_t L[64];
     int32_t rope_sections[4];
+    /* Mistral 3 / AitherCore-14B extensions (appended for ABI compatibility) */
+    int mistral3;
+    float llama4_beta;
+    int64_t llama4_orig_ctx;
 } bz_model_desc_t;
 
 int bz_fill_model_desc(bz_model_desc_t *out);
+
+/* Pre-Hadamard LoRA overlay API (unrotated input basis; dense GQA + FFN targets) */
+#define BZ_LORA_MAX_ADAPTERS 8
+enum bz_lora_target {
+    BZ_LORA_ATTN_Q      = 0,
+    BZ_LORA_ATTN_K      = 1,
+    BZ_LORA_ATTN_V      = 2,
+    BZ_LORA_ATTN_OUTPUT = 3,
+    BZ_LORA_FFN_GATE    = 6,
+    BZ_LORA_FFN_UP      = 7,
+    BZ_LORA_FFN_DOWN    = 8,
+    BZ_LORA_N_TARGETS   = 9
+};
+int  bz_lora_register(int adapter_id, float alpha, int rank);
+int  bz_lora_set_tensor(int adapter_id, int layer, int target,
+                        const float *a, const float *b,
+                        int in_dim, int out_dim, int rank);
+int  bz_lora_set_scale(int adapter_id, float scale);
+void bz_lora_clear_all(void);
 
 typedef int (*bz_gpu_matmul_subset_fn)(void *ctx, const void *w_data, uint32_t w_type,
                                        uint32_t M, uint32_t K,

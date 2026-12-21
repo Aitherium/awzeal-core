@@ -1937,9 +1937,13 @@ extern "C" int awzeal_sana_build_selftest_plan(
         nvinfer1::IBuilderConfig *cfg = builder->createBuilderConfig();
         if (!cfg) { delete net; return -2; }
         cfg->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, 256ULL << 20);
+#if !defined(NV_TENSORRT_MAJOR) || NV_TENSORRT_MAJOR < 11
         if (fp16 && builder->platformHasFastFp16()) {
             cfg->setFlag(nvinfer1::BuilderFlag::kFP16);
         }
+#else
+        (void)fp16;
+#endif
         if (make_refit) {
             cfg->setFlag(nvinfer1::BuilderFlag::kREFIT);
         }

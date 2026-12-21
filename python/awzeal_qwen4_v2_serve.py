@@ -82,7 +82,7 @@ try:  # dynexp helper (older engine modules lack it -> fixed 256)
 except ImportError:  # pragma: no cover
     def gguf_expert_count(meta, tensors=None, default=256):  # type: ignore[misc]
         return int(meta.get("qwen4exp.expert_count", default))
-from awzeal_prefix_kv import PrefixKV
+from awzeal_prefix_kv import PrefixKV, compute_model_sig
 
 _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
@@ -227,6 +227,93 @@ KV_FORMATS = {"fp16": 0, "tq2": 1, "tq3": 2, "k16v3": 3}
 KV_PAGE_BYTES = {0: 1320 * 1024, 1: 205 * 1024, 2: 320 * 1024, 3: 820 * 1024}
 KV_KV_FORMATS = {"fp16": ("fp16", "fp16"), "tq2": ("tq2-1.58b", "tq2-1.58b"), "tq3": ("tq3-3b", "tq3-3b"),
                  "k16v3": ("fp16-exact", "tq3-3b")}
+Q4_ENGINE_MAX_CTX = 1048576  # hard ceiling in q4_create_v2 (src/cuda/awzeal_qwen4_v2.cu)
+
+
+def parse_max_ctx_arg(raw: Any) -> int:
+    """Parse --max-ctx: 'auto'/'max'/'0'/None -> 0 (auto-size up to 1M from live VRAM); positive int -> exact cap."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    s = str(raw).strip().lower()
+    if s in ("", "auto", "max", "0"):
+        return 0
+    val = int(s)
+    if val < 0:
+        raise ValueError(f"--max-ctx must be 'auto' or a positive integer, got {raw!r}")
+    return val
+
+
+def compute_qwen4_kv_budget(
+    *,
+    free_vram_bytes: int,
+    weights_bytes: int,
+    state_overhead: int,
+    vram_headroom_gib: float = 0.45,
+    max_ctx: int | str = "auto",
+    n_slots: int = 4,
+    max_pages: int = 0,
+    kv_quant: str = "tq2",
+    n_ctx_train: int = Q4_ENGINE_MAX_CTX,
+) -> dict[str, Any]:
+    """Compute honest VRAM-bounded paged KV pool size and effective_max_ctx for Qwen4-v2 (up to 1M)."""
+    kv_str = kv_quant.lower() if str(kv_quant).lower() in KV_FORMATS else "tq2"
+    kv_int = KV_FORMATS[kv_str]
+    bytes_per_page = KV_PAGE_BYTES[kv_int]
+    train_ctx = int(n_ctx_train) if int(n_ctx_train or 0) > 0 else Q4_ENGINE_MAX_CTX
+    model_ceiling = min(train_ctx, Q4_ENGINE_MAX_CTX)
+    req_ctx = parse_max_ctx_arg(max_ctx)
+    target_ctx = model_ceiling if req_ctx <= 0 else max(256, min(req_ctx, model_ceiling))
+    headroom = int(max(0.1, float(vram_headroom_gib)) * (1024**3))
+    avail_for_kv = max(64 * 1024 * 1024, int(free_vram_bytes) - int(weights_bytes) - int(state_overhead) - headroom)
+    # q4_create_v2 allocates (max_pages + 1) physical pages (+1 dummy page for safe padding).
+    max_fit_pages = max(16, int(avail_for_kv // bytes_per_page) - 1)
+    slot_mult = max(1, min(int(n_slots), 4))
+    pages_for_target = (target_ctx + 63) // 64
+    if int(max_pages) > 0:
+        desired_pages = min(int(max_pages), max_fit_pages)
+    else:
+        desired_pages = min(max_fit_pages, pages_for_target * slot_mult)
+    effective_max_ctx = min(target_ctx, desired_pages * 64)
+    return {
+        "kv_quant": kv_str,
+        "kv_quant_int": kv_int,
+        "bytes_per_page": bytes_per_page,
+        "n_ctx_train": train_ctx,
+        "model_ceiling": model_ceiling,
+        "max_fit_pages": max_fit_pages,
+        "desired_pages": desired_pages,
+        "effective_max_ctx": effective_max_ctx,
+        "kv_pool_bytes": (desired_pages + 1) * bytes_per_page,
+        "avail_for_kv": avail_for_kv,
+    }
+
+
+def _qwen4_aitherkvcache_info(eng: Any, used_p: int, tot_p: int) -> dict[str, Any]:
+    kv_str = str(getattr(eng, "kv_quant_str", "tq2") or "tq2").lower()
+    if kv_str not in KV_FORMATS:
+        kv_str = "tq2"
+    bpp = int(getattr(eng, "kv_bytes_per_page", KV_PAGE_BYTES[KV_FORMATS[kv_str]]) or KV_PAGE_BYTES[KV_FORMATS[kv_str]])
+    k_fmt, v_fmt = KV_KV_FORMATS[kv_str]
+    return {
+        "enabled": kv_str != "fp16",
+        "format": kv_str,
+        "k_format": k_fmt,
+        "v_format": v_fmt,
+        "paged": True,
+        "page_size": 64,
+        "bytes_per_page": bpp,
+        "bytes_per_token": bpp // 64,
+        "fp16_bytes_per_page": KV_PAGE_BYTES[0],
+        "compression_ratio": round(KV_PAGE_BYTES[0] / bpp, 2) if bpp > 0 else 1.0,
+        "pages_used": int(used_p),
+        "pages_total": int(tot_p),
+        "tokens_capacity": int(tot_p) * 64,
+        "kv_pool_gib": round(int(tot_p) * bpp / (1024**3), 3),
+        "kv_gib_at_1m_ctx": round(16384 * bpp / (1024**3), 3),
+        "qsa_sparse_indexer": True,
+    }
 
 
 class AwzealQwen4V2Engine:
@@ -234,7 +321,7 @@ class AwzealQwen4V2Engine:
         self,
         gguf_path: str,
         lib_path: str = "/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so",
-        max_ctx: int = 131072,
+        max_ctx: int | str = "auto",
         n_slots: int = 4,
         max_pages: int = 0,
         kv_quant: str = "tq2",
@@ -455,16 +542,23 @@ class AwzealQwen4V2Engine:
             q8_res = os.environ.get("AWZEAL_MMPROJ_Q8_RESIDENT", "0") == "1"
             mm_est = (mm_file_sz + 96 * 1024 * 1024) if (q8_res and mm_file_sz < 750 * 1024 * 1024) else (max(mm_file_sz, 900 * 1024 * 1024) + 96 * 1024 * 1024)
             state_overhead += mm_est
-        headroom = int(vram_headroom_gib * 1024**3)
-        avail_for_kv = max(64 * 1024 * 1024, free_b.value - weights_bytes - state_overhead - headroom)
-        max_fit_pages = max(16, int(avail_for_kv // bytes_per_page))
-        desired_pages = max_pages if max_pages > 0 else min(max_fit_pages, ((max_ctx + 63) // 64) * max(1, min(n_slots, 4)))
-        if max_pages > 0:
-            desired_pages = min(max_pages, max_fit_pages)
-        # Never exceed single-slot addressable max_ctx unless multiple slots share it
-        effective_max_ctx = min(max_ctx, desired_pages * 64)
+        n_ctx_train = int(self.meta.get("qwen4exp.context_length", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
+        budget = compute_qwen4_kv_budget(
+            free_vram_bytes=int(free_b.value),
+            weights_bytes=int(weights_bytes),
+            state_overhead=int(state_overhead),
+            vram_headroom_gib=vram_headroom_gib,
+            max_ctx=max_ctx,
+            n_slots=n_slots,
+            max_pages=max_pages,
+            kv_quant=self.kv_quant_str,
+            n_ctx_train=n_ctx_train,
+        )
+        desired_pages = int(budget["desired_pages"])
+        effective_max_ctx = int(budget["effective_max_ctx"])
 
         self.max_ctx = effective_max_ctx
+        self.n_ctx_train = int(budget["n_ctx_train"])
         self.n_slots = n_slots
         self.max_pages = desired_pages
         self.gpu_exp_layers = 40
@@ -474,9 +568,16 @@ class AwzealQwen4V2Engine:
         print(
             f"[awzeal-qwen4-v2] free_vram={free_b.value/1024**3:.2f} GiB | weights={weights_bytes/1024**3:.2f} GiB | "
             f"n_slots={n_slots} | kv={self.kv_quant_str} | pages={desired_pages} ({desired_pages*64:,} KV tokens, "
-            f"{desired_pages*bytes_per_page/1024**3:.2f} GiB) | max_ctx={self.max_ctx:,}",
+            f"{desired_pages*bytes_per_page/1024**3:.2f} GiB) | max_ctx={self.max_ctx:,} (train={self.n_ctx_train:,})",
             flush=True,
         )
+        min_required_vram = weights_bytes + 128 * 1024 * 1024
+        if free_b.value > 0 and free_b.value < min_required_vram:
+            deficit_gib = (min_required_vram - free_b.value) / 1024**3
+            raise RuntimeError(
+                f"Insufficient free VRAM before load: free={free_b.value/1024**3:.2f} GiB < "
+                f"required={min_required_vram/1024**3:.2f} GiB (short by {deficit_gib:.2f} GiB)."
+            )
         self.lib.q4_create_v2.restype = ctypes.c_void_p
         self.handle = self.lib.q4_create_v2(self.max_ctx, n_slots, desired_pages, kv_quant_int, eps, rope_base)
         if not self.handle:
@@ -961,6 +1062,65 @@ class _GenRequest:
     want_logprobs: bool = False
     top_logprobs: int = 0
     token_logprobs: List[dict[str, Any]] = field(default_factory=list)
+    pkv_cached_tokens: int = 0
+    t_last_progress: float = 0.0
+    prefill_tokens_done: int = 0
+    prefill_gpu_s: float = 0.0
+
+
+def build_prefill_progress_payload(req: Any, last_prefill_tps: float = 0.0) -> dict[str, Any]:
+    """Build structured live prefill progress payload for SSE frames and GET /health."""
+    total = max(1, len(getattr(req, "prompt_ids", ()) or ()))
+    done = min(total, max(0, int(getattr(req, "prefill_pos", 0))))
+    pct = round((done * 100.0) / total, 1)
+    pkv_hit = max(0, min(total, int(getattr(req, "pkv_cached_tokens", 0))))
+    pf_toks = int(getattr(req, "prefill_tokens_done", 0))
+    pf_s = float(getattr(req, "prefill_gpu_s", 0.0))
+    if pf_s > 1e-6 and pf_toks > 0:
+        tps = round(pf_toks / pf_s, 1)
+    else:
+        tps = round(float(last_prefill_tps or 0.0), 1)
+    return {
+        "phase": "prefill",
+        "done": done,
+        "total": total,
+        "pct": pct,
+        "tps": tps,
+        "pkv_hit": pkv_hit,
+    }
+
+
+def build_sse_progress_chunk(
+    req_id: str,
+    created: int,
+    model_id: str,
+    progress: dict[str, Any],
+) -> dict[str, Any]:
+    """Build an OpenAI-SDK-safe SSE chunk carrying `aither_progress` metadata."""
+    return {
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": int(created),
+        "model": model_id,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+        "aither_progress": dict(progress),
+    }
+
+
+DEFAULT_DRAIN_TTL_S = 45.0
+
+
+def _resolve_drain_ttl_s(raw_ttl: Any = None) -> float:
+    """Resolve unleased GPU drain TTL in seconds (body ttl_s -> env AWZEAL_DRAIN_TTL_S -> 45.0s)."""
+    if raw_ttl is None or raw_ttl == "":
+        raw_ttl = os.environ.get("AWZEAL_DRAIN_TTL_S", str(DEFAULT_DRAIN_TTL_S))
+    try:
+        val = float(raw_ttl)
+    except (TypeError, ValueError):
+        val = DEFAULT_DRAIN_TTL_S
+    if not math.isfinite(val) or val <= 0.0:
+        val = DEFAULT_DRAIN_TTL_S
+    return max(0.01, min(val, 3600.0))
 
 
 def _is_interactive(req: _GenRequest) -> bool:
@@ -995,6 +1155,9 @@ class _ContinuousBatchScheduler:
         bg_prefill_share: float = 0.5,
         bg_prefill_share_interactive: float = 0.2,
         prefill_aging_tps: float = 64.0,
+        pkv_dir: Any = None,
+        pkv_max_disk_gib: Optional[float] = None,
+        prefill_progress_interval_s: Optional[float] = None,
     ) -> None:
         self.engine = engine
         self.model_id = model_id
@@ -1012,6 +1175,14 @@ class _ContinuousBatchScheduler:
         self.bg_prefill_share = min(0.95, max(0.05, float(bg_prefill_share)))
         self.bg_prefill_share_interactive = min(0.95, max(0.05, float(bg_prefill_share_interactive)))
         self.prefill_aging_tps = max(0.0, float(prefill_aging_tps))
+        self.prefill_progress_interval_s = max(
+            0.1,
+            float(
+                prefill_progress_interval_s
+                if prefill_progress_interval_s is not None
+                else os.environ.get("AWZEAL_PREFILL_PROGRESS_INTERVAL_S", "1.5")
+            ),
+        )
         self._bg_credit = 0.0
         self.stats: dict[str, Any] = {
             "prefill_chunks": 0,
@@ -1038,7 +1209,25 @@ class _ContinuousBatchScheduler:
         self._prefilling: List[_GenRequest] = []
         self._decoding: List[_GenRequest] = []
         self._stop_ev = threading.Event()
-        self._pkv = PrefixKV(engine.lib, engine.handle, model_fp=f"{model_id}:{engine.kv_quant_str}")
+        self._lease_lock = threading.Lock()
+        self._gpu_draining: bool = False
+        self._gpu_drain_started_at: Optional[float] = None
+        self._gpu_drain_ttl_s: float = _resolve_drain_ttl_s()
+        self._gpu_lease: Optional[dict[str, Any]] = None
+        self._cuda_fatal_error: Optional[str] = None
+        pkv_kwargs: dict[str, Any] = {
+            "model_sig": compute_model_sig(
+                getattr(engine, "gguf_path", ""),
+                getattr(engine, "kv_quant_str", "tq2"),
+                int(getattr(engine, "max_ctx", 0)),
+            ),
+            "model_fp": f"{model_id}:{engine.kv_quant_str}",
+        }
+        if pkv_dir is not None:
+            pkv_kwargs["disk_dir"] = pkv_dir
+        if pkv_max_disk_gib is not None:
+            pkv_kwargs["max_disk_gib"] = pkv_max_disk_gib
+        self._pkv = PrefixKV(engine.lib, engine.handle, **pkv_kwargs)
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
@@ -1121,6 +1310,217 @@ class _ContinuousBatchScheduler:
     def slots_snapshot(self) -> List[dict[str, Any]]:
         return [dict(s) for s in self._slot_info]
 
+    # ------------------------------------------------------------------ GPU VRAM lease / slot-drain API
+    def _gpu_vram_info(self) -> dict[str, Any]:
+        free_mib = 0.0
+        total_mib = 0.0
+        try:
+            free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
+            self.engine.lib.q4_get_vram(ctypes.byref(free_b), ctypes.byref(total_b))
+            free_mib = round(free_b.value / (1024 * 1024), 1)
+            total_mib = round(total_b.value / (1024 * 1024), 1)
+        except Exception:
+            pass
+        return {
+            "vram_free_mib": free_mib,
+            "vram_total_mib": total_mib,
+            "gpu_weights_gib": round(getattr(self.engine, "gpu_bytes", 0) / 1024**3, 3),
+            "mmproj_vram_mib": round(getattr(self.engine, "mmproj_vram_bytes", 0) / (1024 * 1024), 1),
+            "weight_eviction_supported": False,
+            "so_boundary": (
+                "libawzeal_qwen4_v2.so pins model weights + CUDA graph to the q4_create_v2() handle "
+                "(exports q4_create_v2, q4_load_global, q4_load_layer_tensor, q4_destroy_v2; no in-place "
+                "CUDA weight eviction/reload symbol). Drain active slots via POST /v1/gpu/drain or "
+                "POST /v1/gpu/lease before stopping the awzeal service to reclaim full VRAM."
+            ),
+        }
+
+    def _expire_lease_locked(self, now: float, mono_now: Optional[float] = None) -> None:
+        if mono_now is None:
+            mono_now = time.monotonic()
+        if self._gpu_lease is not None and now >= float(self._gpu_lease.get("expires_at", 0.0)):
+            self._gpu_lease = None
+            self._gpu_draining = False
+            self._gpu_drain_started_at = None
+        if self._gpu_draining and self._gpu_lease is None:
+            if self._gpu_drain_started_at is None:
+                self._gpu_drain_started_at = mono_now
+            elif (mono_now - self._gpu_drain_started_at) > float(self._gpu_drain_ttl_s):
+                self._gpu_draining = False
+                self._gpu_drain_started_at = None
+
+    def _gpu_lease_status_locked(self, now: float, mono_now: Optional[float] = None) -> dict[str, Any]:
+        if mono_now is None:
+            mono_now = time.monotonic()
+        self._expire_lease_locked(now, mono_now)
+        lease_copy: Optional[dict[str, Any]] = None
+        if self._gpu_lease is not None:
+            lease_copy = dict(self._gpu_lease)
+            lease_copy["ttl_remaining_s"] = round(max(0.0, lease_copy["expires_at"] - now), 1)
+        drain_ttl_s: Optional[float] = None
+        drain_ttl_remaining_s: Optional[float] = None
+        if self._gpu_draining and self._gpu_lease is None and self._gpu_drain_started_at is not None:
+            drain_ttl_s = round(float(self._gpu_drain_ttl_s), 3)
+            drain_ttl_remaining_s = round(max(0.0, float(self._gpu_drain_ttl_s) - (mono_now - self._gpu_drain_started_at)), 3)
+        active_slots = sum(1 for s in self._slot_info if s["is_processing"])
+        pending_count = len(self._pending)
+        return {
+            "leased": lease_copy is not None,
+            "draining": bool(self._gpu_draining),
+            "lease": lease_copy,
+            "drain_ttl_s": drain_ttl_s,
+            "drain_ttl_remaining_s": drain_ttl_remaining_s,
+            "active_slots": active_slots,
+            "n_slots": self.engine.n_slots,
+            "pending": pending_count,
+            "idle": active_slots == 0 and pending_count == 0,
+            **self._gpu_vram_info(),
+        }
+
+    def gpu_lease_status(self) -> dict[str, Any]:
+        now = time.time()
+        mono_now = time.monotonic()
+        with self._lease_lock:
+            return self._gpu_lease_status_locked(now, mono_now)
+
+    def is_gpu_yielding(self) -> Optional[dict[str, Any]]:
+        now = time.time()
+        mono_now = time.monotonic()
+        with self._lease_lock:
+            self._expire_lease_locked(now, mono_now)
+            if not self._gpu_draining and self._gpu_lease is None:
+                return None
+            return self._gpu_lease_status_locked(now, mono_now)
+
+    def _wait_slots_drained(self, timeout_s: float, cancel_pending: bool = False) -> bool:
+        if cancel_pending:
+            with self._cv:
+                while self._pending:
+                    _, _, req = heapq.heappop(self._pending)
+                    req.cancelled.set()
+                    req.out_q.put(("error", "GPU drain requested"))
+                    self.stats["cancelled_pending"] += 1
+        deadline = time.monotonic() + max(0.0, min(float(timeout_s), 60.0))
+        while True:
+            active = sum(1 for s in self._slot_info if s["is_processing"])
+            pending = len(self._pending)
+            if active == 0 and pending == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def drain_gpu(
+        self,
+        timeout_s: float = 15.0,
+        reason: str = "gpu-yield",
+        cancel_pending: bool = False,
+        ttl_s: Optional[float] = None,
+    ) -> dict[str, Any]:
+        eff_ttl = _resolve_drain_ttl_s(ttl_s)
+        now = time.time()
+        mono_now = time.monotonic()
+        with self._lease_lock:
+            self._expire_lease_locked(now, mono_now)
+            self._gpu_draining = True
+            if self._gpu_lease is None:
+                self._gpu_drain_started_at = mono_now
+                self._gpu_drain_ttl_s = eff_ttl
+        drained = self._wait_slots_drained(timeout_s=timeout_s, cancel_pending=cancel_pending)
+        st = self.gpu_lease_status()
+        return {
+            "ok": True,
+            "drained": drained,
+            "reason": reason,
+            "recommended_action": os.environ.get(
+                "AWZEAL_GPU_YIELD_ACTION", "systemctl --user stop awzeal-v2-5070.service"
+            ),
+            **st,
+        }
+
+    def acquire_gpu_lease(
+        self,
+        holder: str = "external",
+        reason: str = "gpu-render",
+        ttl_s: float = 600.0,
+        timeout_s: float = 15.0,
+        cancel_pending: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        now = time.time()
+        mono_now = time.monotonic()
+        clamped_ttl = max(10.0, min(float(ttl_s), 3600.0))
+        with self._lease_lock:
+            self._expire_lease_locked(now, mono_now)
+            if self._gpu_lease is not None and self._gpu_lease.get("holder") != holder:
+                return 409, {
+                    "ok": False,
+                    "error": "already_leased",
+                    **self._gpu_lease_status_locked(now, mono_now),
+                }
+            self._gpu_draining = True
+            self._gpu_drain_started_at = None
+            self._gpu_lease = {
+                "lease_id": uuid.uuid4().hex[:12],
+                "holder": holder,
+                "reason": reason,
+                "acquired_at": round(now, 3),
+                "expires_at": round(now + clamped_ttl, 3),
+                "ttl_s": round(clamped_ttl, 1),
+            }
+        drained = self._wait_slots_drained(timeout_s=timeout_s, cancel_pending=cancel_pending)
+        st = self.gpu_lease_status()
+        return 200, {
+            "ok": True,
+            "drained": drained,
+            "recommended_action": os.environ.get(
+                "AWZEAL_GPU_YIELD_ACTION", "systemctl --user stop awzeal-v2-5070.service"
+            ),
+            **st,
+        }
+
+    def release_gpu_lease(
+        self,
+        holder: Optional[str] = None,
+        force: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        now = time.time()
+        mono_now = time.monotonic()
+        with self._lease_lock:
+            self._expire_lease_locked(now, mono_now)
+            if (
+                self._gpu_lease is not None
+                and holder
+                and not force
+                and self._gpu_lease.get("holder") != holder
+            ):
+                return 409, {
+                    "ok": False,
+                    "error": "holder_mismatch",
+                    **self._gpu_lease_status_locked(now, mono_now),
+                }
+            prev = self._gpu_lease
+            was_draining = self._gpu_draining
+            self._gpu_lease = None
+            self._gpu_draining = False
+            self._gpu_drain_started_at = None
+            st = self._gpu_lease_status_locked(now, mono_now)
+        return 200, {
+            "ok": True,
+            "released": (prev is not None) or was_draining,
+            "previous_lease": prev,
+            **st,
+        }
+
+    def prefill_progress_snapshot(self) -> List[dict[str, Any]]:
+        return [
+            {
+                "slot": r.slot,
+                "req_id": r.req_id,
+                **build_prefill_progress_payload(r, self.last_prefill_tps),
+            }
+            for r in list(self._prefilling)
+        ]
+
     def scheduler_status(self) -> dict[str, Any]:
         pending = [e[2] for e in list(self._pending)]
         prefilling = list(self._prefilling)
@@ -1143,6 +1543,7 @@ class _ContinuousBatchScheduler:
                 {"slot": r.slot, "priority": r.priority, "pos": r.prefill_pos, "n_prompt": len(r.prompt_ids)}
                 for r in prefilling
             ],
+            "prefill_progress": self.prefill_progress_snapshot(),
             "decoding": len(decoding),
             "decoding_interactive": sum(1 for r in decoding if _is_interactive(r)),
             "last_prefill_tps": self.last_prefill_tps,
@@ -1180,6 +1581,7 @@ class _ContinuousBatchScheduler:
                 "done",
                 {
                     "prompt_tokens": len(req.prompt_ids),
+                    "cached_tokens": max(0, min(len(req.prompt_ids), int(getattr(req, "pkv_cached_tokens", 0)))),
                     "completion_tokens": len(req.gen_ids),
                     "prefill_ms": round(req.prefill_s * 1000.0, 1),
                     "decode_ms": round(dec_s * 1000.0, 1),
@@ -1196,7 +1598,13 @@ class _ContinuousBatchScheduler:
 
     def _emit_token(self, req: _GenRequest, tok_id: int) -> bool:
         """Append generated token to req, stream delta; return True if request finished."""
-        if tok_id < 0 or tok_id in self.engine.stop_ids:
+        if tok_id < 0:
+            err_msg = f"CUDA engine returned invalid token id {tok_id}"
+            self._cuda_fatal_error = err_msg
+            req.finish_reason = "error"
+            req.out_q.put(("error", err_msg))
+            return True
+        if tok_id in self.engine.stop_ids:
             req.finish_reason = "stop"
             return True
         req.gen_ids.append(tok_id)
@@ -1261,6 +1669,7 @@ class _ContinuousBatchScheduler:
                 slot = self._free_slots.pop(0)
                 req.slot = slot
                 req.t_prefill_start = time.perf_counter()
+                req.t_last_progress = req.t_prefill_start
                 self.engine.lib.q4_slot_reset(self.engine.handle, slot)
                 self.engine.apply_slot_lora(slot, req.lora_scales)
                 self._slot_owner[slot] = req
@@ -1274,6 +1683,8 @@ class _ContinuousBatchScheduler:
                 p_hit = 0 if req.lora_scales else self._pkv.admit(req, self._prefilling)
                 if p_hit:
                     info["pos"] = p_hit
+                    if p_hit < len(req.prompt_ids):
+                        req.out_q.put(("progress", build_prefill_progress_payload(req, self.last_prefill_tps)))
                 self._prefilling.append(req)
 
     def _prune_cancelled(self) -> None:
@@ -1372,11 +1783,26 @@ class _ContinuousBatchScheduler:
             req.out_q.put(("error", f"KV page pool exhausted (rc={greedy})"))
             self._finish_req(req, "error")
             return dt, rng_counter
+        if is_last and greedy < 0:
+            err_msg = f"CUDA prefill failed (rc={greedy}; GPU context faulted — inspect dmesg/Xid)"
+            self._cuda_fatal_error = err_msg
+            sys.stderr.write(f"[awzeal-qwen4-v2] ERROR: {err_msg}\n")
+            self._prefilling.remove(req)
+            req.out_q.put(("error", err_msg))
+            self._finish_req(req, "error")
+            return dt, rng_counter
         req.hist.extend(sub_ids)
         req.prefill_pos += take
+        req.prefill_tokens_done += take
+        req.prefill_gpu_s += dt
         if not req.lora_scales:
             self._pkv.after_chunk(req)
         self._slot_info[req.slot]["pos"] = req.prefill_pos
+        if not is_last:
+            now = time.perf_counter()
+            if (now - req.t_last_progress) >= self.prefill_progress_interval_s:
+                req.t_last_progress = now
+                req.out_q.put(("progress", build_prefill_progress_payload(req, self.last_prefill_tps)))
         if is_last:
             if req.has_vision and hasattr(lib, "q4_set_slot_rope_delta"):
                 lib.q4_set_slot_rope_delta(eng.handle, req.slot, int(req.rope_delta))
@@ -1390,6 +1816,13 @@ class _ContinuousBatchScheduler:
                 first_tok = int(lib.q4_sample_last_gpu(eng.handle, req.temperature, req.top_p, rng_counter))
             else:
                 first_tok = greedy
+            if first_tok < 0:
+                err_msg = f"CUDA sampling returned invalid token id {first_tok} (GPU context faulted)"
+                self._cuda_fatal_error = err_msg
+                sys.stderr.write(f"[awzeal-qwen4-v2] ERROR: {err_msg}\n")
+                req.out_q.put(("error", err_msg))
+                self._finish_req(req, "error")
+                return dt, rng_counter
             if req.want_logprobs:
                 lp_entry = eng.read_topk_logprobs(0, req.top_logprobs or 5, first_tok)
                 if lp_entry is not None:
@@ -1473,9 +1906,12 @@ class _ContinuousBatchScheduler:
                 self.stats["decode_steps"] += 1
                 self.stats["decode_gpu_s"] += step_s
                 if rc != 0:
+                    err_msg = f"Batch decode failed (rc={rc})"
+                    self._cuda_fatal_error = err_msg
+                    sys.stderr.write(f"[awzeal-qwen4-v2] ERROR: {err_msg}\n")
                     for r in list(batch):
                         self._decoding.remove(r)
-                        r.out_q.put(("error", f"Batch decode failed (rc={rc})"))
+                        r.out_q.put(("error", err_msg))
                         self._finish_req(r, "error")
                     continue
 
@@ -1498,6 +1934,13 @@ class _ContinuousBatchScheduler:
                     r.decode_steps += 1
                     self._slot_info[r.slot]["pos"] = len(r.hist)
                     tok_id = int(c_out[bi])
+                    if tok_id < 0:
+                        err_msg = f"CUDA decode returned invalid token id {tok_id} (GPU context faulted)"
+                        self._cuda_fatal_error = err_msg
+                        sys.stderr.write(f"[awzeal-qwen4-v2] ERROR: {err_msg}\n")
+                        r.out_q.put(("error", err_msg))
+                        self._finish_req(r, "error")
+                        continue
                     if self._emit_token(r, tok_id):
                         self._finish_req(r)
                     else:
@@ -1553,10 +1996,17 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             if path in ("/health", "/healthz"):
                 used_p, tot_p = eng.kv_stats()
                 active_slots = sum(1 for s in sched.slots_snapshot() if s["is_processing"])
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
+                cuda_err = getattr(sched, "_cuda_fatal_error", None)
+                pkv_obj = getattr(sched, "_pkv", None)
+                pf_snap_fn = getattr(sched, "prefill_progress_snapshot", None)
                 self._send_json(
                     200,
                     {
-                        "status": "ok",
+                        "status": "degraded" if cuda_err else "ok",
+                        "cuda_healthy": cuda_err is None,
+                        "cuda_error": cuda_err,
                         "engine": "awzeal-qwen4-v2",
                         "model": sched.model_id,
                         "gguf": os.path.basename(eng.gguf_path),
@@ -1584,6 +2034,10 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "ple_file": os.path.basename(eng.ple_path) if getattr(eng, "ple_is_sidecar", False) else None,
                         "cuda_graph": eng.graph_captured,
                         "max_ctx": eng.max_ctx,
+                        "n_ctx": eng.max_ctx,
+                        "max_model_len": eng.max_ctx,
+                        "context_length": eng.max_ctx,
+                        "n_ctx_train": n_ctx_train,
                         "n_slots": eng.n_slots,
                         "active_slots": active_slots,
                         "kv_quant": eng.kv_quant_str,
@@ -1596,6 +2050,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "kv_pages_used": used_p,
                         "kv_pages_total": tot_p,
                         "kv_tokens_capacity": tot_p * 64,
+                        "aitherkvcache": akv,
                         "qsa_sparse_indexer": True,
                         "hadamard_block": eng.meta.get("prism.hadamard.block_size"),
                         "quant_policy": eng.meta.get("awzeal.quant.policy"),
@@ -1604,21 +2059,70 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "last_batch_size": sched.last_batch_size,
                         "requests_served": sched.requests_served,
                         "uptime_s": round(time.time() - sched.started_at, 1),
+                        "prefix_kv": pkv_obj.engine_stats() if pkv_obj is not None else {},
+                        "prefill_progress": pf_snap_fn() if callable(pf_snap_fn) else [],
                         "scheduler": sched.scheduler_status(),
                     },
                 )
+                return
+            if path == "/v1/gpu/lease":
+                lease_fn = getattr(sched, "gpu_lease_status", None)
+                if callable(lease_fn):
+                    self._send_json(200, lease_fn())
+                else:
+                    self._send_json(200, {"leased": False, "draining": False, "lease": None})
                 return
             if path in ("/v1/scheduler/status", "/scheduler"):
                 self._send_json(200, {**sched.scheduler_status(), "slots": sched.slots_snapshot()})
                 return
             if path in ("/v1/models", "/models"):
                 ids = [sched.model_id, *sched.extra_aliases]
+                used_p, tot_p = eng.kv_stats()
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
+                vision_ready = bool(getattr(eng, "mmproj_ready", False))
+                mmproj_name = (
+                    os.path.basename(eng.mmproj_path)
+                    if vision_ready and getattr(eng, "mmproj_path", None)
+                    else None
+                )
                 self._send_json(
                     200,
                     {
                         "object": "list",
                         "data": [
-                            {"id": mid, "object": "model", "created": int(sched.started_at), "owned_by": "aitherium-awzeal"}
+                            {
+                                "id": mid,
+                                "object": "model",
+                                "created": int(sched.started_at),
+                                "owned_by": "aitherium-awzeal",
+                                "max_model_len": eng.max_ctx,
+                                "context_length": eng.max_ctx,
+                                "input_modalities": ["text", "image"] if vision_ready else ["text"],
+                                "capabilities": {
+                                    "vision": vision_ready,
+                                    "lora": bool(getattr(eng, "lora_supported", False)),
+                                    "logprobs": bool(getattr(eng, "logprobs_supported", False)),
+                                    "aitherkvcache": bool(akv["enabled"]),
+                                },
+                                "meta": {
+                                    "n_ctx": eng.max_ctx,
+                                    "max_ctx": eng.max_ctx,
+                                    "context_length": eng.max_ctx,
+                                    "n_ctx_train": n_ctx_train,
+                                    "n_slots": eng.n_slots,
+                                    "kv_quant": eng.kv_quant_str,
+                                    "kv_k_format": akv["k_format"],
+                                    "kv_v_format": akv["v_format"],
+                                    "kv_bytes_per_page": akv["bytes_per_page"],
+                                    "kv_bytes_per_token": akv["bytes_per_token"],
+                                    "kv_tokens_capacity": akv["tokens_capacity"],
+                                    "kv_pool_gib": akv["kv_pool_gib"],
+                                    "aitherkvcache": akv,
+                                    "gguf": os.path.basename(eng.gguf_path),
+                                    "mmproj": mmproj_name,
+                                },
+                            }
                             for mid in ids
                         ],
                     },
@@ -1631,12 +2135,18 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 self._send_json(200, eng.list_lora_adapters())
                 return
             if path == "/props":
+                used_p, tot_p = eng.kv_stats()
+                akv = _qwen4_aitherkvcache_info(eng, used_p, tot_p)
+                n_ctx_train = int(getattr(eng, "n_ctx_train", Q4_ENGINE_MAX_CTX) or Q4_ENGINE_MAX_CTX)
                 self._send_json(
                     200,
                     {
                         "model_alias": sched.model_id,
                         "total_slots": eng.n_slots,
                         "default_generation_settings": {"n_ctx": eng.max_ctx},
+                        "n_ctx_train": n_ctx_train,
+                        "kv_quant": eng.kv_quant_str,
+                        "aitherkvcache": akv,
                         "lora_supported": eng.lora_supported,
                         "logprobs_supported": eng.logprobs_supported,
                         "prefix_kv_cache": "bypassed_when_lora_active",
@@ -1647,6 +2157,51 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            eng = sched.engine
+            if path in ("/v1/gpu/drain", "/v1/gpu/lease", "/v1/gpu/release"):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "JSON object required"})
+                    return
+                if path == "/v1/gpu/drain":
+                    raw_ttl = body.get("ttl_s")
+                    drain_ttl_s: Optional[float] = None
+                    if raw_ttl is not None and raw_ttl != "":
+                        try:
+                            drain_ttl_s = float(raw_ttl)
+                        except (TypeError, ValueError):
+                            self._send_json(400, {"error": f"Invalid ttl_s: {raw_ttl!r}"})
+                            return
+                    res = sched.drain_gpu(
+                        timeout_s=float(body.get("timeout_s", 15.0)),
+                        reason=str(body.get("reason", "gpu-yield")),
+                        cancel_pending=bool(body.get("cancel_pending", False)),
+                        ttl_s=drain_ttl_s,
+                    )
+                    self._send_json(200, res)
+                    return
+                if path == "/v1/gpu/lease":
+                    code, res = sched.acquire_gpu_lease(
+                        holder=str(body.get("holder", "external")),
+                        reason=str(body.get("reason", "gpu-render")),
+                        ttl_s=float(body.get("ttl_s", 600.0)),
+                        timeout_s=float(body.get("timeout_s", 15.0)),
+                        cancel_pending=bool(body.get("cancel_pending", False)),
+                    )
+                    self._send_json(code, res)
+                    return
+                code, res = sched.release_gpu_lease(
+                    holder=(str(body["holder"]) if body.get("holder") else None),
+                    force=bool(body.get("force", False)),
+                )
+                self._send_json(code, res)
+                return
             if path == "/lora-adapters":
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(length) if length > 0 else b"[]"
@@ -1662,6 +2217,42 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 return
             if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
                 self._send_json(404, {"error": f"Unknown path: {path}"})
+                return
+
+            yield_fn = getattr(sched, "is_gpu_yielding", None)
+            yield_info = yield_fn() if callable(yield_fn) else None
+            if yield_info is not None:
+                raw = json.dumps(
+                    {
+                        "error": {
+                            "code": "gpu_leased",
+                            "type": "service_unavailable",
+                            "message": f"{sched.model_id} is currently draining or leased for GPU yield; retry shortly.",
+                            "gpu_lease": yield_info,
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "5")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            cuda_err = getattr(sched, "_cuda_fatal_error", None)
+            if cuda_err:
+                self._send_json(
+                    503,
+                    {
+                        "error": {
+                            "code": "cuda_engine_error",
+                            "type": "server_error",
+                            "message": str(cuda_err),
+                        }
+                    },
+                )
                 return
 
             length = int(self.headers.get("Content-Length", "0"))
@@ -1782,12 +2373,19 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     prompt_text = str(raw_prompt)
                 else:
                     try:
-                        prompt_text = format_qwen4_messages(
-                            messages,
-                            enable_thinking=enable_thinking,
-                            tools=tools,
-                            allow_vision=False,
-                        )
+                        try:
+                            prompt_text = format_qwen4_messages(
+                                messages,
+                                enable_thinking=enable_thinking,
+                                tools=tools,
+                                allow_vision=False,
+                            )
+                        except TypeError:
+                            prompt_text = format_qwen4_messages(
+                                messages,
+                                enable_thinking=enable_thinking,
+                                tools=tools,
+                            )
                     except VisionUnavailableError as exc:
                         self._send_json(
                             400,
@@ -1851,8 +2449,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                             "prompt_tokens": stats.get("prompt_tokens", 0),
                             "completion_tokens": stats.get("completion_tokens", 0),
                             "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
+                            "prompt_tokens_details": {
+                                "cached_tokens": int(stats.get("cached_tokens", 0)),
+                            },
                         },
                         "timings": {
+                            "cache_n": int(stats.get("cached_tokens", 0)),
                             "prompt_ms": stats.get("prefill_ms", 0.0),
                             "predicted_ms": stats.get("decode_ms", 0.0),
                             "predicted_per_second": stats.get("decode_tps", 0.0),
@@ -1870,13 +2472,22 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 return
 
             # Streaming SSE (concurrent across all N slots!)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            # Defer HTTP 200 SSE headers until the first non-error event so pre-first-token
+            # engine/CUDA faults fail closed with HTTP 503 instead of empty HTTP 200.
+            sse_started = False
+
+            def _ensure_sse_headers() -> None:
+                nonlocal sse_started
+                if not sse_started:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    sse_started = True
 
             stats = {}
+            err_msg: Optional[str] = None
             full_streamed: List[str] = []
             client_gone = False
             while True:
@@ -1885,7 +2496,19 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     client_gone = True
                     break
                 kind, payload = ev
-                if kind == "delta":
+                if kind == "error":
+                    err_msg = str(payload)
+                elif kind == "progress":
+                    p_chunk = build_sse_progress_chunk(cid, created, sched.model_id, payload)
+                    try:
+                        _ensure_sse_headers()
+                        self.wfile.write(f"data: {json.dumps(p_chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        req.cancelled.set()
+                        client_gone = True
+                        break
+                elif kind == "delta":
                     full_streamed.append(payload)
                     chunk = {
                         "id": cid,
@@ -1895,6 +2518,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
                     }
                     try:
+                        _ensure_sse_headers()
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1907,6 +2531,26 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
             if client_gone:
                 return
+
+            if err_msg:
+                err_payload = {
+                    "error": {
+                        "code": "cuda_engine_error",
+                        "type": "server_error",
+                        "message": err_msg,
+                    }
+                }
+                if not sse_started:
+                    self._send_json(503, err_payload)
+                else:
+                    try:
+                        self.wfile.write(f"data: {json.dumps(err_payload)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                return
+
+            _ensure_sse_headers()
 
             finish_reason = stats.get("finish_reason", "stop")
             if tools:
@@ -1939,8 +2583,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     "prompt_tokens": stats.get("prompt_tokens", 0),
                     "completion_tokens": stats.get("completion_tokens", 0),
                     "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
+                    "prompt_tokens_details": {
+                        "cached_tokens": int(stats.get("cached_tokens", 0)),
+                    },
                 },
                 "timings": {
+                    "cache_n": int(stats.get("cached_tokens", 0)),
                     "prompt_ms": stats.get("prefill_ms", 0.0),
                     "predicted_ms": stats.get("decode_ms", 0.0),
                     "predicted_per_second": stats.get("decode_tps", 0.0),
@@ -1986,7 +2634,11 @@ def main() -> int:
     ap.add_argument("--extra-aliases", default="")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8126)
-    ap.add_argument("--max-ctx", type=int, default=131072)
+    ap.add_argument(
+        "--max-ctx",
+        default=os.environ.get("AWZEAL_MAX_CTX", "auto"),
+        help="Max context in tokens (up to 1048576), or 'auto' (default) to auto-size up to 1M from live free VRAM",
+    )
     ap.add_argument("--n-slots", type=int, default=4)
     ap.add_argument("--max-pages", type=int, default=0, help="0 = auto-size from live free VRAM")
     _kv_bits_env = {"16": "fp16", "2": "tq2", "3": "tq3", "k16v3": "k16v3"}.get(os.environ.get("AWZEAL_KV_BITS", "").strip(), "tq2")
@@ -2025,6 +2677,10 @@ def main() -> int:
                     help="GPU-time share of background prefill while an interactive stream decodes")
     ap.add_argument("--prefill-aging-tps", type=float, default=float(os.environ.get("AWZEAL_PREFILL_AGING_TPS", "64")),
                     help="shortest-remaining-first aging: tokens of priority credit per second waited")
+    ap.add_argument("--pkv-dir", default=os.environ.get("AWZEAL_PKV_DIR", ""),
+                    help="Optional NVMe directory for persistent Prefix-KV cache across restarts (env AWZEAL_PKV_DIR)")
+    ap.add_argument("--pkv-max-disk-gib", type=float, default=float(os.environ.get("AWZEAL_PKV_MAX_DISK_GIB", "8.0")),
+                    help="Max NVMe disk budget in GiB for Prefix-KV cache with LRU eviction (env AWZEAL_PKV_MAX_DISK_GIB)")
     ap.add_argument("--lora", action="append", default=[],
                     help="Optional LoRA adapter GGUF path (repeatable; always initialized at scale=0.0)")
     ap.add_argument("--lora-init-without-apply", action="store_true",
@@ -2067,6 +2723,8 @@ def main() -> int:
         bg_prefill_share=args.bg_prefill_share,
         bg_prefill_share_interactive=args.bg_prefill_share_interactive,
         prefill_aging_tps=args.prefill_aging_tps,
+        pkv_dir=args.pkv_dir,
+        pkv_max_disk_gib=args.pkv_max_disk_gib,
     )
     srv = ThreadingHTTPServer((args.host, args.port), _make_handler(sched))
     def _on_sigterm(_signum, _frame):

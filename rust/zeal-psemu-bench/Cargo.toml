@@ -1,0 +1,18 @@
+[package]
+name = "zeal-psemu-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency #![no_std]-core Rust hot-loop benchmark suite (MRL-64 wake-gate, PTQ1_0 ternary packer, MXFP4 dequantizer) for psemu / unikernel profiling"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = true

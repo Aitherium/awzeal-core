@@ -34,6 +34,44 @@ curl -fsSL a30.sh/zeal | sh
 
 > **Place GGUFs on native Linux ext4** (e.g., `/var/lib/aither/models/aitherzeal-35b/`), never on Windows `/mnt/c` (9p DrvFS stalls SSD-LRU PLE table reads).
 
+### Verified AitherCore Dense Family (`3B` / `8B` / `14B` — Hadamard `PTQ2_A32`, `Mixed Q8_0-Attn`, FP16 LoRAs & Token-Level MoLoRA)
+
+Forged from clean pure-BF16 Mistral 3 checkpoints (`$0.00` local forge) and served directly by `libawzeal_bonsai.so` + `libawzeal_cuda.so` (`#15` FP16 Pre-Hadamard LoRA, `#16` tiled SRAM FlashAttention-2 + TensorCore LoRA prefill, `#17` Token-Level MoLoRA `aithercore/auto`). Measured live on a 12 GiB RTX 5070 Laptop GPU (`batch=1`, `ctx=4096`):
+
+| Model | File(s) | GGUF Size | VRAM (`ctx=4096`) | Peak Prefill (`pp256`) | Decode (`batch=1` bench / `tg128`) | Public Download |
+|---|---|---|---|---|---|---|
+| **`AitherCore-3B`** *(`Mixed Q8_0-Attn` / `PTQ2_A32`)* | `AitherCore-3B-Hadamard-Mixed.gguf` · `AitherCore-3B-Hadamard-PTQ2_A32.gguf` | **`1.77 GiB`** / **`1.20 GiB`** | **`2.57 GiB`** / **`2.00 GiB`** | **`1,794.7`** / **`1,874.1 tok/s`** | **`103.1`** / **`117.4 tok/s`** | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-3B-Hadamard-PTQ2_A32) |
+| **`AitherCore-8B`** *(`Mixed Q8_0-Attn` / `PTQ2_A32`)* | `AitherCore-8B-Hadamard-Mixed.gguf` · `AitherCore-8B-Hadamard-PTQ2_A32.gguf` | **`3.98 GiB`** / **`2.99 GiB`** | **`4.62 GiB`** / **`3.63 GiB`** | **`764.5 tok/s`** | **`46.5`** / **`58.4 tok/s`** | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-8B-Hadamard-PTQ2_A32) |
+| **`AitherCore-14B`** *(`Mixed Q8_0-Attn` + 5-Expert MoLoRA)* | `AitherCore-14B-Hadamard-Mixed.gguf` · `AitherCore-14B-Hadamard-PTQ2_A32.gguf` | **`6.04 GiB`** / **`4.57 GiB`** | **`6.77 GiB`** / **`5.40 GiB`** | **`490.0 tok/s`** | **`30.6`** / **`27.6 tok/s`** *(5-exp)* | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-14B-Hadamard-PTQ2_A32) |
+
+#### Try AitherCore in 1 Command with Docker (Zero PyTorch, Public GHCR)
+
+```bash
+# NVIDIA GPU (Turing / Ampere / Ada / Hopper / Blackwell) — defaults to AitherCore-8B-Mixed (3.98 GiB, ~46 tok/s)
+docker run --rm --gpus all -p 8000:8000 -v aithercore-models:/models ghcr.io/aitherium/aithercore:latest
+
+# Flagship 14B-Mixed (6.04 GiB, 0.6636 AitherBench) or ultra-fast 3B-Mixed (1.77 GiB, ~103 tok/s):
+docker run --rm --gpus all -p 8000:8000 -e MODEL=14b -v aithercore-models:/models ghcr.io/aitherium/aithercore:latest
+docker run --rm --gpus all -p 8000:8000 -e MODEL=3b  -v aithercore-models:/models ghcr.io/aitherium/aithercore:latest
+
+# CPU-only (no GPU required):
+docker run --rm -p 8000:8000 -e MODEL=3b -v aithercore-models:/models ghcr.io/aitherium/aithercore:cpu
+```
+
+Then hit the OpenAI-compatible API directly:
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"aithercore-8b-mixed","messages":[{"role":"user","content":"Explain Walsh-Hadamard quantization in two sentences."}],"max_tokens":128}'
+```
+
+```bash
+# Or build from source & serve directly:
+make build/libawzeal_bonsai.so build/libawzeal_cuda.so CUDA_ARCHS=120
+python3 python/awzeal_serve.py --model ~/.local/share/awnix/models/AitherCore-8B-Hadamard-Mixed.gguf \
+  --lib build/libawzeal_bonsai.so --cuda-lib build/libawzeal_cuda.so --gpu-permille 1000 --port 10000 --ctx 4096
+```
+
 ## What's inside
 
 | Path | Contents |

@@ -318,31 +318,42 @@ static void *ar_alloc(u64 n) {
 
 /* ------------------------------------------------------------------ model description */
 
-#define TYPE_F32    0
-#define TYPE_Q8_0   8      /* ggml Q8_0: f16 d + 32 int8 per 32 weights; never Hadamard-folded (AitherBits mixed) */
-#define TYPE_Q1_0   41     /* Bonsai 1: f16 d + 16 bytes of sign bits (LSB first), +-d */
-#define TYPE_Q2_0   42     /* legacy Prism 2-bit: byte-identical to PQ2_0 */
-#define TYPE_PQ2_0  142
-#define TYPE_PTQ1_0 143    /* Bonsai 2 ternary: 24 B qs (5 trits) + 2 B qh (4 trits) + f16 d LAST */
-#define PQ_BLK      34     /* f16 d + 32 bytes of 2-bit codes, 128 weights */
-#define Q1_BLK      18
-#define PTQ1_BLK    28
-#define Q8_SUB      34     /* one 32-weight Q8_0 sub-block */
-#define Q8_BLK      136    /* 4 Q8_0 sub-blocks = 128 weights */
+#define TYPE_F32      0
+#define TYPE_Q8_0     8    /* ggml Q8_0: f16 d + 32 int8 per 32 weights; never Hadamard-folded (AitherBits mixed) */
+#define TYPE_Q4_K     12   /* ggml Q4_K: 144 B per 256 weights (= 72 B per 128); K % 256 == 0 */
+#define TYPE_Q6_K     14   /* ggml Q6_K: 210 B per 256 weights (= 105 B per 128); K % 256 == 0 */
+#define TYPE_Q1_0     41   /* Bonsai 1: f16 d + 16 bytes of sign bits (LSB first), +-d */
+#define TYPE_Q2_0     42   /* legacy Prism 2-bit: byte-identical to PQ2_0 */
+#define TYPE_PQ2_0    142
+#define TYPE_PTQ1_0   143  /* Bonsai 2 ternary: 24 B qs (5 trits) + 2 B qh (4 trits) + f16 d LAST */
+#define TYPE_PTQ2_A32 145  /* v3 Hadamard asymmetric 2-bit g=32: f16 d, f16 dmin, u8 sc_mn[4], u8 qs[32] = 40 B/128 */
+#define PQ_BLK        34   /* f16 d + 32 bytes of 2-bit codes, 128 weights */
+#define Q1_BLK        18
+#define PTQ1_BLK      28
+#define PTQ2_A32_BLK  40
+#define Q4K_BLK       144  /* 256 weights -> 72 B per 128 weights */
+#define Q6K_BLK       210  /* 256 weights -> 105 B per 128 weights */
+#define Q8_SUB        34   /* one 32-weight Q8_0 sub-block */
+#define Q8_BLK        136  /* 4 Q8_0 sub-blocks = 128 weights */
 
-/* bytes per 128-weight block, 0 = not a matmul format this engine runs */
+/* bytes per 128-weight block, 0 = not a matmul format this engine runs (Q4_K/Q6_K require K % 256 == 0) */
 static i64 blk_bytes(u32 t) {
     switch (t) {
     case TYPE_PQ2_0: case TYPE_Q2_0: return PQ_BLK;
     case TYPE_PTQ1_0: return PTQ1_BLK;
+    case TYPE_PTQ2_A32: return PTQ2_A32_BLK;
     case TYPE_Q1_0: return Q1_BLK;
     case TYPE_Q8_0: return Q8_BLK;
+    case TYPE_Q4_K: return 72;
+    case TYPE_Q6_K: return 105;
     default: return 0;
     }
 }
 /* activation layout the format's kernel consumes: 0 = 2-bit interleave (PQ2_0/Q2_0), 1 = grouped,
- * 2 = natural element order (Q8_0) */
-static int blk_nat(u32 t) { return t == TYPE_Q8_0 ? 2 : (t == TYPE_PTQ1_0 || t == TYPE_Q1_0); }
+ * 2 = natural element order (Q8_0, PTQ2_A32, Q4_K, Q6_K) */
+static int blk_nat(u32 t) {
+    return (t == TYPE_Q8_0 || t == TYPE_PTQ2_A32 || t == TYPE_Q4_K || t == TYPE_Q6_K) ? 2 : (t == TYPE_PTQ1_0 || t == TYPE_Q1_0);
+}
 
 typedef struct {
     const u8 *data;
@@ -392,7 +403,10 @@ typedef struct {
     i64 sign_w[8];
     i64 n_sign;
     int had_version, tied_output;
-    int dense;             /* qwen3: every layer plain GQA softmax attention, no gate, no DeltaNet */
+    int dense;             /* qwen3 / mistral3: every layer plain GQA softmax attention, no gate, no DeltaNet */
+    int mistral3;          /* mistral3 (AitherCore-14B / Ministral-3): optional QK-norm, llama_4_scaling, Tekken */
+    float llama4_beta;     /* llama_4_scaling beta (0.1 for Ministral-3; 0 = disabled) */
+    i64 llama4_orig_ctx;   /* llama_4_scaling original_max_position_embeddings (16384 for Ministral-3) */
     int pre_qwen2;         /* tokenizer.ggml.pre = qwen2: \p{L}+ words, \p{M} counts as punctuation */
     int yarn;              /* rope.scaling.type = yarn (ggml rope_yarn) */
     float y_fs, y_ext, y_attn, y_beta_fast, y_beta_slow, y_corr0, y_corr1, y_mscale, rope_factor;
@@ -406,7 +420,7 @@ typedef struct {
     u32 *mrg_len;
     u32 *vh, *mh;          /* open-addressing hash tables: id+1 / rank+1 */
     u32 vh_mask, mh_mask;
-    i32 eos, eot, im_start, im_end, think, think_end, nl;
+    i32 bos, eos, eot, im_start, im_end, think, think_end, inst_start, inst_end, nl;
     u8 b2u_len[256];
     u8 b2u[256][2];        /* gpt2 bytes_to_unicode as UTF-8 */
     i16 u2b[512];          /* codepoint -> byte (-1 = none) */
@@ -414,9 +428,96 @@ typedef struct {
 
 static model_t M;
 
+/* Pre-Hadamard CPU LoRA state (caller-owned A/B buffers; zero malloc, freestanding-safe) */
+typedef struct {
+    const float *a;        /* [rank, in_dim] */
+    const float *b;        /* [out_dim, rank] */
+    int in_dim, out_dim, rank;
+} bz_lora_mat_t;
+
+typedef struct {
+    int registered;
+    float alpha;
+    int rank;
+    float scale;
+    bz_lora_mat_t mat[MAX_LAYERS][BZ_LORA_N_TARGETS];
+} bz_lora_adapter_t;
+
+static bz_lora_adapter_t g_lora[BZ_LORA_MAX_ADAPTERS];
+static int g_lora_any_active;
+
+int bz_lora_register(int adapter_id, float alpha, int rank) {
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || rank <= 0 || rank > 256) return -1;
+    bz_memset(&g_lora[adapter_id], 0, sizeof(g_lora[adapter_id]));
+    g_lora[adapter_id].registered = 1;
+    g_lora[adapter_id].alpha = alpha;
+    g_lora[adapter_id].rank = rank;
+    g_lora[adapter_id].scale = 0.0f;
+    return 0;
+}
+
+int bz_lora_set_tensor(int adapter_id, int layer, int target,
+                       const float *a, const float *b,
+                       int in_dim, int out_dim, int rank) {
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_lora[adapter_id].registered) return -1;
+    if (layer < 0 || layer >= MAX_LAYERS || target < 0 || target >= BZ_LORA_N_TARGETS) return -2;
+    if (!a || !b || in_dim <= 0 || out_dim <= 0 || rank <= 0 || rank > 256) return -3;
+    bz_lora_mat_t *m = &g_lora[adapter_id].mat[layer][target];
+    m->a = a; m->b = b; m->in_dim = in_dim; m->out_dim = out_dim; m->rank = rank;
+    return 0;
+}
+
+int bz_lora_set_scale(int adapter_id, float scale) {
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS || !g_lora[adapter_id].registered) return -1;
+    g_lora[adapter_id].scale = scale;
+    int any = 0;
+    for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
+        if (g_lora[i].registered && g_lora[i].scale != 0.0f) any = 1;
+    }
+    g_lora_any_active = any;
+    return 0;
+}
+
+void bz_lora_clear_all(void) {
+    bz_memset(g_lora, 0, sizeof(g_lora));
+    g_lora_any_active = 0;
+}
+
+static void bz_lora_apply_cpu(int layer, int target, const float *x, i64 xstride, i64 T, float *out, i64 ostride) {
+    if (!g_lora_any_active || layer < 0 || layer >= MAX_LAYERS || target < 0 || target >= BZ_LORA_N_TARGETS) return;
+    float tmp[256];
+    for (int aid = 0; aid < BZ_LORA_MAX_ADAPTERS; aid++) {
+        const bz_lora_adapter_t *ad = &g_lora[aid];
+        if (!ad->registered || ad->scale == 0.0f) continue;
+        const bz_lora_mat_t *m = &ad->mat[layer][target];
+        if (!m->a || !m->b || m->rank <= 0 || m->rank > 256) continue;
+        const float eff = (ad->alpha / (float)m->rank) * ad->scale;
+        for (i64 t = 0; t < T; t++) {
+            const float *xt = x + t * xstride;
+            float *yt = out + t * ostride;
+            for (int r = 0; r < m->rank; r++) {
+                const float *ar = m->a + (i64)r * m->in_dim;
+                float acc = 0.0f;
+                for (int k = 0; k < m->in_dim; k++) acc += ar[k] * xt[k];
+                tmp[r] = acc * eff;
+            }
+            for (int o = 0; o < m->out_dim; o++) {
+                const float *br = m->b + (i64)o * m->rank;
+                float acc = 0.0f;
+                for (int r = 0; r < m->rank; r++) acc += br[r] * tmp[r];
+                yt[o] += acc;
+            }
+        }
+    }
+}
+
 /* runtime state */
 static i64 g_ctx;
 static u16 *g_kcache, *g_vcache;   /* [n_attn][ctx][n_head_kv*head_dim] f16 */
+static u8  *g_kcache_q, *g_vcache_q; /* [n_attn][ctx][n_head_kv][head_dim/4] 1.58-bit Hadamard TurboQuant trits */
+static u16 *g_kcache_s, *g_vcache_s; /* [n_attn][ctx][n_head_kv] f16 TurboQuant scales */
+static int  g_kv_quant_req = 0;    /* caller preference: 0=fp16, 1=tq2 */
+static int  g_kv_quant = 0;        /* effective CPU KV mode after bz_init: 0=fp16, 1=tq2 */
 static float *g_ssm;               /* [n_rec][dt_rank][d_state][d_state], s[j*S+i] = S[i][j] */
 static float *g_conv;              /* [n_rec][conv_k-1][conv_ch] oldest first */
 static float *g_logits;
@@ -427,6 +528,7 @@ static u32 *b_act_d;
 static i8 *b_act_qs;
 static float *w_scores, *w_conv;
 static i32 *g_ids;
+static i64 g_ids_cap;
 static u32 *g_cpt;
 static u8 *g_word;
 static i32 *g_sym;
@@ -617,6 +719,7 @@ static wt_t get_w(const char *name, i64 ne0, i64 ne1) {
     if (t->nd != 2 || ne0 <= 0 || ne1 <= 0 || t->ne[0] != (u64)ne0 || t->ne[1] != (u64)ne1) { g_err = E_SHAPE; return w; }
     if (!blk_bytes(t->type) && t->type != TYPE_F32) { g_err = E_FORMAT; return w; }
     if (t->type != TYPE_F32 && ne0 % 128) { g_err = E_SHAPE; return w; }
+    if ((t->type == TYPE_Q4_K || t->type == TYPE_Q6_K) && ne0 % 256) { g_err = E_SHAPE; return w; }
     u64 tb = t_bytes(t);
     if (t->off > UINT64_MAX - g_data_start || tb == UINT64_MAX) { g_err = E_PARTS; return w; }
     w.data = file_ptr(g_data_start + t->off, tb);
@@ -656,6 +759,7 @@ static wt_t get_layer_w(const char *name, i64 ne0, i64 ne1, u64 *out_off, u64 *m
     if (t->nd != 2 || ne0 <= 0 || ne1 <= 0 || t->ne[0] != (u64)ne0 || t->ne[1] != (u64)ne1) { g_err = E_SHAPE; return w; }
     if (!blk_bytes(t->type) && t->type != TYPE_F32) { g_err = E_FORMAT; return w; }
     if (t->type != TYPE_F32 && ne0 % 128) { g_err = E_SHAPE; return w; }
+    if ((t->type == TYPE_Q4_K || t->type == TYPE_Q6_K) && ne0 % 256) { g_err = E_SHAPE; return w; }
     u64 tb = t_bytes(t);
     if (t->off > UINT64_MAX - g_data_start || tb == UINT64_MAX) { g_err = E_PARTS; return w; }
     u64 foff = g_data_start + t->off;
@@ -841,12 +945,93 @@ static int blk_code(const u8 *b, u32 type, int e) {
     if (type == TYPE_Q1_0) return (b[2 + (e >> 3)] >> (e & 7)) & 1 ? 1 : -1;
     return ((b[2 + e / 4] >> ((e % 4) * 2)) & 3) - 1;   /* PQ2_0 / Q2_0 */
 }
+static inline void get_scale_min_k4(int j, const u8 *q, u8 *d, u8 *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (u8)((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        *m = (u8)((q[j + 4] >> 4)    | ((q[j]     >> 6) << 4));
+    }
+}
 static void dequant_row(const u8 *row, u32 type, i64 K, float *x) {
     if (type == TYPE_Q8_0) {   /* ggml dequantize_row_q8_0 */
         for (i64 s = 0; s < K / 32; s++) {
             const u8 *sb = row + s * Q8_SUB;
             const float d = f16_to_f32((u16)(sb[0] | (sb[1] << 8)));
             for (int j = 0; j < 32; j++) x[s * 32 + j] = (float)(i8)sb[2 + j] * d;
+        }
+        return;
+    }
+    if (type == TYPE_PTQ2_A32) { /* 40 B / 128 elems: f16 d, f16 dmin, u8 sc_mn[4], u8 qs[32] */
+        for (i64 b = 0; b < K / 128; b++) {
+            const u8 *wb = row + b * PTQ2_A32_BLK;
+            const float d0  = f16_to_f32((u16)(wb[0] | (wb[1] << 8))) * (1.0f / 15.0f);
+            const float dm0 = f16_to_f32((u16)(wb[2] | (wb[3] << 8))) * (1.0f / 15.0f);
+            const u8 *sc_mn = wb + 4;
+            const u8 *qs    = wb + 8;
+            for (int s = 0; s < 4; s++) {
+                const float sub_d = d0  * (float)(sc_mn[s] & 0x0Fu);
+                const float sub_m = dm0 * (float)(sc_mn[s] >> 4);
+                float *dst = x + b * 128 + s * 32;
+                for (int j = 0; j < 8; j++) {
+                    u8 q = qs[s * 8 + j];
+                    dst[4 * j + 0] = (float)((q >> 0) & 3u) * sub_d - sub_m;
+                    dst[4 * j + 1] = (float)((q >> 2) & 3u) * sub_d - sub_m;
+                    dst[4 * j + 2] = (float)((q >> 4) & 3u) * sub_d - sub_m;
+                    dst[4 * j + 3] = (float)((q >> 6) & 3u) * sub_d - sub_m;
+                }
+            }
+        }
+        return;
+    }
+    if (type == TYPE_Q4_K) { /* ggml dequantize_row_q4_K: 144 B / 256 elems */
+        for (i64 b = 0; b < K / 256; b++) {
+            const u8 *blk = row + b * Q4K_BLK;
+            const float d    = f16_to_f32((u16)(blk[0] | (blk[1] << 8)));
+            const float dmin = f16_to_f32((u16)(blk[2] | (blk[3] << 8)));
+            const u8 *sc = blk + 4;
+            const u8 *qs = blk + 16;
+            for (int g = 0; g < 4; g++) {
+                u8 s0, m0, s1, m1;
+                get_scale_min_k4(2 * g + 0, sc, &s0, &m0);
+                get_scale_min_k4(2 * g + 1, sc, &s1, &m1);
+                const float d0 = d * (float)s0, mn0 = dmin * (float)m0;
+                const float d1 = d * (float)s1, mn1 = dmin * (float)m1;
+                const u8 *qg = qs + g * 32;
+                float *dst = x + b * 256 + g * 64;
+                for (int l = 0; l < 32; l++) {
+                    dst[l]      = d0 * (float)(qg[l] & 0x0Fu) - mn0;
+                    dst[l + 32] = d1 * (float)(qg[l] >> 4)    - mn1;
+                }
+            }
+        }
+        return;
+    }
+    if (type == TYPE_Q6_K) { /* ggml dequantize_row_q6_K: 210 B / 256 elems */
+        for (i64 b = 0; b < K / 256; b++) {
+            const u8 *blk = row + b * Q6K_BLK;
+            const u8 *ql = blk;
+            const u8 *qh = blk + 128;
+            const i8 *sc = (const i8 *)(blk + 192);
+            const float d = f16_to_f32((u16)(blk[208] | (blk[209] << 8)));
+            for (int half = 0; half < 2; half++) {
+                const u8 *qlh = ql + half * 64;
+                const u8 *qhh = qh + half * 32;
+                const i8 *sch = sc + half * 8;
+                float *dst = x + b * 256 + half * 128;
+                for (int j = 0; j < 32; j++) {
+                    int is = j >> 4;
+                    int q1 = (int)((qlh[j]      & 0x0Fu) | (((qhh[j] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((qlh[j + 32] & 0x0Fu) | (((qhh[j] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((qlh[j]      >> 4)    | (((qhh[j] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((qlh[j + 32] >> 4)    | (((qhh[j] >> 6) & 3u) << 4)) - 32;
+                    dst[j +  0] = d * (float)(sch[is + 0] * q1);
+                    dst[j + 32] = d * (float)(sch[is + 2] * q2);
+                    dst[j + 64] = d * (float)(sch[is + 4] * q3);
+                    dst[j + 96] = d * (float)(sch[is + 6] * q4);
+                }
+            }
         }
         return;
     }
@@ -1430,8 +1615,375 @@ static void mm_q8_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, floa
 #endif
 }
 
+/* out[t*ostride + r] = W[r] . x[t], W PTQ2_A32 [K, M] (40 B / 128 elems), natural Q8_0 acts (blk_nat 2) */
+static void mm_ptq2_a32_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
+                             i64 r0, i64 r1) {
+    const i64 nb = w->ne0 / 128;
+#if defined(__x86_64__) && !defined(BZ_FORCE_SCALAR)
+    const __m256i m3   = _mm256_set1_epi8(3);
+    const __m256i ones = _mm256_set1_epi16(1);
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    if (T == 1) {
+        for (i64 r = r0; r < r1; r++) {
+            const u8 *wr = w->data + r * nb * PTQ2_A32_BLK;
+            __m256 acc0 = _mm256_setzero_ps();
+            float macc0 = 0.0f;
+            for (i64 b = 0; b < nb; b++) {
+                const u8 *wb = wr + b * PTQ2_A32_BLK;
+                if (b + 4 < nb) __builtin_prefetch(wb + 4 * PTQ2_A32_BLK, 0, 3);
+                const float d0  = f16_to_f32((u16)(wb[0] | (wb[1] << 8))) * (1.0f / 15.0f);
+                const float dm0 = f16_to_f32((u16)(wb[2] | (wb[3] << 8))) * (1.0f / 15.0f);
+                const u8 *sc_mn = wb + 4;
+                const __m256i v = _mm256_loadu_si256((const __m256i *)(wb + 8));
+                const __m256i c0 = _mm256_and_si256(v, m3);
+                const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(v, 2), m3);
+                const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(v, 4), m3);
+                const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(v, 6), m3);
+                const __m256i e01_lo = _mm256_unpacklo_epi8(c0, c1);
+                const __m256i e23_lo = _mm256_unpacklo_epi8(c2, c3);
+                const __m256i e01_hi = _mm256_unpackhi_epi8(c0, c1);
+                const __m256i e23_hi = _mm256_unpackhi_epi8(c2, c3);
+                const __m256i u0 = _mm256_unpacklo_epi16(e01_lo, e23_lo);
+                const __m256i u1 = _mm256_unpackhi_epi16(e01_lo, e23_lo);
+                const __m256i u2 = _mm256_unpacklo_epi16(e01_hi, e23_hi);
+                const __m256i u3 = _mm256_unpackhi_epi16(e01_hi, e23_hi);
+                __m256i ws[4];
+                ws[0] = _mm256_permute2x128_si256(u0, u1, 0x20);
+                ws[1] = _mm256_permute2x128_si256(u2, u3, 0x20);
+                ws[2] = _mm256_permute2x128_si256(u0, u1, 0x31);
+                ws[3] = _mm256_permute2x128_si256(u2, u3, 0x31);
+                const qblk_t *xb = xq + b;
+                for (int s = 0; s < 4; s++) {
+                    const float sub_d = d0  * (float)(sc_mn[s] & 0x0Fu);
+                    const float sub_m = dm0 * (float)(sc_mn[s] >> 4);
+                    __m256i p = _mm256_maddubs_epi16(ws[s], _mm256_load_si256((const __m256i *)(xb->q + 32 * s)));
+                    __m256  f = _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones));
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(sub_d * xb->sv[2 * s]), f, acc0);
+                    macc0 += sub_m * (xb->cv[2 * s] + xb->cv[2 * s + 1]);
+                }
+            }
+            out[r] = hsum8(acc0) - macc0;
+        }
+        return;
+    }
+    __m256 acc[BZ_TMAX];
+    float macc[BZ_TMAX];
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb * PTQ2_A32_BLK;
+        for (i64 t = 0; t < T; t++) {
+            acc[t]  = _mm256_setzero_ps();
+            macc[t] = 0.0f;
+        }
+        for (i64 b = 0; b < nb; b++) {
+            const u8 *wb = wr + b * PTQ2_A32_BLK;
+            const float d0  = f16_to_f32((u16)(wb[0] | (wb[1] << 8))) * (1.0f / 15.0f);
+            const float dm0 = f16_to_f32((u16)(wb[2] | (wb[3] << 8))) * (1.0f / 15.0f);
+            const u8 *sc_mn = wb + 4;
+            float sub_d[4], sub_m[4];
+            for (int s = 0; s < 4; s++) {
+                sub_d[s] = d0  * (float)(sc_mn[s] & 0x0Fu);
+                sub_m[s] = dm0 * (float)(sc_mn[s] >> 4);
+            }
+            const __m256i v = _mm256_loadu_si256((const __m256i *)(wb + 8));
+            const __m256i c0 = _mm256_and_si256(v, m3);
+            const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(v, 2), m3);
+            const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(v, 4), m3);
+            const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(v, 6), m3);
+            const __m256i e01_lo = _mm256_unpacklo_epi8(c0, c1);
+            const __m256i e23_lo = _mm256_unpacklo_epi8(c2, c3);
+            const __m256i e01_hi = _mm256_unpackhi_epi8(c0, c1);
+            const __m256i e23_hi = _mm256_unpackhi_epi8(c2, c3);
+            const __m256i u0 = _mm256_unpacklo_epi16(e01_lo, e23_lo);
+            const __m256i u1 = _mm256_unpackhi_epi16(e01_lo, e23_lo);
+            const __m256i u2 = _mm256_unpacklo_epi16(e01_hi, e23_hi);
+            const __m256i u3 = _mm256_unpackhi_epi16(e01_hi, e23_hi);
+            __m256i ws[4];
+            ws[0] = _mm256_permute2x128_si256(u0, u1, 0x20);
+            ws[1] = _mm256_permute2x128_si256(u2, u3, 0x20);
+            ws[2] = _mm256_permute2x128_si256(u0, u1, 0x31);
+            ws[3] = _mm256_permute2x128_si256(u2, u3, 0x31);
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb = xq + t * xstride + b;
+                for (int s = 0; s < 4; s++) {
+                    __m256i p = _mm256_maddubs_epi16(ws[s], _mm256_load_si256((const __m256i *)(xb->q + 32 * s)));
+                    __m256  f = _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones));
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(sub_d[s] * xb->sv[2 * s]), f, acc[t]);
+                    macc[t] += sub_m[s] * (xb->cv[2 * s] + xb->cv[2 * s + 1]);
+                }
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = hsum8(acc[t]) - macc[t];
+    }
+#else
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb * PTQ2_A32_BLK;
+        for (i64 t = 0; t < T; t++) {
+            float acc = 0.0f;
+            for (i64 b = 0; b < nb; b++) {
+                const u8 *wb = wr + b * PTQ2_A32_BLK;
+                const float d0  = f16_to_f32((u16)(wb[0] | (wb[1] << 8))) * (1.0f / 15.0f);
+                const float dm0 = f16_to_f32((u16)(wb[2] | (wb[3] << 8))) * (1.0f / 15.0f);
+                const u8 *sc_mn = wb + 4;
+                const u8 *qs    = wb + 8;
+                const qblk_t *xb = xq + t * xstride + b;
+                for (int s = 0; s < 4; s++) {
+                    const float sub_d = d0  * (float)(sc_mn[s] & 0x0Fu);
+                    const float sub_m = dm0 * (float)(sc_mn[s] >> 4);
+                    const i8 *xp = xb->q + s * 32;
+                    int dot = 0, qsum = 0;
+                    for (int j = 0; j < 8; j++) {
+                        u8 q = qs[s * 8 + j];
+                        int x0 = xp[4 * j + 0], x1 = xp[4 * j + 1], x2 = xp[4 * j + 2], x3 = xp[4 * j + 3];
+                        dot  += (int)((q >> 0) & 3u) * x0 + (int)((q >> 2) & 3u) * x1
+                              + (int)((q >> 4) & 3u) * x2 + (int)((q >> 6) & 3u) * x3;
+                        qsum += x0 + x1 + x2 + x3;
+                    }
+                    acc += xb->sv[2 * s] * (sub_d * (float)dot - sub_m * (float)qsum);
+                }
+            }
+            out[t * ostride + r] = acc;
+        }
+    }
+#endif
+}
+
+/* out[t*ostride + r] = W[r] . x[t], W Q4_K [K, M] (144 B / 256 elems), natural Q8_0 acts (blk_nat 2) */
+static void mm_q4k_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
+                        i64 r0, i64 r1) {
+    const i64 nb256 = w->ne0 / 256;
+#if defined(__x86_64__) && !defined(BZ_FORCE_SCALAR)
+    const __m256i m0f  = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    if (T == 1) {
+        for (i64 r = r0; r < r1; r++) {
+            const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+            __m256 acc0 = _mm256_setzero_ps();
+            float macc0 = 0.0f;
+            for (i64 b = 0; b < nb256; b++) {
+                const u8 *blk = wr + b * Q4K_BLK;
+                if (b + 2 < nb256) __builtin_prefetch(blk + 2 * Q4K_BLK, 0, 3);
+                const float d    = f16_to_f32((u16)(blk[0] | (blk[1] << 8)));
+                const float dmin = f16_to_f32((u16)(blk[2] | (blk[3] << 8)));
+                const u8 *sc = blk + 4;
+                const u8 *qs = blk + 16;
+                const qblk_t *xb0 = xq + (2 * b);
+                const qblk_t *xb1 = xb0 + 1;
+                for (int g = 0; g < 4; g++) {
+                    u8 s0, m0, s1, m1;
+                    get_scale_min_k4(2 * g + 0, sc, &s0, &m0);
+                    get_scale_min_k4(2 * g + 1, sc, &s1, &m1);
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int k0 = (g & 1) * 2;
+                    const int k1 = k0 + 1;
+                    __m256i qv = _mm256_loadu_si256((const __m256i *)(qs + g * 32));
+                    __m256i ql = _mm256_and_si256(qv, m0f);
+                    __m256i qh = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m0f);
+                    __m256i p0 = _mm256_maddubs_epi16(ql, _mm256_load_si256((const __m256i *)(xb->q + 32 * k0)));
+                    __m256i p1 = _mm256_maddubs_epi16(qh, _mm256_load_si256((const __m256i *)(xb->q + 32 * k1)));
+                    __m256  f0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p0, ones));
+                    __m256  f1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p1, ones));
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps((d * (float)s0) * xb->sv[2 * k0]), f0, acc0);
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps((d * (float)s1) * xb->sv[2 * k1]), f1, acc0);
+                    macc0 += (dmin * (float)m0) * (xb->cv[2 * k0] + xb->cv[2 * k0 + 1])
+                           + (dmin * (float)m1) * (xb->cv[2 * k1] + xb->cv[2 * k1 + 1]);
+                }
+            }
+            out[r] = hsum8(acc0) - macc0;
+        }
+        return;
+    }
+    __m256 acc[BZ_TMAX];
+    float macc[BZ_TMAX];
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+        for (i64 t = 0; t < T; t++) {
+            acc[t]  = _mm256_setzero_ps();
+            macc[t] = 0.0f;
+        }
+        for (i64 b = 0; b < nb256; b++) {
+            const u8 *blk = wr + b * Q4K_BLK;
+            const float d    = f16_to_f32((u16)(blk[0] | (blk[1] << 8)));
+            const float dmin = f16_to_f32((u16)(blk[2] | (blk[3] << 8)));
+            const u8 *sc = blk + 4;
+            const u8 *qs = blk + 16;
+            float d_sc[8], d_mn[8];
+            for (int j = 0; j < 8; j++) {
+                u8 s, m;
+                get_scale_min_k4(j, sc, &s, &m);
+                d_sc[j] = d    * (float)s;
+                d_mn[j] = dmin * (float)m;
+            }
+            __m256i ql[4], qh[4];
+            for (int g = 0; g < 4; g++) {
+                __m256i qv = _mm256_loadu_si256((const __m256i *)(qs + g * 32));
+                ql[g] = _mm256_and_si256(qv, m0f);
+                qh[g] = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m0f);
+            }
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb0 = xq + t * xstride + (2 * b);
+                const qblk_t *xb1 = xb0 + 1;
+                for (int g = 0; g < 4; g++) {
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int k0 = (g & 1) * 2;
+                    const int k1 = k0 + 1;
+                    __m256i p0 = _mm256_maddubs_epi16(ql[g], _mm256_load_si256((const __m256i *)(xb->q + 32 * k0)));
+                    __m256i p1 = _mm256_maddubs_epi16(qh[g], _mm256_load_si256((const __m256i *)(xb->q + 32 * k1)));
+                    __m256  f0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p0, ones));
+                    __m256  f1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(p1, ones));
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_sc[2 * g + 0] * xb->sv[2 * k0]), f0, acc[t]);
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_sc[2 * g + 1] * xb->sv[2 * k1]), f1, acc[t]);
+                    macc[t] += d_mn[2 * g + 0] * (xb->cv[2 * k0] + xb->cv[2 * k0 + 1])
+                             + d_mn[2 * g + 1] * (xb->cv[2 * k1] + xb->cv[2 * k1 + 1]);
+                }
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = hsum8(acc[t]) - macc[t];
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(BZ_FORCE_SCALAR)
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    if (T > BZ_TMAX) T = BZ_TMAX;
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+        float acc[BZ_TMAX];
+        for (i64 t = 0; t < T; t++) acc[t] = 0.0f;
+        for (i64 b = 0; b < nb256; b++) {
+            const u8 *blk = wr + b * Q4K_BLK;
+            if (b + 1 < nb256) __builtin_prefetch(blk + Q4K_BLK, 0, 3);
+            const float d    = f16_to_f32((u16)(blk[0] | ((u16)blk[1] << 8)));
+            const float dmin = f16_to_f32((u16)(blk[2] | ((u16)blk[3] << 8)));
+            const u8 *sc = blk + 4;
+            const u8 *qs = blk + 16;
+            float d_sc[8], d_mn[8];
+            for (int j = 0; j < 8; j++) {
+                u8 s, m;
+                get_scale_min_k4(j, sc, &s, &m);
+                d_sc[j] = d    * (float)s;
+                d_mn[j] = dmin * (float)m;
+            }
+            int8x16_t ql0[4], ql1[4], qh0[4], qh1[4];
+            for (int g = 0; g < 4; g++) {
+                uint8x16_t v0 = vld1q_u8(qs + g * 32);
+                uint8x16_t v1 = vld1q_u8(qs + g * 32 + 16);
+                ql0[g] = vreinterpretq_s8_u8(vandq_u8(v0, m0f));
+                ql1[g] = vreinterpretq_s8_u8(vandq_u8(v1, m0f));
+                qh0[g] = vreinterpretq_s8_u8(vshrq_n_u8(v0, 4));
+                qh1[g] = vreinterpretq_s8_u8(vshrq_n_u8(v1, 4));
+            }
+            for (i64 t = 0; t < T; t++) {
+                const qblk_t *xb0 = xq + t * xstride + (2 * b);
+                const qblk_t *xb1 = xb0 + 1;
+                float bsum = 0.0f;
+                for (int g = 0; g < 4; g++) {
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int k0 = (g & 1) * 2;
+                    const int k1 = k0 + 1;
+                    const i8 *xp0 = xb->q + 32 * k0;
+                    const i8 *xp1 = xb->q + 32 * k1;
+                    int32x4_t s0 = bz_sdot_s32(bz_sdot_s32(vdupq_n_s32(0), ql0[g], vld1q_s8(xp0)), ql1[g], vld1q_s8(xp0 + 16));
+                    int32x4_t s1 = bz_sdot_s32(bz_sdot_s32(vdupq_n_s32(0), qh0[g], vld1q_s8(xp1)), qh1[g], vld1q_s8(xp1 + 16));
+                    bsum += d_sc[2 * g + 0] * xb->sv[2 * k0] * (float)vaddvq_s32(s0)
+                          - d_mn[2 * g + 0] * (xb->cv[2 * k0] + xb->cv[2 * k0 + 1])
+                          + d_sc[2 * g + 1] * xb->sv[2 * k1] * (float)vaddvq_s32(s1)
+                          - d_mn[2 * g + 1] * (xb->cv[2 * k1] + xb->cv[2 * k1 + 1]);
+                }
+                acc[t] += bsum;
+            }
+        }
+        for (i64 t = 0; t < T; t++) out[t * ostride + r] = acc[t];
+    }
+#else
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q4K_BLK;
+        for (i64 t = 0; t < T; t++) {
+            float acc = 0.0f;
+            for (i64 b = 0; b < nb256; b++) {
+                const u8 *blk = wr + b * Q4K_BLK;
+                const float d    = f16_to_f32((u16)(blk[0] | (blk[1] << 8)));
+                const float dmin = f16_to_f32((u16)(blk[2] | (blk[3] << 8)));
+                const u8 *sc = blk + 4;
+                const u8 *qs = blk + 16;
+                const qblk_t *xb0 = xq + t * xstride + (2 * b);
+                const qblk_t *xb1 = xb0 + 1;
+                for (int g = 0; g < 4; g++) {
+                    u8 s0, m0, s1, m1;
+                    get_scale_min_k4(2 * g + 0, sc, &s0, &m0);
+                    get_scale_min_k4(2 * g + 1, sc, &s1, &m1);
+                    const qblk_t *xb = (g < 2) ? xb0 : xb1;
+                    const int k0 = (g & 1) * 2;
+                    const int k1 = k0 + 1;
+                    const i8 *xp0 = xb->q + 32 * k0;
+                    const i8 *xp1 = xb->q + 32 * k1;
+                    const u8 *qg = qs + g * 32;
+                    int dot0 = 0, dot1 = 0;
+                    for (int l = 0; l < 32; l++) {
+                        dot0 += (int)(qg[l] & 0x0Fu) * (int)xp0[l];
+                        dot1 += (int)(qg[l] >> 4)    * (int)xp1[l];
+                    }
+                    acc += (d * (float)s0) * xb->sv[2 * k0] * (float)dot0
+                         - (dmin * (float)m0) * (xb->cv[2 * k0] + xb->cv[2 * k0 + 1])
+                         + (d * (float)s1) * xb->sv[2 * k1] * (float)dot1
+                         - (dmin * (float)m1) * (xb->cv[2 * k1] + xb->cv[2 * k1 + 1]);
+                }
+            }
+            out[t * ostride + r] = acc;
+        }
+    }
+#endif
+}
+
+/* out[t*ostride + r] = W[r] . x[t], W Q6_K [K, M] (210 B / 256 elems), natural Q8_0 acts (blk_nat 2) */
+static void mm_q6k_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride,
+                        i64 r0, i64 r1) {
+    const i64 nb256 = w->ne0 / 256;
+    for (i64 r = r0; r < r1; r++) {
+        const u8 *wr = w->data + r * nb256 * Q6K_BLK;
+        for (i64 t = 0; t < T; t++) {
+            float acc = 0.0f;
+            for (i64 b = 0; b < nb256; b++) {
+                const u8 *blk = wr + b * Q6K_BLK;
+                const u8 *ql = blk;
+                const u8 *qh = blk + 128;
+                const i8 *sc = (const i8 *)(blk + 192);
+                const float d = f16_to_f32((u16)(blk[208] | (blk[209] << 8)));
+                for (int half = 0; half < 2; half++) {
+                    const qblk_t *xb = xq + t * xstride + (2 * b + half);
+                    const u8 *qlh = ql + half * 64;
+                    const u8 *qhh = qh + half * 32;
+                    const i8 *sch = sc + half * 8;
+                    float hsum = 0.0f;
+                    for (int is = 0; is < 2; is++) {
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                        int j0 = is * 16;
+                        for (int k = 0; k < 16; k++) {
+                            int j = j0 + k;
+                            int q1 = (int)((qlh[j]      & 0x0Fu) | (((qhh[j] >> 0) & 3u) << 4)) - 32;
+                            int q2 = (int)((qlh[j + 32] & 0x0Fu) | (((qhh[j] >> 2) & 3u) << 4)) - 32;
+                            int q3 = (int)((qlh[j]      >> 4)    | (((qhh[j] >> 4) & 3u) << 4)) - 32;
+                            int q4 = (int)((qlh[j + 32] >> 4)    | (((qhh[j] >> 6) & 3u) << 4)) - 32;
+                            d0 += q1 * (int)xb->q[j +  0];
+                            d1 += q2 * (int)xb->q[j + 32];
+                            d2 += q3 * (int)xb->q[j + 64];
+                            d3 += q4 * (int)xb->q[j + 96];
+                        }
+                        hsum += (float)sch[is + 0] * xb->sv[0] * (float)d0
+                              + (float)sch[is + 2] * xb->sv[2] * (float)d1
+                              + (float)sch[is + 4] * xb->sv[4] * (float)d2
+                              + (float)sch[is + 6] * xb->sv[6] * (float)d3;
+                    }
+                    acc += d * hsum;
+                }
+            }
+            out[t * ostride + r] = acc;
+        }
+    }
+}
+
 static void mm_rows(const wt_t *w, const qblk_t *xq, i64 xstride, i64 T, float *out, i64 ostride, i64 r0, i64 r1) {
     if (w->type == TYPE_Q8_0) mm_q8_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    else if (w->type == TYPE_PTQ2_A32) mm_ptq2_a32_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    else if (w->type == TYPE_Q4_K) mm_q4k_rows(w, xq, xstride, T, out, ostride, r0, r1);
+    else if (w->type == TYPE_Q6_K) mm_q6k_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else if (blk_nat(w->type)) mm_nat_rows(w, xq, xstride, T, out, ostride, r0, r1);
     else mm_pq2_rows(w, xq, xstride, T, out, ostride, r0, r1);
 }
@@ -1798,41 +2350,84 @@ static void embed(i32 id, float *x) {
     }
 }
 
-static void attn_layer(const layer_t *L, i64 T, i64 pos) {
+static void tq2_pack_head(const float *src, u8 *dst_q, u16 *dst_s, i64 D) {
+    float tmp[512];
+    for (i64 i = 0; i < D; i++) tmp[i] = src[i];
+    fwht_n(tmp, D);
+    float sum_abs = 0.0f;
+    for (i64 i = 0; i < D; i++) sum_abs += tmp[i] < 0.0f ? -tmp[i] : tmp[i];
+    const float mean_abs = sum_abs / (float)D;
+    const float thresh = 0.70f * mean_abs;
+    const float sc = 1.45f * mean_abs;
+    for (i64 i = 0; i < D; i += 4) {
+        const u8 c0 = (tmp[i]     > thresh) ? 2u : ((tmp[i]     < -thresh) ? 0u : 1u);
+        const u8 c1 = (tmp[i + 1] > thresh) ? 2u : ((tmp[i + 1] < -thresh) ? 0u : 1u);
+        const u8 c2 = (tmp[i + 2] > thresh) ? 2u : ((tmp[i + 2] < -thresh) ? 0u : 1u);
+        const u8 c3 = (tmp[i + 3] > thresh) ? 2u : ((tmp[i + 3] < -thresh) ? 0u : 1u);
+        dst_q[i >> 2] = (u8)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+    *dst_s = f32_to_f16(sc);
+}
+
+static void attn_layer(i64 il, const layer_t *L, i64 T, i64 pos) {
     const i64 E = M.n_embd, H = M.n_head, HK = M.n_head_kv, D = M.head_dim;
     const i64 QW = M.dense ? H * D : H * D * 2, KW = HK * D, OW = H * D;
     const i64 QS = M.dense ? D : 2 * D;   /* gated qwen35 interleaves [q | gate] per head */
     prep_in(b_xn, E, T, E, &L->wq, b_h);
     if (g_eval_err) return;
     matmul(&L->wq, T, b_big, QW);
+    bz_lora_apply_cpu((int)il, BZ_LORA_ATTN_Q, b_xn, E, T, b_big, QW);
     if (!same_prep(&L->wk, &L->wq)) { prep_in(b_xn, E, T, E, &L->wk, b_h); if (g_eval_err) return; }
     matmul(&L->wk, T, b_k, KW);
+    bz_lora_apply_cpu((int)il, BZ_LORA_ATTN_K, b_xn, E, T, b_k, KW);
     if (!same_prep(&L->wv, &L->wk)) { prep_in(b_xn, E, T, E, &L->wv, b_h); if (g_eval_err) return; }
     matmul(&L->wv, T, b_v, KW);
+    bz_lora_apply_cpu((int)il, BZ_LORA_ATTN_V, b_xn, E, T, b_v, KW);
     if (g_eval_err) return;
+    const i64 D4 = D >> 2;
     u16 *kc = g_kcache + (i64)L->slot * g_ctx * KW;
     u16 *vc = g_vcache + (i64)L->slot * g_ctx * KW;
+    u8  *kc_q = g_kv_quant ? (g_kcache_q + (i64)L->slot * g_ctx * HK * D4) : 0;
+    u8  *vc_q = g_kv_quant ? (g_vcache_q + (i64)L->slot * g_ctx * HK * D4) : 0;
+    u16 *kc_s = g_kv_quant ? (g_kcache_s + (i64)L->slot * g_ctx * HK) : 0;
+    u16 *vc_s = g_kv_quant ? (g_vcache_s + (i64)L->slot * g_ctx * HK) : 0;
     for (i64 t = 0; t < T; t++) {
+        const i64 pcur = pos + t;
+        float q_l4_scale = 1.0f;
+        if (M.llama4_beta > 0.0f && M.llama4_orig_ctx > 0 && pcur >= M.llama4_orig_ctx) {
+            q_l4_scale = 1.0f + M.llama4_beta * (float)d_log(1.0 + (double)(pcur / M.llama4_orig_ctx));
+        }
         float *qf = b_big + t * QW;
         for (i64 h = 0; h < H; h++) {
             float *q = qf + h * QS;
-            rmsnorm(q, q, L->q_norm, D, M.eps);
-            rope(q, pos + t);
+            if (L->q_norm) rmsnorm(q, q, L->q_norm, D, M.eps);
+            rope(q, pcur);
+            if (q_l4_scale != 1.0f) {
+                for (i64 i = 0; i < D; i++) q[i] *= q_l4_scale;
+            }
         }
         float *k = b_k + t * KW, *v = b_v + t * KW;
         for (i64 h = 0; h < HK; h++) {
-            rmsnorm(k + h * D, k + h * D, L->k_norm, D, M.eps);
-            rope(k + h * D, pos + t);
+            if (L->k_norm) rmsnorm(k + h * D, k + h * D, L->k_norm, D, M.eps);
+            rope(k + h * D, pcur);
         }
-        u16 *kd = kc + (pos + t) * KW, *vd = vc + (pos + t) * KW;
+        if (g_kv_quant) {
+            for (i64 h = 0; h < HK; h++) {
+                const i64 hidx = pcur * HK + h;
+                tq2_pack_head(k + h * D, kc_q + hidx * D4, kc_s + hidx, D);
+                tq2_pack_head(v + h * D, vc_q + hidx * D4, vc_s + hidx, D);
+            }
+        } else {
+            u16 *kd = kc + (pos + t) * KW, *vd = vc + (pos + t) * KW;
 #if defined(__x86_64__)
-        for (i64 i = 0; i < KW; i += 8) {
-            _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), 0));
-            _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), 0));
-        }
+            for (i64 i = 0; i < KW; i += 8) {
+                _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), 0));
+                _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), 0));
+            }
 #else
-        for (i64 i = 0; i < KW; i++) { kd[i] = f32_to_f16(k[i]); vd[i] = f32_to_f16(v[i]); }
+            for (i64 i = 0; i < KW; i++) { kd[i] = f32_to_f16(k[i]); vd[i] = f32_to_f16(v[i]); }
 #endif
+        }
     }
     const float kq_scale = 1.0f / f_sqrt((float)D);
     const i64 grp = H / HK;
@@ -1845,44 +2440,88 @@ static void attn_layer(const layer_t *L, i64 T, i64 pos) {
             const float *gate = q + D;
             const i64 kh = h / grp;
             float mx = -3.0e38f;
-            for (i64 p = 0; p < n; p++) {
-                const u16 *kr = kc + p * KW + kh * D;
+            if (g_kv_quant) {
+                float q_rot[512];
+                for (i64 i = 0; i < D; i++) q_rot[i] = q[i];
+                fwht_n(q_rot, D);
+                for (i64 p = 0; p < n; p++) {
+                    const i64 hidx = p * HK + kh;
+                    const u8 *kr = kc_q + hidx * D4;
+                    float dot = 0.0f;
+                    for (i64 b = 0; b < D4; b++) {
+                        const u8 kb = kr[b];
+                        const i64 d0 = b << 2;
+                        dot += (float)((int)(kb & 3u) - 1) * q_rot[d0 + 0];
+                        dot += (float)((int)((kb >> 2) & 3u) - 1) * q_rot[d0 + 1];
+                        dot += (float)((int)((kb >> 4) & 3u) - 1) * q_rot[d0 + 2];
+                        dot += (float)((int)((kb >> 6) & 3u) - 1) * q_rot[d0 + 3];
+                    }
+                    const float s = dot * (f16_to_f32(kc_s[hidx]) * kq_scale);
+                    w_scores[p] = s;
+                    if (s > mx) mx = s;
+                }
+                float sum = 0.0f;
+                for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
+                const float inv = 1.0f / sum;
+                float *oh = o + h * D;
+                for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
+                for (i64 p = 0; p < n; p++) {
+                    const i64 hidx = p * HK + kh;
+                    const float wp = w_scores[p] * inv * f16_to_f32(vc_s[hidx]);
+                    const u8 *vr = vc_q + hidx * D4;
+                    for (i64 b = 0; b < D4; b++) {
+                        const u8 vb = vr[b];
+                        const i64 d0 = b << 2;
+                        oh[d0 + 0] += wp * (float)((int)(vb & 3u) - 1);
+                        oh[d0 + 1] += wp * (float)((int)((vb >> 2) & 3u) - 1);
+                        oh[d0 + 2] += wp * (float)((int)((vb >> 4) & 3u) - 1);
+                        oh[d0 + 3] += wp * (float)((int)((vb >> 6) & 3u) - 1);
+                    }
+                }
+                fwht_n(oh, D);
+                if (!M.dense)
+                    for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
+            } else {
+                for (i64 p = 0; p < n; p++) {
+                    const u16 *kr = kc + p * KW + kh * D;
 #if defined(__x86_64__)
-                __m256 a = _mm256_setzero_ps();
-                for (i64 i = 0; i < D; i += 8)
-                    a = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kr + i))), _mm256_loadu_ps(q + i), a);
-                float s = hsum8(a) * kq_scale;
+                    __m256 a = _mm256_setzero_ps();
+                    for (i64 i = 0; i < D; i += 8)
+                        a = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kr + i))), _mm256_loadu_ps(q + i), a);
+                    float s = hsum8(a) * kq_scale;
 #else
-                float acc = 0.0f;
-                for (i64 i = 0; i < D; i++) acc += f16_to_f32(kr[i]) * q[i];
-                float s = acc * kq_scale;
+                    float acc = 0.0f;
+                    for (i64 i = 0; i < D; i++) acc += f16_to_f32(kr[i]) * q[i];
+                    float s = acc * kq_scale;
 #endif
-                w_scores[p] = s;
-                if (s > mx) mx = s;
-            }
-            float sum = 0.0f;
-            for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
-            float inv = 1.0f / sum;
-            float *oh = o + h * D;
-            for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
-            for (i64 p = 0; p < n; p++) {
-                const u16 *vr = vc + p * KW + kh * D;
+                    w_scores[p] = s;
+                    if (s > mx) mx = s;
+                }
+                float sum = 0.0f;
+                for (i64 p = 0; p < n; p++) { w_scores[p] = f_exp(w_scores[p] - mx); sum += w_scores[p]; }
+                float inv = 1.0f / sum;
+                float *oh = o + h * D;
+                for (i64 i = 0; i < D; i++) oh[i] = 0.0f;
+                for (i64 p = 0; p < n; p++) {
+                    const u16 *vr = vc + p * KW + kh * D;
 #if defined(__x86_64__)
-                __m256 wp = _mm256_set1_ps(w_scores[p] * inv);
-                for (i64 i = 0; i < D; i += 8)
-                    _mm256_storeu_ps(oh + i, _mm256_fmadd_ps(wp, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vr + i))), _mm256_loadu_ps(oh + i)));
+                    __m256 wp = _mm256_set1_ps(w_scores[p] * inv);
+                    for (i64 i = 0; i < D; i += 8)
+                        _mm256_storeu_ps(oh + i, _mm256_fmadd_ps(wp, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vr + i))), _mm256_loadu_ps(oh + i)));
 #else
-                float wp = w_scores[p] * inv;
-                for (i64 i = 0; i < D; i++) oh[i] += wp * f16_to_f32(vr[i]);
+                    float wp = w_scores[p] * inv;
+                    for (i64 i = 0; i < D; i++) oh[i] += wp * f16_to_f32(vr[i]);
 #endif
+                }
+                if (!M.dense)
+                    for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
             }
-            if (!M.dense)
-                for (i64 i = 0; i < D; i++) oh[i] *= f_sigmoid(gate[i]);
         }
     }
     prep_in(b_o, OW, T, OW, &L->wo, b_h);
     if (g_eval_err) return;
     matmul(&L->wo, T, b_att, E);
+    bz_lora_apply_cpu((int)il, BZ_LORA_ATTN_OUTPUT, b_o, OW, T, b_att, E);
 }
 
 static void rec_layer(const layer_t *L, i64 T) {
@@ -1979,18 +2618,21 @@ static void rec_layer(const layer_t *L, i64 T) {
     matmul(&L->wout, T, b_att, E);
 }
 
-static void ffn(const layer_t *L, i64 T) {
+static void ffn(i64 il, const layer_t *L, i64 T) {
     const i64 E = M.n_embd, F = M.n_ff;
     prep_in(b_xn, E, T, E, &L->fgate, b_h);
     if (g_eval_err) return;
     matmul(&L->fgate, T, b_g, F);
+    bz_lora_apply_cpu((int)il, BZ_LORA_FFN_GATE, b_xn, E, T, b_g, F);
     if (!same_prep(&L->fup, &L->fgate)) { prep_in(b_xn, E, T, E, &L->fup, b_h); if (g_eval_err) return; }
     matmul(&L->fup, T, b_u, F);
+    bz_lora_apply_cpu((int)il, BZ_LORA_FFN_UP, b_xn, E, T, b_u, F);
     if (g_eval_err) return;
     for (i64 i = 0; i < T * F; i++) b_g[i] = f_silu(b_g[i]) * b_u[i];
     prep_in(b_g, F, T, F, &L->fdown, b_u);
     if (g_eval_err) return;
     matmul(&L->fdown, T, b_att, E);
+    bz_lora_apply_cpu((int)il, BZ_LORA_FFN_DOWN, b_g, F, T, b_att, E);
 }
 
 static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
@@ -2064,7 +2706,7 @@ static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
                                !L_eff.dt || !L_eff.ssm_a || !L_eff.ssm_norm);
             } else {
                 missing_ptr = (!L_eff.wq.data || !L_eff.wk.data || !L_eff.wv.data || !L_eff.wo.data ||
-                               !L_eff.q_norm || !L_eff.k_norm);
+                               (!M.mistral3 && (!L_eff.q_norm || !L_eff.k_norm)));
             }
         }
         if (missing_ptr) {
@@ -2076,11 +2718,11 @@ static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
         }
         for (i64 t = 0; t < T; t++) rmsnorm(b_xn + t * E, b_x + t * E, L_eff.attn_norm, E, M.eps);
         if (L_eff.rec) rec_layer(&L_eff, T);
-        else attn_layer(&L_eff, T, pos);
+        else attn_layer(il, &L_eff, T, pos);
         if (!g_eval_err) {
             for (i64 i = 0; i < T * E; i++) b_x[i] += b_att[i];
             for (i64 t = 0; t < T; t++) rmsnorm(b_xn + t * E, b_x + t * E, L_eff.post_norm, E, M.eps);
-            ffn(&L_eff, T);
+            ffn(il, &L_eff, T);
             if (!g_eval_err) {
                 for (i64 i = 0; i < T * E; i++) b_x[i] += b_att[i];
             }
@@ -2106,8 +2748,9 @@ float *bz_eval(const i32 *ids, i64 n, i64 pos, i64 want_logits) {
         if (ids[i] < 0 || (i64)ids[i] >= M.n_vocab) return 0;
     }
     g_eval_err = 0;
-    for (i64 i = 0; i < n; i += BZ_TMAX) {
-        i64 T = n - i < BZ_TMAX ? n - i : BZ_TMAX;
+    const i64 step = (g_gpu_hooks.gpu_forward && !g_has_nonresident) ? BZ_GPU_TMAX : BZ_TMAX;
+    for (i64 i = 0; i < n; i += step) {
+        i64 T = n - i < step ? n - i : step;
         forward_chunk(ids + i, T, pos + i, want_logits && i + T == n);
         if (g_eval_err) return 0;
     }
@@ -2115,7 +2758,7 @@ float *bz_eval(const i32 *ids, i64 n, i64 pos, i64 want_logits) {
 }
 
 i64 bz_eval_batch_argmax(const i32 *ids, i64 n, i64 pos, i32 *out_ids) {
-    if (!g_init_ok || !ids || !out_ids || n <= 0 || n > BZ_TMAX || pos < 0 || pos > g_ctx - n) return -1;
+    if (!g_init_ok || !ids || !out_ids || n <= 0 || n > BZ_GPU_TMAX || n > M.n_vocab || pos < 0 || pos > g_ctx - n) return -1;
     if (!g_gpu_hooks.gpu_forward || g_has_nonresident) return -2;
     const i64 E = M.n_embd;
     g_eval_err = 0;
@@ -2153,8 +2796,8 @@ i64 bz_eval_subset(const i32 *ids, i64 n, i64 pos,
     }
     g_eval_err = 0;
     if (g_gpu_hooks.gpu_forward && !g_has_nonresident) {
-        for (i64 i = 0; i < n; i += BZ_TMAX) {
-            i64 T = n - i < BZ_TMAX ? n - i : BZ_TMAX;
+        for (i64 i = 0; i < n; i += BZ_GPU_TMAX) {
+            i64 T = n - i < BZ_GPU_TMAX ? n - i : BZ_GPU_TMAX;
             int is_last = (i + T == n);
             for (i64 t = 0; t < T; t++) {
                 embed(ids[i + t], b_x + t * M.n_embd);
@@ -2300,8 +2943,39 @@ static i64 bpe_word(const u32 *cp, i64 a, i64 b, i32 *out, i64 k, i64 cap) {
     return k;
 }
 
-/* qwen35 pre-tokenizer (unicode_regex_split_custom_qwen35) or the qwen2 regex, then BPE */
-i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
+static int is_ascii_ws(u8 c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* Choose a clean split offset in [1, max_bytes] when len > max_bytes.
+ * Prefers exact pre-tokenizer boundaries (after '\n' before non-ws, or right before
+ * a single space attached to the next word) and falls back to UTF-8 lead-byte boundaries. */
+static i64 choose_tok_split(const u8 *text, i64 len, i64 max_bytes) {
+    if (len <= max_bytes) return len;
+    if (max_bytes <= 1) return 1;
+    i64 min_cut = max_bytes > 8192 ? (max_bytes - 8192) : 1;
+
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c - 1] == '\n' && !is_ascii_ws(text[c])) return c;
+    }
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c] == ' ' && !is_ascii_ws(text[c - 1]) &&
+            (c + 1 < len) && !is_ascii_ws(text[c + 1])) {
+            return c;
+        }
+    }
+    for (i64 c = max_bytes; c >= min_cut; c--) {
+        if (text[c - 1] == '\n' || (is_ascii_ws(text[c]) && !is_ascii_ws(text[c - 1]))) {
+            return c;
+        }
+    }
+    i64 c = max_bytes;
+    while (c > 1 && (text[c] & 0xC0u) == 0x80u) c--;
+    return c > 0 ? c : 1;
+}
+
+/* Single-chunk pre-tokenizer (len <= MAX_PROMPT_BYTES) + BPE */
+static i64 bz_tokenize_chunk(const u8 *text, i64 len, i32 *out, i64 cap) {
     if (!g_init_ok || !text || len <= 0 || !out || cap <= 0 || !g_cpt || !g_word || !g_sym) return 0;
     if (len > MAX_PROMPT_BYTES) len = MAX_PROMPT_BYTES;
     const i64 n = utf8_decode(text, len, g_cpt, MAX_PROMPT_BYTES);
@@ -2312,7 +2986,7 @@ i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
     /* qwen35: words are [\p{L}\p{M}]+ and \p{M} is not punctuation; qwen2: \p{L}+ and it is */
     const u32 WL = M.pre_qwen2 ? FL : (FL | FM);
 #define ADD(e) do { if ((e) > prev) k = bpe_word(g_cpt, prev, (e), out, k, cap); prev = (e); } while (0)
-    while (pos < n) {
+    while (pos < n && k < cap) {
         u32 c = CPT(pos);
         u32 f = FLG(pos);
         if (c == '\'' && pos + 1 < n) {
@@ -2366,25 +3040,70 @@ i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
     return k;
 }
 
+/* qwen35 pre-tokenizer (unicode_regex_split_custom_qwen35) or the qwen2 regex, then BPE.
+ * Streams arbitrarily long prompts in clean <= MAX_PROMPT_BYTES chunks up to out[cap]. */
+i64 bz_tokenize(const u8 *text, i64 len, i32 *out, i64 cap) {
+    if (!g_init_ok || !text || len <= 0 || !out || cap <= 0 || !g_cpt || !g_word || !g_sym) return 0;
+    if (len <= MAX_PROMPT_BYTES) return bz_tokenize_chunk(text, len, out, cap);
+    i64 total = 0;
+    i64 off = 0;
+    while (off < len && total < cap) {
+        i64 rem_bytes = len - off;
+        i64 chunk = (rem_bytes <= MAX_PROMPT_BYTES)
+            ? rem_bytes
+            : choose_tok_split(text + off, rem_bytes, MAX_PROMPT_BYTES);
+        if (chunk <= 0) break;
+        i64 got = bz_tokenize_chunk(text + off, chunk, out + total, cap - total);
+        total += got;
+        off += chunk;
+    }
+    return total;
+}
+
 static i64 push_text(const char *s, i32 *out, i64 k, i64 cap) {
     if (k < 0 || k >= cap) return k;
     return k + bz_tokenize((const u8 *)s, (i64)bz_strlen(s), out + k, cap - k);
 }
 
 i64 bz_chat_ids(const u8 *prompt, i64 think, i32 *out, i64 cap) {
-    /* <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n[\n</think>\n\n] */
+    /* mistral3: <s>[INST]{prompt}[/INST]
+     * qwen3/35: <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n[\n</think>\n\n] */
     i64 k = 0;
     if (!g_init_ok || !prompt || !out || cap < 16 || !g_frag || !g_cpt || !g_word || !g_sym) return 0;
+    if (M.mistral3) {
+        if (M.bos >= 0) out[k++] = M.bos;
+        if (M.inst_start >= 0) out[k++] = M.inst_start;
+        i64 pl = (i64)bz_strlen((const char *)prompt);
+        i64 rem = cap - k - 4;
+        if (rem > 0 && pl > 0) k += bz_tokenize(prompt, pl, out + k, rem);
+        if (k >= cap) return 0;
+        if (M.inst_end >= 0) out[k++] = M.inst_end;
+        return k;
+    }
     out[k++] = M.im_start;
     {
         /* "user\n" + prompt is one raw-text fragment, exactly as llama.cpp splits around specials */
         i64 pl = (i64)bz_strlen((const char *)prompt);
-        if (pl > MAX_PROMPT_BYTES - 8) pl = MAX_PROMPT_BYTES - 8;
-        u8 *frag = g_frag;
-        bz_memcpy(frag, "user\n", 5);
-        bz_memcpy(frag + 5, prompt, (u64)pl);
         i64 rem = cap - k - 12;
-        if (rem > 0) k += bz_tokenize(frag, pl + 5, out + k, rem);
+        if (rem > 0) {
+            if (pl <= MAX_PROMPT_BYTES - 5) {
+                u8 *frag = g_frag;
+                bz_memcpy(frag, "user\n", 5);
+                if (pl > 0) bz_memcpy(frag + 5, prompt, (u64)pl);
+                k += bz_tokenize_chunk(frag, pl + 5, out + k, rem);
+            } else {
+                i64 first = choose_tok_split(prompt, pl, MAX_PROMPT_BYTES - 5);
+                u8 *frag = g_frag;
+                bz_memcpy(frag, "user\n", 5);
+                bz_memcpy(frag + 5, prompt, (u64)first);
+                i64 n1 = bz_tokenize_chunk(frag, first + 5, out + k, rem);
+                k += n1;
+                rem -= n1;
+                if (rem > 0 && first < pl) {
+                    k += bz_tokenize(prompt + first, pl - first, out + k, rem);
+                }
+            }
+        }
     }
     if (k + 12 > cap) return 0;
     if (k >= cap) return 0;
@@ -2462,11 +3181,13 @@ static u32 pow2_at_least(u64 n) {
 static void bz_reset_state(void) {
     bz_memset(&M, 0, sizeof(M));
     g_ctx = 0;
-    g_kcache = 0; g_vcache = 0; g_ssm = 0; g_conv = 0; g_logits = 0;
+    g_kcache = 0; g_vcache = 0; g_kcache_q = 0; g_vcache_q = 0; g_kcache_s = 0; g_vcache_s = 0;
+    g_kv_quant = 0;
+    g_ssm = 0; g_conv = 0; g_logits = 0;
     b_x = 0; b_xn = 0; b_h = 0; b_big = 0; b_z = 0; b_g = 0; b_u = 0;
     b_o = 0; b_k = 0; b_v = 0; b_al = 0; b_be = 0; b_att = 0;
     b_q8 = 0; b_act_d = 0; b_act_qs = 0; w_scores = 0; w_conv = 0;
-    g_ids = 0; g_cpt = 0; g_word = 0; g_sym = 0; g_frag = 0;
+    g_ids = 0; g_ids_cap = 0; g_cpt = 0; g_word = 0; g_sym = 0; g_frag = 0;
     g_ti = 0; g_nt = 0;
     g_nparts = 0; g_data_start = 0;
     g_ar_base = g_ar_cur = g_ar_end = 0;
@@ -2475,10 +3196,13 @@ static void bz_reset_state(void) {
     g_init_ok = 0;
     g_has_nonresident = 0;
     g_eval_err = 0;
+    bz_lora_clear_all();
 }
 
 static int g_gpu_only_kv = 0;
 void bz_set_gpu_only_kv(int on) { g_gpu_only_kv = on ? 1 : 0; }
+void bz_set_kv_quant(int mode) { g_kv_quant_req = (mode == 1) ? 1 : 0; }
+int  bz_get_kv_quant(void) { return g_kv_quant; }
 
 /* small F32 operand (DeltaNet alpha/beta) that a mixed-precision export stored as Q8_0:
  * dequantise once into the arena (a resident copy; off stays NONE so tier hooks keep it) */
@@ -2559,25 +3283,30 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     u64 n_sign_vals = 0, n_sign_w = 0, n_wnames = 0, n_inames = 0;
     const u8 *toks = 0, *types = 0, *merges = 0;
     u64 n_toks = 0, n_types = 0, n_merges = 0;
+    M.bos = -1;
     M.eos = 248046; M.eot = 248044;
     M.fa_interval = 4;
     float y_ext = -1.0f, y_attn = 1.0f, y_bf = 32.0f, y_bs = 1.0f;
+    int y_apply_scale = -1; /* -1 = arch default (0 for mistral3, 1 for qwen3/qwen35) */
     int pre_ok = 1;
-    int awz_policy = 0;   /* awzeal QAT export (AitherBits): implicit Hadamard on PTQ1_0 tensors */
+    int pre_tekken = 0;
+    int awz_policy = 0;   /* awzeal QAT export (AitherBits/AitherCore): implicit Hadamard on PTQ1_0/PTQ2_A32 */
     for (u64 i = 0; i < nkv_u && !r.bad; i++) {
         u64 kl;
         const u8 *k = rd_str(&r, &kl);
         u32 t = (u32)rd_u(&r, 4);
         if (r.bad) break;
-        /* "<arch>.<key>": ap = length of the arch prefix (qwen35 / qwen3), 0 = not an arch key */
-        u64 ap = (kl > 7 && bz_memeq(k, "qwen35.", 7)) ? 7 : (kl > 6 && bz_memeq(k, "qwen3.", 6)) ? 6 : 0;
+        /* "<arch>.<key>": ap = length of the arch prefix (mistral3 / qwen35 / qwen3), 0 = not an arch key */
+        u64 ap = (kl > 9 && bz_memeq(k, "mistral3.", 9)) ? 9
+               : (kl > 7 && bz_memeq(k, "qwen35.", 7)) ? 7
+               : (kl > 6 && bz_memeq(k, "qwen3.", 6)) ? 6 : 0;
 #define KEY(z) str_is(k, kl, z)
 #define AKEY(z) (ap && str_is(k + ap, kl - ap, z))
         if (KEY("general.architecture")) {
             if (t != 8) return E_FORMAT;
             u64 l; const u8 *s = rd_str(&r, &l);
             if (r.bad) break;
-            arch_ok = str_is(s, l, "qwen35") ? 1 : str_is(s, l, "qwen3") ? 2 : 0;
+            arch_ok = str_is(s, l, "qwen35") ? 1 : str_is(s, l, "qwen3") ? 2 : str_is(s, l, "mistral3") ? 3 : 0;
         } else if (KEY("general.alignment")) {
             i64 al = rd_int(&r, t);
             if (al <= 0 || ((u64)al & ((u64)al - 1ULL)) != 0) return E_FORMAT;
@@ -2586,7 +3315,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
             u64 l; const u8 *s = rd_str(&r, &l);
             if (r.bad) break;
             M.pre_qwen2 = str_is(s, l, "qwen2");
-            pre_ok = M.pre_qwen2 || str_is(s, l, "qwen35");
+            pre_tekken = str_is(s, l, "tekken") || str_is(s, l, "mistral") || str_is(s, l, "gpt2") || str_is(s, l, "default");
+            pre_ok = M.pre_qwen2 || str_is(s, l, "qwen35") || pre_tekken;
         } else if (AKEY("rope.scaling.type") && t == 8) {
             u64 l; const u8 *s = rd_str(&r, &l);
             if (r.bad) break;
@@ -2598,6 +3328,9 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
         else if (AKEY("rope.scaling.yarn_attn_factor")) y_attn = rd_f32(&r, t);
         else if (AKEY("rope.scaling.yarn_beta_fast")) y_bf = rd_f32(&r, t);
         else if (AKEY("rope.scaling.yarn_beta_slow")) y_bs = rd_f32(&r, t);
+        else if (AKEY("rope.scaling.yarn_apply_scale")) y_apply_scale = (int)rd_int(&r, t);
+        else if (AKEY("rope.scaling.llama_4_scaling_beta") || AKEY("attention.llama_4_scaling_beta")) M.llama4_beta = rd_f32(&r, t);
+        else if (AKEY("attention.llama_4_scaling_orig_ctx")) M.llama4_orig_ctx = rd_int(&r, t);
         else if (AKEY("context_length")) M.ctx_train = rd_int(&r, t);
         else if (AKEY("block_count")) M.n_layer = rd_int(&r, t);
         else if (AKEY("embedding_length")) M.n_embd = rd_int(&r, t);
@@ -2641,7 +3374,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
                 if (esz == 0 || r.p > r.end || n > (u64)(r.end - r.p) / esz) { r.bad = 1; break; }
                 r.p += n * esz;
             }
-        } else if (KEY("tokenizer.ggml.eos_token_id")) M.eos = (i32)rd_int(&r, t);
+        } else if (KEY("tokenizer.ggml.bos_token_id")) M.bos = (i32)rd_int(&r, t);
+        else if (KEY("tokenizer.ggml.eos_token_id")) M.eos = (i32)rd_int(&r, t);
         else if (KEY("tokenizer.ggml.padding_token_id")) M.eot = (i32)rd_int(&r, t);
         else if (KEY("awzeal.quant.policy")) { awz_policy = 1; rd_skip(&r, t); }
         else rd_skip(&r, t);
@@ -2650,8 +3384,12 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     }
     if (r.bad) return E_FORMAT;
     if (!arch_ok) return E_ARCH;
-    if (!pre_ok) return E_FORMAT;
-    M.dense = arch_ok == 2;
+    if (!pre_ok || (pre_tekken && arch_ok != 3)) return E_FORMAT;
+    M.dense = (arch_ok == 2 || arch_ok == 3);
+    M.mistral3 = (arch_ok == 3);
+    if (M.mistral3 && M.llama4_orig_ctx <= 0) {
+        M.llama4_orig_ctx = M.y_ctx_orig > 0 ? M.y_ctx_orig : M.ctx_train;
+    }
 
     g_ti = (tinfo_t *)ar_alloc(sizeof(tinfo_t) * (u64)nt);
     if (!g_ti) return E_OOM;
@@ -2717,7 +3455,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
         c1 = __builtin_ceilf(c1);
         M.y_corr0 = c0 > 0.0f ? c0 : 0.0f;
         M.y_corr1 = c1 < (float)(M.n_rot - 1) ? c1 : (float)(M.n_rot - 1);
-        M.y_mscale = M.y_attn * (1.0f + 0.1f * (float)d_log(1.0 / (double)M.y_fs));
+        int apply_sc = (y_apply_scale >= 0) ? y_apply_scale : (M.mistral3 ? 0 : 1);
+        M.y_mscale = apply_sc ? (M.y_attn * (1.0f + 0.1f * (float)d_log(1.0 / (double)M.y_fs))) : M.y_attn;
         if (!bz_is_finite_f32(M.y_mscale)) return E_FORMAT;
     }
 
@@ -2778,7 +3517,7 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
         if (M.had_block < 128 || M.had_block > 4096 || (M.had_block & (M.had_block - 1))) return E_FORMAT;
         for (i64 j = 0; j < nt; j++) {
             tinfo_t *ti = &g_ti[j];
-            if (ti->type != TYPE_PTQ1_0 || ti->nd != 2) continue;
+            if ((ti->type != TYPE_PTQ1_0 && ti->type != TYPE_PTQ2_A32) || ti->nd != 2) continue;
             const i64 width = (i64)ti->ne[0];
             if (width <= 0 || width % M.had_block) return E_FORMAT;
             ti->folded = 1;
@@ -2836,8 +3575,12 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
             L->wk = get_layer_w(tname((int)il, "attn_k.weight"), E, HK * D, &L->off_wk, &min_off, &L->nonresident);
             L->wv = get_layer_w(tname((int)il, "attn_v.weight"), E, HK * D, &L->off_wv, &min_off, &L->nonresident);
             L->wo = get_layer_w(tname((int)il, "attn_output.weight"), H * D, E, &L->off_wo, &min_off, &L->nonresident);
-            L->q_norm = get_layer_f32(tname((int)il, "attn_q_norm.weight"), D, &L->off_q_norm, &min_off, &L->nonresident);
-            L->k_norm = get_layer_f32(tname((int)il, "attn_k_norm.weight"), D, &L->off_k_norm, &min_off, &L->nonresident);
+            if (!M.mistral3 || find_t(tname((int)il, "attn_q_norm.weight"))) {
+                L->q_norm = get_layer_f32(tname((int)il, "attn_q_norm.weight"), D, &L->off_q_norm, &min_off, &L->nonresident);
+            }
+            if (!M.mistral3 || find_t(tname((int)il, "attn_k_norm.weight"))) {
+                L->k_norm = get_layer_f32(tname((int)il, "attn_k_norm.weight"), D, &L->off_k_norm, &min_off, &L->nonresident);
+            }
         } else if (L->rec) {
             L->slot = (int)nr++;
             L->wqkv = get_layer_w(tname((int)il, "attn_qkv.weight"), E, M.conv_ch, &L->off_wqkv, &min_off, &L->nonresident);
@@ -2956,17 +3699,43 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     M.im_end = (i32)vocab_find((const u8 *)"<|im_end|>", 10);
     M.think = (i32)vocab_find((const u8 *)"<think>", 7);
     M.think_end = (i32)vocab_find((const u8 *)"</think>", 8);
-    if (M.im_start < 0 || M.im_end < 0 || M.think < 0 || M.think_end < 0) return E_FORMAT;
+    M.inst_start = (i32)vocab_find((const u8 *)"[INST]", 6);
+    M.inst_end = (i32)vocab_find((const u8 *)"[/INST]", 7);
+    if (M.mistral3) {
+        if (M.bos < 0) M.bos = (i32)vocab_find((const u8 *)"<s>", 3);
+        if (M.eos == 248046) {
+            i32 e2 = (i32)vocab_find((const u8 *)"</s>", 4);
+            if (e2 >= 0) M.eos = e2;
+        }
+    } else {
+        if (M.im_start < 0 || M.im_end < 0 || M.think < 0 || M.think_end < 0) return E_FORMAT;
+    }
 
     /* runtime buffers */
     const i64 KW = HK * D, QW = H * D * 2;
+    const int can_tq2 = (D >= 8 && D <= 512 && ((u64)D & ((u64)D - 1ull)) == 0);
+    g_kv_quant = (!g_gpu_only_kv && g_kv_quant_req == 1 && can_tq2) ? 1 : 0;
     if (g_gpu_only_kv) {
         g_kcache = (u16 *)ar_alloc(64);
         g_vcache = (u16 *)ar_alloc(64);
         g_ssm = (float *)ar_alloc(64);
         g_conv = (float *)ar_alloc(64);
+    } else if (g_kv_quant) {
+        const u64 q_tok = (u64)na * (u64)HK * (u64)(D >> 2);
+        const u64 s_tok = (u64)na * (u64)HK * 2ull;
+        const u64 per_tok = 2ull * (q_tok + s_tok);
+        if (per_tok > 0 && (u64)ctx > arena_size / per_tok) return E_OOM;
+        g_kcache = (u16 *)ar_alloc(64);
+        g_vcache = (u16 *)ar_alloc(64);
+        g_kcache_q = (u8 *)ar_alloc((u64)ctx * q_tok);
+        g_vcache_q = (u8 *)ar_alloc((u64)ctx * q_tok);
+        g_kcache_s = (u16 *)ar_alloc((u64)ctx * s_tok);
+        g_vcache_s = (u16 *)ar_alloc((u64)ctx * s_tok);
+        if (!g_kcache_q || !g_vcache_q || !g_kcache_s || !g_vcache_s) return E_OOM;
+        g_ssm = (float *)ar_alloc(4ull * (u64)(nr * M.dt_rank * M.d_state * M.d_state));
+        g_conv = (float *)ar_alloc(4ull * (u64)(nr * (M.conv_k - 1) * M.conv_ch));
     } else {
-        if (na > 0 && KW > 0 && (u64)ctx > arena_size / (2ull * (u64)na * (u64)KW)) return E_OOM;
+        if (na > 0 && KW > 0 && (u64)ctx > arena_size / (4ull * (u64)na * (u64)KW)) return E_OOM;
         g_kcache = (u16 *)ar_alloc(2ull * (u64)na * (u64)ctx * (u64)KW);
         g_vcache = (u16 *)ar_alloc(2ull * (u64)na * (u64)ctx * (u64)KW);
         g_ssm = (float *)ar_alloc(4ull * (u64)(nr * M.dt_rank * M.d_state * M.d_state));
@@ -2974,11 +3743,12 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     }
     g_logits = (float *)ar_alloc(4ull * (u64)M.n_vocab);
     const i64 TM = BZ_TMAX;
+    const i64 TM_X = (BZ_GPU_TMAX > BZ_TMAX) ? BZ_GPU_TMAX : BZ_TMAX;
     i64 big = QW > M.conv_ch ? QW : M.conv_ch;
     i64 wide = F > M.v_dim ? F : M.v_dim;
     if (wide < H * D) wide = H * D;
     if (wide < E) wide = E;
-    b_x = (float *)ar_alloc(4ull * (u64)(TM * E));
+    b_x = (float *)ar_alloc(4ull * (u64)(TM_X * E));
     b_xn = (float *)ar_alloc(4ull * (u64)(TM * E));
     b_h = (float *)ar_alloc(4ull * (u64)(wide > 16384 ? wide : 16384));
     b_big = (float *)ar_alloc(4ull * (u64)(TM * big));
@@ -2996,7 +3766,8 @@ static i64 bz_init_inner(const u8 *model, u64 size, u8 *arena, u64 arena_size, i
     b_act_qs = (i8 *)ar_alloc((u64)(TM * (wide + 128)));
     w_scores = (float *)ar_alloc(g_gpu_only_kv ? 64ull : 4ull * (u64)ctx);
     w_conv = (float *)ar_alloc(4ull * (u64)M.conv_ch);
-    g_ids = (i32 *)ar_alloc(4ull * MAX_PROMPT_TOKENS);
+    g_ids_cap = ctx > MAX_PROMPT_TOKENS ? ctx : MAX_PROMPT_TOKENS;
+    g_ids = (i32 *)ar_alloc(4ull * (u64)g_ids_cap);
     g_cpt = (u32 *)ar_alloc(4ull * MAX_PROMPT_BYTES);
     g_word = (u8 *)ar_alloc(2ull * MAX_PROMPT_BYTES + 64);
     g_sym = (i32 *)ar_alloc(8ull * 2 * MAX_PROMPT_BYTES);
@@ -3030,8 +3801,8 @@ static void state_clear(void) {
 }
 
 i64 bz_begin(const u8 *prompt, i64 think) {
-    if (!g_init_ok || !g_ids) return -1;
-    i64 n = bz_chat_ids(prompt, think, g_ids, MAX_PROMPT_TOKENS);
+    if (!g_init_ok || !g_ids || g_ids_cap <= 0) return -1;
+    i64 n = bz_chat_ids(prompt, think, g_ids, g_ids_cap);
     if (n <= 0) return n;
     /* context room: start over when this turn + 64 would not fit (recurrent state too) */
     if (s_chat_pos + n + 64 >= g_ctx) { s_chat_pos = 0; }
@@ -3070,11 +3841,19 @@ i64 bz_end(void) {
     if (!g_init_ok || !g_kcache || !g_cpt) return 0;
     i64 p = s_pos;
     if (p + 2 < g_ctx) {
-        i32 ids[2];
-        ids[0] = M.im_end;
-        i64 k = push_text("\n", ids, 1, 2);
-        bz_eval(ids, k, p, 0);
-        p += k;
+        if (M.mistral3) {
+            if (M.eos >= 0) {
+                i32 eid = M.eos;
+                bz_eval(&eid, 1, p, 0);
+                p += 1;
+            }
+        } else if (M.im_end >= 0) {
+            i32 ids[2];
+            ids[0] = M.im_end;
+            i64 k = push_text("\n", ids, 1, 2);
+            bz_eval(ids, k, p, 0);
+            p += k;
+        }
     }
     s_chat_pos = p;
     return p;
@@ -3107,6 +3886,9 @@ int bz_fill_model_desc(bz_model_desc_t *out) {
     out->y_fs = M.y_fs; out->y_ext = M.y_ext; out->y_attn = M.y_attn;
     out->y_corr0 = M.y_corr0; out->y_corr1 = M.y_corr1; out->y_mscale = M.y_mscale;
     for (int i = 0; i < 4; i++) out->rope_sections[i] = M.sections[i];
+    out->mistral3 = M.mistral3;
+    out->llama4_beta = M.llama4_beta;
+    out->llama4_orig_ctx = M.llama4_orig_ctx;
     out->out_norm = M.out_norm;
 #define CP_WT(D, S) do { (D).data=(S).data; (D).ne0=(S).ne0; (D).ne1=(S).ne1; (D).type=(S).type; (D).folded=(S).folded; } while(0)
     CP_WT(out->output, M.output);
@@ -3134,6 +3916,14 @@ i64 bz_stat(i64 which) {
     case 3: return M.n_vocab;
     case 4: return s_ngen;
     case 5: return s_next;
+    case 6: return s_need;
+    case 7: return M.ctx_train;
+    case 8: return M.n_attn;
+    case 9: return M.n_head_kv;
+    case 10: return M.head_dim;
+    case 11: return g_kv_quant;
+    case 12: return M.yarn;
+    case 13: return M.n_rec;
     default: return s_need;
     }
 }

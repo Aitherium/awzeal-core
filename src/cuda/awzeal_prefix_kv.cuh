@@ -678,30 +678,185 @@ long long q4_pkv_cow_write_pages(void *handle) {
     return s ? s->n_cow_write_pages : -1;
 }
 
+/* Helper: enumerate device pointers and exact byte sizes of ONE physical KV page
+ * across all QSA layers (K + V (+ scales) + pooled indexer keys). Symmetrical for D2H & H2D. */
+static int pkv_page_segments(Q4Engine *e, int32_t phys, void *ptrs[5], size_t nbytes[5]) {
+    const size_t h = pkv_page_heads();
+    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
+    int ns = 0;
+    if (e->kv_quant == Q4_KV_FMT_K16V3) {
+        ptrs[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD;    nbytes[ns++] = h * Q4_QSA_HD * sizeof(__half);
+        ptrs[ns] = e->d_kv_vq  + (size_t)phys * h * Q4_QSA_HD3B;  nbytes[ns++] = h * Q4_QSA_HD3B;
+        ptrs[ns] = e->d_kv_vs  + (size_t)phys * h * Q4_QSA_TQ3_G; nbytes[ns++] = h * Q4_QSA_TQ3_G * sizeof(__half);
+    } else if (e->kv_quant >= 1) {
+        const size_t qb = h * q4_kvq_head_bytes(e), sn = h * q4_kvs_head_count(e);
+        ptrs[ns] = e->d_kv_kq + (size_t)phys * qb; nbytes[ns++] = qb;
+        ptrs[ns] = e->d_kv_vq + (size_t)phys * qb; nbytes[ns++] = qb;
+        ptrs[ns] = e->d_kv_ks + (size_t)phys * sn; nbytes[ns++] = sn * sizeof(__half);
+        ptrs[ns] = e->d_kv_vs + (size_t)phys * sn; nbytes[ns++] = sn * sizeof(__half);
+    } else {
+        ptrs[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD; nbytes[ns++] = h * Q4_QSA_HD * sizeof(__half);
+        ptrs[ns] = e->d_kv_v16 + (size_t)phys * h * Q4_QSA_HD; nbytes[ns++] = h * Q4_QSA_HD * sizeof(__half);
+    }
+    ptrs[ns] = e->d_pool_k + (size_t)phys * pk; nbytes[ns++] = pk * sizeof(__half);
+    return ns;
+}
+
+/* ---- NVMe Disk Prefix-KV Persistence ("AWPKV001") ---- */
+#define PKV_DISK_MAGIC      "AWPKV001"
+#define PKV_DISK_VERSION    1u
+#define PKV_DISK_MAX_BYTES  ((size_t)4ull * 1024ull * 1024ull * 1024ull)
+
+struct PKVDiskHeader {
+    char     magic[8];        /* "AWPKV001" */
+    uint32_t version;         /* 1 */
+    uint32_t kv_quant;        /* Q4Engine::kv_quant (0=fp16, 1=tq2, 2=tq3, 3=k16v3) */
+    uint64_t model_sig;       /* caller hash(gguf path/size + kv_quant + max_ctx) */
+    uint64_t lora_key;        /* PKVEntry::lora_key (0 = base model) */
+    uint64_t hash;            /* PKVEntry::hash (recomputed & verified on load) */
+    int32_t  n_tokens;        /* PKVEntry::P (> 0) */
+    int32_t  n_pages;         /* PKVEntry::n_pages == (n_tokens + 63) / 64 */
+    int32_t  is_anchor;       /* PKVEntry::is_anchor (0 or 1) */
+    int32_t  anchor_tok;      /* PKVEntry::anchor_tok (-1 for boundary snapshots) */
+    uint64_t kv_page_bytes;   /* pkv_page_bytes(e) */
+    uint64_t state_bytes;     /* pkv_state_bytes() */
+    uint32_t flags;           /* reserved (0) */
+    uint32_t reserved;        /* reserved (0) */
+};
+static_assert(sizeof(PKVDiskHeader) == 80, "PKVDiskHeader must be 80 bytes with no padding");
+
+/* 4-lane word-striped FNV-1a 64-bit integrity checksum (~30 GB/s on DDR5, detects any bit flip or truncation). */
+static uint64_t pkv_fnv64_fast(const uint8_t *data, size_t len) {
+    const uint64_t prime = 0x100000001b3ull;
+    uint64_t h0 = 0xcbf29ce484222325ull;
+    uint64_t h1 = 0x9e3779b97f4a7c15ull;
+    uint64_t h2 = 0x517cc1b727220a95ull;
+    uint64_t h3 = 0x2545f4914f6cdd1dull;
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, data + i,      8);
+        memcpy(&w1, data + i + 8,  8);
+        memcpy(&w2, data + i + 16, 8);
+        memcpy(&w3, data + i + 24, 8);
+        h0 = (h0 ^ w0) * prime;
+        h1 = (h1 ^ w1) * prime;
+        h2 = (h2 ^ w2) * prime;
+        h3 = (h3 ^ w3) * prime;
+    }
+    uint64_t h = pkv_mix(pkv_mix(h0, h1), pkv_mix(h2, h3));
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        h = (h ^ w) * prime;
+    }
+    for (; i < len; i++) {
+        h = (h ^ (uint64_t)data[i]) * prime;
+    }
+    return pkv_mix(h, (uint64_t)len);
+}
+
+static int pkv_compute_serialized_size(int n_tokens, int n_pages, size_t page_bytes, size_t state_bytes, size_t *out_total) {
+    if (n_tokens <= 0 || n_pages <= 0 || page_bytes == 0 || state_bytes == 0) return -1;
+    if (n_pages != (n_tokens + Q4_PAGE_SIZE - 1) / Q4_PAGE_SIZE) return -1;
+    const size_t toks_b = (size_t)n_tokens * sizeof(int32_t);
+    if ((size_t)n_pages > PKV_DISK_MAX_BYTES / page_bytes) return -1;
+    const size_t kv_b = (size_t)n_pages * page_bytes;
+    const size_t base = sizeof(PKVDiskHeader) + sizeof(uint64_t);
+    if (toks_b > PKV_DISK_MAX_BYTES - base) return -1;
+    if (kv_b > PKV_DISK_MAX_BYTES - base - toks_b) return -1;
+    if (state_bytes > PKV_DISK_MAX_BYTES - base - toks_b - kv_b) return -1;
+    *out_total = base + toks_b + kv_b + state_bytes;
+    return 0;
+}
+
+static int pkv_serialize_entry_to_buf(
+    Q4Engine *e, int entry_id, uint64_t model_sig,
+    uint8_t *dst, size_t dst_cap, size_t *out_size
+) {
+    if (out_size) *out_size = 0;
+    PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s) return -1;
+    if (entry_id < 0 || entry_id >= s->max_entries) return -9;
+    const PKVEntry *en = &s->ent[entry_id];
+    if (!en->used || !en->toks || !en->pages || !en->d_state || en->P <= 0 || en->n_pages <= 0) return -9;
+
+    const size_t page_bytes  = pkv_page_bytes(e);
+    const size_t state_bytes = pkv_state_bytes();
+    size_t total_bytes = 0;
+    if (pkv_compute_serialized_size(en->P, en->n_pages, page_bytes, state_bytes, &total_bytes) != 0) return -5;
+    if (!dst || dst_cap < total_bytes) return -8;
+
+    PKVDiskHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, PKV_DISK_MAGIC, 8);
+    hdr.version       = PKV_DISK_VERSION;
+    hdr.kv_quant      = (uint32_t)e->kv_quant;
+    hdr.model_sig     = model_sig;
+    hdr.lora_key      = en->lora_key;
+    hdr.hash          = en->hash;
+    hdr.n_tokens      = en->P;
+    hdr.n_pages       = en->n_pages;
+    hdr.is_anchor     = en->is_anchor ? 1 : 0;
+    hdr.anchor_tok    = en->anchor_tok;
+    hdr.kv_page_bytes = (uint64_t)page_bytes;
+    hdr.state_bytes   = (uint64_t)state_bytes;
+    hdr.flags         = 0;
+    hdr.reserved      = 0;
+
+    size_t off = 0;
+    memcpy(dst + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    const size_t toks_b = (size_t)en->P * sizeof(int32_t);
+    memcpy(dst + off, en->toks, toks_b);
+    off += toks_b;
+
+    cudaStream_t st = e->stream;
+    for (int p = 0; p < en->n_pages; p++) {
+        const int32_t phys = en->pages[p];
+        if (phys < 0 || phys >= e->max_pages) return -5;
+        void *ptrs[5]; size_t seg_nb[5];
+        const int ns = pkv_page_segments(e, phys, ptrs, seg_nb);
+        size_t page_sum = 0;
+        for (int k = 0; k < ns; k++) {
+            if (cudaMemcpyAsync(dst + off, ptrs[k], seg_nb[k], cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                cudaGetLastError();
+                return -24;
+            }
+            off += seg_nb[k];
+            page_sum += seg_nb[k];
+        }
+        if (page_sum != page_bytes) return -17;
+    }
+
+    if (cudaMemcpyAsync(dst + off, en->d_state, state_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        cudaGetLastError();
+        return -24;
+    }
+    off += state_bytes;
+
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        cudaGetLastError();
+        return -24;
+    }
+
+    const uint64_t csum = pkv_fnv64_fast(dst, off);
+    memcpy(dst + off, &csum, sizeof(csum));
+    off += sizeof(csum);
+    if (off != total_bytes) return -5;
+    if (out_size) *out_size = total_bytes;
+    return 0;
+}
+
 /* Test introspection: FNV-1a 64 over the FULL device contents of one physical KV page (every QSA layer's K+V
  * (+tq2/tq3 scales) and the pooled indexer keys). Synchronizes the engine stream. Returns 0 on bad page id. */
 unsigned long long q4_pkv_page_hash(void *handle, int phys) {
     Q4Engine *e = (Q4Engine *)handle;
     if (phys < 0 || phys >= e->max_pages) return 0ull;
     cudaStreamSynchronize(e->stream);
-    const size_t h = pkv_page_heads();
-    const size_t pk = (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D;
-    const void *src[5]; size_t nb[5]; int ns = 0;
-    if (e->kv_quant == Q4_KV_FMT_K16V3) {
-        src[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD;  nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
-        src[ns] = e->d_kv_vq  + (size_t)phys * h * Q4_QSA_HD3B; nb[ns++] = h * Q4_QSA_HD3B;
-        src[ns] = e->d_kv_vs  + (size_t)phys * h * Q4_QSA_TQ3_G; nb[ns++] = h * Q4_QSA_TQ3_G * sizeof(__half);
-    } else if (e->kv_quant >= 1) {
-        const size_t qb = h * q4_kvq_head_bytes(e), sn = h * q4_kvs_head_count(e);
-        src[ns] = e->d_kv_kq + (size_t)phys * qb; nb[ns++] = qb;
-        src[ns] = e->d_kv_vq + (size_t)phys * qb; nb[ns++] = qb;
-        src[ns] = e->d_kv_ks + (size_t)phys * sn; nb[ns++] = sn * sizeof(__half);
-        src[ns] = e->d_kv_vs + (size_t)phys * sn; nb[ns++] = sn * sizeof(__half);
-    } else {
-        src[ns] = e->d_kv_k16 + (size_t)phys * h * Q4_QSA_HD; nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
-        src[ns] = e->d_kv_v16 + (size_t)phys * h * Q4_QSA_HD; nb[ns++] = h * Q4_QSA_HD * sizeof(__half);
-    }
-    src[ns] = e->d_pool_k + (size_t)phys * pk; nb[ns++] = pk * sizeof(__half);
+    void *src[5]; size_t nb[5];
+    const int ns = pkv_page_segments(e, phys, src, nb);
     unsigned long long hv = 0xcbf29ce484222325ull;
     for (int i = 0; i < ns; i++) {
         uint8_t *buf = (uint8_t *)malloc(nb[i]);
@@ -711,6 +866,324 @@ unsigned long long q4_pkv_page_hash(void *handle, int phys) {
         free(buf);
     }
     return hv;
+}
+
+/* Exact byte size required by q4_pkv_serialize_entry() for a live PKV entry (0 if invalid/unused). */
+size_t q4_pkv_entry_serialized_size(void *handle, int entry_id) {
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s || entry_id < 0 || entry_id >= s->max_entries) return 0;
+    const PKVEntry *en = &s->ent[entry_id];
+    if (!en->used || en->P <= 0 || en->n_pages <= 0) return 0;
+    size_t total = 0;
+    if (pkv_compute_serialized_size(en->P, en->n_pages, pkv_page_bytes(e), pkv_state_bytes(), &total) != 0) return 0;
+    return total;
+}
+
+/* Copy a live PKV entry D2H into a self-describing AWPKV001 binary buffer with trailing FNV64 checksum.
+ * Allows callers to execute D2H safely on the scheduler thread and write the buffer to NVMe asynchronously.
+ * Returns 0 on success, <0 on error. */
+int q4_pkv_serialize_entry(
+    void *handle, int entry_id, uint64_t model_sig,
+    void *out_buf, size_t out_cap, size_t *out_size
+) {
+    return pkv_serialize_entry_to_buf((Q4Engine *)handle, entry_id, model_sig,
+                                      (uint8_t *)out_buf, out_cap, out_size);
+}
+
+/* Copy a live PKV entry D2H and atomically persist it as an AWPKV001 binary file (`path + ".tmp"` -> rename).
+ * Returns 0 on success, <0 on error (never leaves a truncated file at `path`). */
+int q4_pkv_save_entry(void *handle, int entry_id, const char *path, uint64_t model_sig) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e || !path || !path[0]) return -4;
+    const size_t total_bytes = q4_pkv_entry_serialized_size(handle, entry_id);
+    if (total_bytes == 0) return -9;
+
+    uint8_t *buf = (uint8_t *)malloc(total_bytes);
+    if (!buf) return -8;
+
+    size_t written_sz = 0;
+    int rc = pkv_serialize_entry_to_buf(e, entry_id, model_sig, buf, total_bytes, &written_sz);
+    if (rc != 0 || written_sz != total_bytes) {
+        free(buf);
+        return rc != 0 ? rc : -5;
+    }
+
+    const size_t plen = strlen(path);
+    char *tmp_path = (char *)malloc(plen + 8);
+    if (!tmp_path) { free(buf); return -8; }
+    memcpy(tmp_path, path, plen);
+    memcpy(tmp_path + plen, ".tmp", 5);
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        free(tmp_path);
+        free(buf);
+        return -10;
+    }
+
+    size_t done = 0;
+    int io_ok = 1;
+    while (done < written_sz) {
+        const size_t chunk = (written_sz - done > (size_t)(16 * 1024 * 1024))
+                           ? (size_t)(16 * 1024 * 1024)
+                           : (written_sz - done);
+        const size_t nw = fwrite(buf + done, 1, chunk, fp);
+        if (nw != chunk) { io_ok = 0; break; }
+        done += nw;
+    }
+    if (io_ok && fflush(fp) != 0) io_ok = 0;
+    if (fclose(fp) != 0) io_ok = 0;
+    free(buf);
+
+    if (!io_ok) {
+        remove(tmp_path);
+        free(tmp_path);
+        return -11;
+    }
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        free(tmp_path);
+        return -12;
+    }
+    free(tmp_path);
+    return 0;
+}
+
+/* Load an AWPKV001 binary file from disk into a VRAM PKV entry (evicting LRU entries if needed).
+ * Fails closed cleanly on any magic/version/model_sig/geometry/checksum/hash/OOM error without mutating
+ * GPU state. Returns n_tokens (> 0) on success and sets *out_entry_id, or < 0 error code on failure. */
+int q4_pkv_load_entry(void *handle, const char *path, uint64_t expected_model_sig, int *out_entry_id) {
+    if (out_entry_id) *out_entry_id = -1;
+    Q4Engine *e = (Q4Engine *)handle;
+    PKVState *s = e ? pkv_of(e) : NULL;
+    if (!s) return -1;
+    if (s->max_entries <= 0) return -6;
+    if (!path || !path[0]) return -4;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -10;
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return -11; }
+    const off_t fsz_off = ftello(fp);
+    if (fsz_off < (off_t)(sizeof(PKVDiskHeader) + sizeof(uint64_t)) || (uint64_t)fsz_off > PKV_DISK_MAX_BYTES) {
+        fclose(fp);
+        return -11;
+    }
+    const size_t file_size = (size_t)fsz_off;
+    if (fseeko(fp, 0, SEEK_SET) != 0) { fclose(fp); return -11; }
+
+    PKVDiskHeader hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { fclose(fp); return -12; }
+
+    /* Fail-closed header & compatibility validation BEFORE reading body or touching VRAM. */
+    if (memcmp(hdr.magic, PKV_DISK_MAGIC, 8) != 0) { fclose(fp); return -13; }
+    if (hdr.version != PKV_DISK_VERSION) { fclose(fp); return -14; }
+    if (hdr.model_sig != expected_model_sig) { fclose(fp); return -15; }
+    if (hdr.kv_quant != (uint32_t)e->kv_quant) { fclose(fp); return -16; }
+
+    const size_t exp_page_bytes  = pkv_page_bytes(e);
+    const size_t exp_state_bytes = pkv_state_bytes();
+    if (hdr.kv_page_bytes != (uint64_t)exp_page_bytes) { fclose(fp); return -17; }
+    if (hdr.state_bytes != (uint64_t)exp_state_bytes) { fclose(fp); return -18; }
+    if (hdr.n_tokens <= 0 || hdr.n_tokens > e->max_ctx) { fclose(fp); return -19; }
+    const int exp_pages = (hdr.n_tokens + Q4_PAGE_SIZE - 1) / Q4_PAGE_SIZE;
+    if (hdr.n_pages != exp_pages || hdr.n_pages <= 0 || hdr.n_pages > e->max_lpages || hdr.n_pages > e->max_pages) {
+        fclose(fp);
+        return -19;
+    }
+
+    size_t expected_size = 0;
+    if (pkv_compute_serialized_size(hdr.n_tokens, hdr.n_pages, exp_page_bytes, exp_state_bytes, &expected_size) != 0 ||
+        expected_size != file_size) {
+        fclose(fp);
+        return -20;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(file_size);
+    if (!buf) { fclose(fp); return -8; }
+    memcpy(buf, &hdr, sizeof(hdr));
+    size_t rem = file_size - sizeof(hdr);
+    size_t off = sizeof(hdr);
+    while (rem > 0) {
+        const size_t chunk = rem > (size_t)(16 * 1024 * 1024) ? (size_t)(16 * 1024 * 1024) : rem;
+        const size_t nr = fread(buf + off, 1, chunk, fp);
+        if (nr != chunk) { free(buf); fclose(fp); return -21; }
+        off += nr;
+        rem -= nr;
+    }
+    fclose(fp);
+
+    /* Verify trailing 64-bit integrity checksum before inspecting payload or allocating VRAM. */
+    uint64_t stored_csum = 0;
+    memcpy(&stored_csum, buf + file_size - sizeof(uint64_t), sizeof(uint64_t));
+    const uint64_t calc_csum = pkv_fnv64_fast(buf, file_size - sizeof(uint64_t));
+    if (stored_csum != calc_csum) {
+        free(buf);
+        return -22;
+    }
+
+    const int32_t *toks = (const int32_t *)(buf + sizeof(hdr));
+    const size_t toks_b = (size_t)hdr.n_tokens * sizeof(int32_t);
+    const uint8_t *kv_blob = buf + sizeof(hdr) + toks_b;
+    const uint8_t *state_blob = kv_blob + (size_t)hdr.n_pages * exp_page_bytes;
+
+    /* Recompute chained block/tail token hash and verify it matches header. */
+    const uint64_t calc_hash = pkv_hash_tokens(hdr.lora_key, toks, hdr.n_tokens);
+    if (calc_hash != hdr.hash) {
+        free(buf);
+        return -23;
+    }
+
+    /* Fast path: identical entry is already live in VRAM -> touch LRU and reuse zero-copy. */
+    for (int i = 0; i < s->max_entries; i++) {
+        PKVEntry *en = &s->ent[i];
+        if (en->used && en->P == hdr.n_tokens && en->lora_key == hdr.lora_key && en->hash == hdr.hash &&
+            en->toks && !memcmp(en->toks, toks, toks_b)) {
+            en->lru = ++s->tick;
+            if (out_entry_id) *out_entry_id = i;
+            free(buf);
+            return en->P;
+        }
+    }
+
+    /* Pre-flight victim + KV page capacity check BEFORE evicting any live entry. */
+    const int primary_victim = pkv_pick_victim(s, hdr.is_anchor);
+    if (primary_victim < 0 || !s->ent[primary_victim].d_state) {
+        free(buf);
+        return -6;
+    }
+
+    int evict_list[PKV_MAX_ENTRIES_HARD];
+    int n_evict = 0;
+    int avail_pages = e->free_top;
+    if (s->ent[primary_victim].used) {
+        evict_list[n_evict++] = primary_victim;
+    }
+
+    if (avail_pages < hdr.n_pages) {
+        /* Build exact page-reclaim simulation across primary victim + additional LRU entries if needed. */
+        int32_t *sim_ref = (int32_t *)malloc((size_t)(e->max_pages + 1) * sizeof(int32_t));
+        if (!sim_ref) { free(buf); return -8; }
+        memcpy(sim_ref, s->extra_ref, (size_t)(e->max_pages + 1) * sizeof(int32_t));
+
+        auto sim_release = [&](int idx) {
+            const PKVEntry *ve = &s->ent[idx];
+            if (!ve->used || !ve->pages) return;
+            for (int j = 0; j < ve->n_pages; j++) {
+                const int32_t ph = ve->pages[j];
+                if (ph >= 0 && ph < e->max_pages) {
+                    if (sim_ref[ph] > 0) sim_ref[ph]--;
+                    else avail_pages++;
+                }
+            }
+        };
+
+        if (n_evict == 1) sim_release(primary_victim);
+
+        /* If primary victim alone did not free enough pages, plan additional LRU evictions. */
+        int used_mark[PKV_MAX_ENTRIES_HARD];
+        memset(used_mark, 0, sizeof(used_mark));
+        used_mark[primary_victim] = 1;
+        while (avail_pages < hdr.n_pages) {
+            int next_v = -1;
+            uint64_t best_lru = ~0ull;
+            for (int i = 0; i < s->max_entries; i++) {
+                if (used_mark[i] || !s->ent[i].used) continue;
+                if (s->ent[i].lru < best_lru) { best_lru = s->ent[i].lru; next_v = i; }
+            }
+            if (next_v < 0) break;
+            used_mark[next_v] = 1;
+            evict_list[n_evict++] = next_v;
+            sim_release(next_v);
+        }
+        free(sim_ref);
+        if (avail_pages < hdr.n_pages) {
+            free(buf);
+            return -3; /* insufficient KV pool pages: fail closed without evicting live entries */
+        }
+    }
+
+    /* Pre-allocate host arrays before executing evictions so OOM cannot leave partial state. */
+    int32_t *new_toks  = (int32_t *)malloc(toks_b);
+    int32_t *new_pages = (int32_t *)malloc((size_t)hdr.n_pages * sizeof(int32_t));
+    if (!new_toks || !new_pages) {
+        free(new_toks);
+        free(new_pages);
+        free(buf);
+        return -8;
+    }
+    memcpy(new_toks, toks, toks_b);
+
+    for (int i = 0; i < n_evict; i++) {
+        if (s->ent[evict_list[i]].used) {
+            pkv_entry_free(e, &s->ent[evict_list[i]]);
+            s->n_evicts++;
+        }
+    }
+    if (e->free_top < hdr.n_pages) {
+        free(new_toks);
+        free(new_pages);
+        free(buf);
+        return -3;
+    }
+
+    for (int p = 0; p < hdr.n_pages; p++) {
+        const int32_t phys = e->free_pages[--e->free_top];
+        s->extra_ref[phys] = 0; /* owned exclusively by this PKV entry until restored into a slot */
+        new_pages[p] = phys;
+    }
+
+    PKVEntry *en = &s->ent[primary_victim];
+    cudaStream_t st = e->stream;
+    int copy_ok = 1;
+    size_t kv_off = 0;
+    for (int p = 0; p < hdr.n_pages && copy_ok; p++) {
+        void *ptrs[5]; size_t seg_nb[5];
+        const int ns = pkv_page_segments(e, new_pages[p], ptrs, seg_nb);
+        for (int k = 0; k < ns; k++) {
+            if (cudaMemcpyAsync(ptrs[k], kv_blob + kv_off, seg_nb[k], cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                cudaGetLastError();
+                copy_ok = 0;
+                break;
+            }
+            kv_off += seg_nb[k];
+        }
+    }
+    if (copy_ok) {
+        if (cudaMemcpyAsync(en->d_state, state_blob, exp_state_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            cudaGetLastError();
+            copy_ok = 0;
+        }
+    }
+    if (copy_ok) {
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaGetLastError();
+            copy_ok = 0;
+        }
+    }
+    free(buf);
+
+    if (!copy_ok) {
+        for (int p = 0; p < hdr.n_pages; p++) pkv_release_page(e, new_pages[p]);
+        free(new_toks);
+        free(new_pages);
+        return -24;
+    }
+
+    en->toks       = new_toks;
+    en->pages      = new_pages;
+    en->P          = hdr.n_tokens;
+    en->n_pages    = hdr.n_pages;
+    en->is_anchor  = hdr.is_anchor ? 1 : 0;
+    en->anchor_tok = hdr.is_anchor ? hdr.anchor_tok : -1;
+    en->hash       = hdr.hash;
+    en->lora_key   = hdr.lora_key;
+    en->used       = 1;
+    en->lru        = ++s->tick;
+    s->n_inserts++;
+    if (en->is_anchor) s->n_anchor_inserts++;
+    if (out_entry_id) *out_entry_id = primary_victim;
+    return en->P;
 }
 
 /* ---- L2 3FS-KV Tier Export / Import (GPU L1 PKVEntry <-> Host Aligned Blob) ----

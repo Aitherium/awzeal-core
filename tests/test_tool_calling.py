@@ -490,3 +490,165 @@ def test_http_chat_template_kwargs_thinking_and_max_completion_tokens():
     assert msg["reasoning_content"] == "Thinking step."
     assert msg["content"] == "Final answer."
 
+
+def test_build_mistral3_chat_segments_tools_multiturn_and_tool_choice():
+    msgs = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Read app.py"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "app.py"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "print(1)"},
+        {"role": "user", "content": "Now list files"},
+    ]
+    segs = az._build_mistral3_chat_segments(msgs, tools=SAMPLE_TOOLS, tool_choice="required")
+    specials = [v for k, v in segs if k == "special"]
+    assert specials[0] == "<s>"
+    assert "[SYSTEM_PROMPT]" in specials and "[/SYSTEM_PROMPT]" in specials
+    assert "[AVAILABLE_TOOLS]" in specials and "[/AVAILABLE_TOOLS]" in specials
+    assert "[INST]" in specials and "[/INST]" in specials
+    assert "[TOOL_CALLS]" in specials and "[ARGS]" in specials
+    assert "[TOOL_RESULTS]" in specials and "[/TOOL_RESULTS]" in specials
+    rendered = "".join(v for _, v in segs)
+    assert "Be concise." in rendered
+    assert "MUST call at least one" in rendered
+    assert '"name": "read_file"' in rendered
+    assert '[TOOL_CALLS]read_file[ARGS]{"path": "app.py"}</s>[TOOL_RESULTS]print(1)[/TOOL_RESULTS]' in rendered
+
+    # tool_choice="none" strips [AVAILABLE_TOOLS]
+    segs_none = az._build_mistral3_chat_segments(
+        [{"role": "user", "content": "Hi"}], tools=SAMPLE_TOOLS, tool_choice="none"
+    )
+    assert "[AVAILABLE_TOOLS]" not in [v for k, v in segs_none if k == "special"]
+
+    # Specific function tool_choice narrows available tools without Qwen XML leakage
+    segs_one = az._build_mistral3_chat_segments(
+        [{"role": "user", "content": "Check"}],
+        tools=SAMPLE_TOOLS,
+        tool_choice={"type": "function", "function": {"name": "list_files"}},
+    )
+    r_one = "".join(v for _, v in segs_one)
+    assert '"name": "list_files"' in r_one
+    assert '"name": "write_file"' not in r_one
+    assert "<function=" not in r_one
+
+
+def test_parse_mistral_tool_calls_native_args_call_id_and_json():
+    # 1. Native Mistral 3 Tekken [TOOL_CALLS]name[ARGS]{...}
+    raw_native = 'Checking weather.[TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo", "unit": "celsius"}'
+    cleaned, calls = az._parse_tool_calls(raw_native)
+    assert cleaned == "Checking weather."
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo", "unit": "celsius"}
+
+    # 2. Multiple calls with [CALL_ID]
+    raw_multi = (
+        '[TOOL_CALLS]list_files[CALL_ID]cid_001[ARGS]{"path": "."}'
+        '[TOOL_CALLS]read_file[ARGS]{"path": "README.md"}'
+    )
+    cleaned, calls = az._parse_tool_calls(raw_multi, tools=SAMPLE_TOOLS)
+    assert cleaned == ""
+    assert len(calls) == 2
+    assert calls[0]["id"] == "cid_001"
+    assert calls[0]["function"]["name"] == "list_files"
+    assert calls[1]["function"]["name"] == "read_file"
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "README.md"}
+
+    # 3. Mistral JSON array / nested function payload + method/params alias keys
+    raw_json = '[TOOL_CALLS][{"name": "list_files", "arguments": {"path": "src"}}]'
+    cleaned, calls = az._parse_tool_calls(raw_json, tools=SAMPLE_TOOLS)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "list_files"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "src"}
+
+    raw_method = '<tool_call>\n{"method": "get_weather", "arguments": {"location": "Tokyo", "unit": "celsius"}}\n</tool_call>'
+    cleaned, calls = az._parse_tool_calls(raw_method)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo", "unit": "celsius"}
+
+    # 4. Schema-matched bare args inside explicit [TOOL_CALLS] (single matching tool only; fail-closed otherwise)
+    weather_tool = [{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {"type": "object", "properties": {"location": {"type": "string"}, "unit": {"type": "string"}}},
+        },
+    }]
+    cleaned, calls = az._parse_tool_calls('[TOOL_CALLS]{"location": "Tokyo"}', tools=weather_tool)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"location": "Tokyo"}
+    # Ambiguous or unknown keys fail closed
+    _, calls_bad = az._parse_tool_calls('[TOOL_CALLS]{"unknown_key": 1}', tools=weather_tool)
+    assert calls_bad == []
+
+
+def test_stream_tool_parser_mistral_split_chunks():
+    full = (
+        'Let me check.'
+        '[TOOL_CALLS]list_files[ARGS]{"path": "."}'
+        '[TOOL_CALLS]read_file[ARGS]{"path": "app.py"}'
+    )
+    parser = az._StreamToolParser(tools=SAMPLE_TOOLS, started_in_think=False)
+    events = []
+    for i in range(0, len(full), 3):
+        events.extend(parser.feed(full[i : i + 3]))
+    events.extend(parser.finalize())
+
+    content = "".join(p for k, p in events if k == "content")
+    tcs = [p for k, p in events if k == "tool_call"]
+    assert content.strip() == "Let me check."
+    assert "[TOOL_CALLS]" not in content and "[ARGS]" not in content
+    assert len(tcs) == 2
+    assert tcs[0]["function"]["name"] == "list_files"
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"path": "."}
+    assert tcs[1]["function"]["name"] == "read_file"
+    assert json.loads(tcs[1]["function"]["arguments"]) == {"path": "app.py"}
+
+
+def test_http_mistral3_tool_calls_non_stream_and_stream():
+    eng = _FakeEngine('[TOOL_CALLS]read_file[ARGS]{"path": "main.py"}')
+    eng._is_mistral3 = True
+
+    status, body = _run_http_req(eng, {
+        "model": eng.alias,
+        "messages": [{"role": "user", "content": "Read main.py"}],
+        "tools": SAMPLE_TOOLS,
+        "tool_choice": "auto",
+        "enable_thinking": True,  # Mistral 3 must not swallow output as <think>
+        "stream": False,
+    })
+    assert status == 200
+    data = json.loads(body)
+    choice = data["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
+    assert choice["message"]["tool_calls"][0]["function"]["name"] == "read_file"
+    assert json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]) == {"path": "main.py"}
+
+    status, sse_body = _run_http_req(eng, {
+        "model": eng.alias,
+        "messages": [{"role": "user", "content": "Read main.py"}],
+        "tools": SAMPLE_TOOLS,
+        "tool_choice": "auto",
+        "stream": True,
+    })
+    assert status == 200
+    events = [json.loads(l[6:]) for l in sse_body.splitlines() if l.startswith("data: ") and l != "data: [DONE]"]
+    tc_deltas = [tc for ev in events for tc in ev["choices"][0]["delta"].get("tool_calls", [])]
+    assert len(tc_deltas) == 1
+    assert tc_deltas[0]["function"]["name"] == "read_file"
+    assert json.loads(tc_deltas[0]["function"]["arguments"]) == {"path": "main.py"}
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
