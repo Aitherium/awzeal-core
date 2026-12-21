@@ -26,7 +26,9 @@ EXPORTS
     q4_compute_logprobs_topk_f32
     q4_pkv_enabled
     q4_pkv_lookup
+    q4_pkv_lookup_keyed
     q4_pkv_insert
+    q4_pkv_insert_keyed
     q4_pkv_restore
     q4_pkv_fork
     q4_pkv_evict
@@ -35,3 +37,12 @@ EXPORTS
     q4_pkv_page_refs
     q4_pkv_page_hash
     q4_pkv_cow_write_pages
+    q4_pkv_entry_serialized_size
+    q4_pkv_serialize_entry
+    q4_pkv_save_entry
+    q4_pkv_load_entry
+    awzeal_prefix_kv_should_anchor
+    awzeal_prefix_kv_snapshot_anchor
+    awzeal_prefix_kv_snapshot_anchor_keyed
+    awzeal_prefix_kv_anchor_stats
+    awzeal_prefix_kv_entry_info

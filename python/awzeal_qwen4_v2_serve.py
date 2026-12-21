@@ -82,7 +82,7 @@ try:  # dynexp helper (older engine modules lack it -> fixed 256)
 except ImportError:  # pragma: no cover
     def gguf_expert_count(meta, tensors=None, default=256):  # type: ignore[misc]
         return int(meta.get("qwen4exp.expert_count", default))
-from awzeal_prefix_kv import PrefixKV
+from awzeal_prefix_kv import PrefixKV, compute_model_sig
 
 _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
@@ -1062,6 +1062,49 @@ class _GenRequest:
     want_logprobs: bool = False
     top_logprobs: int = 0
     token_logprobs: List[dict[str, Any]] = field(default_factory=list)
+    pkv_cached_tokens: int = 0
+    t_last_progress: float = 0.0
+    prefill_tokens_done: int = 0
+    prefill_gpu_s: float = 0.0
+
+
+def build_prefill_progress_payload(req: Any, last_prefill_tps: float = 0.0) -> dict[str, Any]:
+    """Build structured live prefill progress payload for SSE frames and GET /health."""
+    total = max(1, len(getattr(req, "prompt_ids", ()) or ()))
+    done = min(total, max(0, int(getattr(req, "prefill_pos", 0))))
+    pct = round((done * 100.0) / total, 1)
+    pkv_hit = max(0, min(total, int(getattr(req, "pkv_cached_tokens", 0))))
+    pf_toks = int(getattr(req, "prefill_tokens_done", 0))
+    pf_s = float(getattr(req, "prefill_gpu_s", 0.0))
+    if pf_s > 1e-6 and pf_toks > 0:
+        tps = round(pf_toks / pf_s, 1)
+    else:
+        tps = round(float(last_prefill_tps or 0.0), 1)
+    return {
+        "phase": "prefill",
+        "done": done,
+        "total": total,
+        "pct": pct,
+        "tps": tps,
+        "pkv_hit": pkv_hit,
+    }
+
+
+def build_sse_progress_chunk(
+    req_id: str,
+    created: int,
+    model_id: str,
+    progress: dict[str, Any],
+) -> dict[str, Any]:
+    """Build an OpenAI-SDK-safe SSE chunk carrying `aither_progress` metadata."""
+    return {
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": int(created),
+        "model": model_id,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+        "aither_progress": dict(progress),
+    }
 
 
 def _is_interactive(req: _GenRequest) -> bool:
@@ -1096,6 +1139,9 @@ class _ContinuousBatchScheduler:
         bg_prefill_share: float = 0.5,
         bg_prefill_share_interactive: float = 0.2,
         prefill_aging_tps: float = 64.0,
+        pkv_dir: Any = None,
+        pkv_max_disk_gib: Optional[float] = None,
+        prefill_progress_interval_s: Optional[float] = None,
     ) -> None:
         self.engine = engine
         self.model_id = model_id
@@ -1113,6 +1159,14 @@ class _ContinuousBatchScheduler:
         self.bg_prefill_share = min(0.95, max(0.05, float(bg_prefill_share)))
         self.bg_prefill_share_interactive = min(0.95, max(0.05, float(bg_prefill_share_interactive)))
         self.prefill_aging_tps = max(0.0, float(prefill_aging_tps))
+        self.prefill_progress_interval_s = max(
+            0.1,
+            float(
+                prefill_progress_interval_s
+                if prefill_progress_interval_s is not None
+                else os.environ.get("AWZEAL_PREFILL_PROGRESS_INTERVAL_S", "1.5")
+            ),
+        )
         self._bg_credit = 0.0
         self.stats: dict[str, Any] = {
             "prefill_chunks": 0,
@@ -1139,7 +1193,18 @@ class _ContinuousBatchScheduler:
         self._prefilling: List[_GenRequest] = []
         self._decoding: List[_GenRequest] = []
         self._stop_ev = threading.Event()
-        self._pkv = PrefixKV(engine.lib, engine.handle)
+        pkv_kwargs: dict[str, Any] = {
+            "model_sig": compute_model_sig(
+                getattr(engine, "gguf_path", ""),
+                getattr(engine, "kv_quant_str", "tq2"),
+                int(getattr(engine, "max_ctx", 0)),
+            ),
+        }
+        if pkv_dir is not None:
+            pkv_kwargs["disk_dir"] = pkv_dir
+        if pkv_max_disk_gib is not None:
+            pkv_kwargs["max_disk_gib"] = pkv_max_disk_gib
+        self._pkv = PrefixKV(engine.lib, engine.handle, **pkv_kwargs)
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
@@ -1222,6 +1287,16 @@ class _ContinuousBatchScheduler:
     def slots_snapshot(self) -> List[dict[str, Any]]:
         return [dict(s) for s in self._slot_info]
 
+    def prefill_progress_snapshot(self) -> List[dict[str, Any]]:
+        return [
+            {
+                "slot": r.slot,
+                "req_id": r.req_id,
+                **build_prefill_progress_payload(r, self.last_prefill_tps),
+            }
+            for r in list(self._prefilling)
+        ]
+
     def scheduler_status(self) -> dict[str, Any]:
         pending = [e[2] for e in list(self._pending)]
         prefilling = list(self._prefilling)
@@ -1244,6 +1319,7 @@ class _ContinuousBatchScheduler:
                 {"slot": r.slot, "priority": r.priority, "pos": r.prefill_pos, "n_prompt": len(r.prompt_ids)}
                 for r in prefilling
             ],
+            "prefill_progress": self.prefill_progress_snapshot(),
             "decoding": len(decoding),
             "decoding_interactive": sum(1 for r in decoding if _is_interactive(r)),
             "last_prefill_tps": self.last_prefill_tps,
@@ -1281,6 +1357,7 @@ class _ContinuousBatchScheduler:
                 "done",
                 {
                     "prompt_tokens": len(req.prompt_ids),
+                    "cached_tokens": max(0, min(len(req.prompt_ids), int(getattr(req, "pkv_cached_tokens", 0)))),
                     "completion_tokens": len(req.gen_ids),
                     "prefill_ms": round(req.prefill_s * 1000.0, 1),
                     "decode_ms": round(dec_s * 1000.0, 1),
@@ -1362,6 +1439,7 @@ class _ContinuousBatchScheduler:
                 slot = self._free_slots.pop(0)
                 req.slot = slot
                 req.t_prefill_start = time.perf_counter()
+                req.t_last_progress = req.t_prefill_start
                 self.engine.lib.q4_slot_reset(self.engine.handle, slot)
                 self.engine.apply_slot_lora(slot, req.lora_scales)
                 self._slot_owner[slot] = req
@@ -1375,6 +1453,8 @@ class _ContinuousBatchScheduler:
                 p_hit = 0 if req.lora_scales else self._pkv.admit(req, self._prefilling)
                 if p_hit:
                     info["pos"] = p_hit
+                    if p_hit < len(req.prompt_ids):
+                        req.out_q.put(("progress", build_prefill_progress_payload(req, self.last_prefill_tps)))
                 self._prefilling.append(req)
 
     def _prune_cancelled(self) -> None:
@@ -1475,9 +1555,16 @@ class _ContinuousBatchScheduler:
             return dt, rng_counter
         req.hist.extend(sub_ids)
         req.prefill_pos += take
+        req.prefill_tokens_done += take
+        req.prefill_gpu_s += dt
         if not req.lora_scales:
             self._pkv.after_chunk(req)
         self._slot_info[req.slot]["pos"] = req.prefill_pos
+        if not is_last:
+            now = time.perf_counter()
+            if (now - req.t_last_progress) >= self.prefill_progress_interval_s:
+                req.t_last_progress = now
+                req.out_q.put(("progress", build_prefill_progress_payload(req, self.last_prefill_tps)))
         if is_last:
             if req.has_vision and hasattr(lib, "q4_set_slot_rope_delta"):
                 lib.q4_set_slot_rope_delta(eng.handle, req.slot, int(req.rope_delta))
@@ -1712,6 +1799,8 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "last_batch_size": sched.last_batch_size,
                         "requests_served": sched.requests_served,
                         "uptime_s": round(time.time() - sched.started_at, 1),
+                        "prefix_kv": sched._pkv.engine_stats(),
+                        "prefill_progress": sched.prefill_progress_snapshot(),
                         "scheduler": sched.scheduler_status(),
                     },
                 )
@@ -1801,6 +1890,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            eng = sched.engine
             if path == "/lora-adapters":
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(length) if length > 0 else b"[]"
@@ -1936,12 +2026,19 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     prompt_text = str(raw_prompt)
                 else:
                     try:
-                        prompt_text = format_qwen4_messages(
-                            messages,
-                            enable_thinking=enable_thinking,
-                            tools=tools,
-                            allow_vision=False,
-                        )
+                        try:
+                            prompt_text = format_qwen4_messages(
+                                messages,
+                                enable_thinking=enable_thinking,
+                                tools=tools,
+                                allow_vision=False,
+                            )
+                        except TypeError:
+                            prompt_text = format_qwen4_messages(
+                                messages,
+                                enable_thinking=enable_thinking,
+                                tools=tools,
+                            )
                     except VisionUnavailableError as exc:
                         self._send_json(
                             400,
@@ -2005,8 +2102,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                             "prompt_tokens": stats.get("prompt_tokens", 0),
                             "completion_tokens": stats.get("completion_tokens", 0),
                             "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
+                            "prompt_tokens_details": {
+                                "cached_tokens": int(stats.get("cached_tokens", 0)),
+                            },
                         },
                         "timings": {
+                            "cache_n": int(stats.get("cached_tokens", 0)),
                             "prompt_ms": stats.get("prefill_ms", 0.0),
                             "predicted_ms": stats.get("decode_ms", 0.0),
                             "predicted_per_second": stats.get("decode_tps", 0.0),
@@ -2039,7 +2140,16 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     client_gone = True
                     break
                 kind, payload = ev
-                if kind == "delta":
+                if kind == "progress":
+                    p_chunk = build_sse_progress_chunk(cid, created, sched.model_id, payload)
+                    try:
+                        self.wfile.write(f"data: {json.dumps(p_chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        req.cancelled.set()
+                        client_gone = True
+                        break
+                elif kind == "delta":
                     full_streamed.append(payload)
                     chunk = {
                         "id": cid,
@@ -2093,8 +2203,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     "prompt_tokens": stats.get("prompt_tokens", 0),
                     "completion_tokens": stats.get("completion_tokens", 0),
                     "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
+                    "prompt_tokens_details": {
+                        "cached_tokens": int(stats.get("cached_tokens", 0)),
+                    },
                 },
                 "timings": {
+                    "cache_n": int(stats.get("cached_tokens", 0)),
                     "prompt_ms": stats.get("prefill_ms", 0.0),
                     "predicted_ms": stats.get("decode_ms", 0.0),
                     "predicted_per_second": stats.get("decode_tps", 0.0),
@@ -2179,6 +2293,10 @@ def main() -> int:
                     help="GPU-time share of background prefill while an interactive stream decodes")
     ap.add_argument("--prefill-aging-tps", type=float, default=float(os.environ.get("AWZEAL_PREFILL_AGING_TPS", "64")),
                     help="shortest-remaining-first aging: tokens of priority credit per second waited")
+    ap.add_argument("--pkv-dir", default=os.environ.get("AWZEAL_PKV_DIR", ""),
+                    help="Optional NVMe directory for persistent Prefix-KV cache across restarts (env AWZEAL_PKV_DIR)")
+    ap.add_argument("--pkv-max-disk-gib", type=float, default=float(os.environ.get("AWZEAL_PKV_MAX_DISK_GIB", "8.0")),
+                    help="Max NVMe disk budget in GiB for Prefix-KV cache with LRU eviction (env AWZEAL_PKV_MAX_DISK_GIB)")
     ap.add_argument("--lora", action="append", default=[],
                     help="Optional LoRA adapter GGUF path (repeatable; always initialized at scale=0.0)")
     ap.add_argument("--lora-init-without-apply", action="store_true",
@@ -2218,6 +2336,8 @@ def main() -> int:
         bg_prefill_share=args.bg_prefill_share,
         bg_prefill_share_interactive=args.bg_prefill_share_interactive,
         prefill_aging_tps=args.prefill_aging_tps,
+        pkv_dir=args.pkv_dir,
+        pkv_max_disk_gib=args.pkv_max_disk_gib,
     )
     srv = ThreadingHTTPServer((args.host, args.port), _make_handler(sched))
     def _on_sigterm(_signum, _frame):
@@ -2236,6 +2356,7 @@ def main() -> int:
         pass
     finally:
         sched._stop_ev.set()
+        sched._pkv.close()
         srv.server_close()
     return 0
 
