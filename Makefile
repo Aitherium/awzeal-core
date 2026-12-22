@@ -55,17 +55,21 @@ GENCODE     := $(foreach a,$(CUDA_ARCHS),-gencode arch=compute_$(a),code=sm_$(a)
 NVCC_FLAGS  := -O3 -shared -Xcompiler -fPIC $(GENCODE) -Isrc -Isrc/cuda
 
 # cuBLAS-only CUDA libraries (no TensorRT)
-CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4_v2 deepseek_v4
+CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4_v2 deepseek_v4 stillness
 # TensorRT-runtime libraries (engine plans are built by tools/export_*_trt.py)
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu arm64-cpu macos-arm64 nemochonk cuda vulkan vulkan-moe hip trt install clean check-tree
+.PHONY: all cpu arm64-cpu macos-arm64 nemochonk cuda vulkan vulkan-moe hip trt stillness-cpu stillness-cuda install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity nemochonk
+cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity nemochonk $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) $(BUILD)/test_stillness_parity_cpu
 
 nemochonk: $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) $(BUILD)/awzeal-nemochonk $(BUILD)/test_nemochonk
+
+stillness-cpu: $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) $(BUILD)/test_stillness_parity_cpu
+
+stillness-cuda: $(BUILD)/libawzeal_stillness.so $(BUILD)/test_stillness_parity
 
 arm64-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
@@ -124,6 +128,14 @@ $(BUILD)/awzeal-nemochonk: src/cli/awzeal_nemochonk_cli.c $(BUILD)/libawzeal_nem
 $(BUILD)/test_nemochonk: tests/test_nemochonk.c $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_CLI) -Wextra -o $@ tests/test_nemochonk.c -L$(BUILD) -lawzeal_nemochonk $(RPATH_ORIGIN) -lm
 
+# Anima Stillness (Level 2 Latent Recurrent-Depth Bridge + Coupled JEPA Energy/Halting Head)
+$(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT): src/stillness/awzeal_stillness.c src/stillness/awzeal_stillness.h \
+                                               src/stillness/awzeal_stillness_gguf.h src/stillness/awzeal_stillness_internal.h | $(BUILD)
+	$(CC) -O3 -fPIC $(CPU_ISA) -Wall -Wextra -Isrc -Isrc/stillness $(SHLIB_CMD) -o $@ src/stillness/awzeal_stillness.c -lm
+
+$(BUILD)/test_stillness_parity_cpu: tests/stillness/test_stillness_parity.c $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) | $(BUILD)
+	$(CC) -O3 -Wall -Wextra -Isrc -o $@ tests/stillness/test_stillness_parity.c -L$(BUILD) -lawzeal_stillness_cpu $(RPATH_ORIGIN) -lm
+
 # Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan/libMoltenVK at runtime; AMD/Intel/Apple/NVIDIA)
 $(BUILD)/libawzeal_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
 	$(CC) -O3 -fPIC $(SHLIB_CMD) -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_vulkan_hooks.c -ldl -lm
@@ -145,6 +157,15 @@ $(BUILD)/libawzeal_cuda.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_gpu_fw
 
 $(BUILD)/libawzeal_embed.so: src/cuda/awzeal_embed.cu | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -o $@ $< -lcublas -ldl
+
+$(BUILD)/libawzeal_stillness.so: src/stillness/awzeal_stillness.c src/cuda/awzeal_stillness.cu \
+                                 src/stillness/awzeal_stillness.h src/stillness/awzeal_stillness_gguf.h \
+                                 src/stillness/awzeal_stillness_internal.h | $(BUILD)
+	$(CC) -O3 -fPIC $(CPU_ISA) -Wall -Wextra -DAWZ_STILLNESS_WITH_CUDA -Isrc -Isrc/stillness -c src/stillness/awzeal_stillness.c -o $(BUILD)/awzeal_stillness_cuda_core.o
+	$(NVCC) $(NVCC_FLAGS) -Isrc/stillness -Xcompiler -Wall -o $@ src/cuda/awzeal_stillness.cu $(BUILD)/awzeal_stillness_cuda_core.o -lm
+
+$(BUILD)/test_stillness_parity: tests/stillness/test_stillness_parity.c $(BUILD)/libawzeal_stillness.so | $(BUILD)
+	$(CC) -O3 -Wall -Wextra -Isrc -o $@ tests/stillness/test_stillness_parity.c -L$(BUILD) -lawzeal_stillness $(RPATH_ORIGIN) -lm
 
 $(BUILD)/libawzeal_%.so: src/cuda/awzeal_%.cu | $(BUILD)
 	@if grep -q 'NvInfer' $<; then \
