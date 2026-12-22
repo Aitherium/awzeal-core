@@ -60,10 +60,12 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu arm64-cpu macos-arm64 cuda vulkan vulkan-moe hip trt install clean check-tree
+.PHONY: all cpu arm64-cpu macos-arm64 nemochonk cuda vulkan vulkan-moe hip trt install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
+cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity nemochonk
+
+nemochonk: $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) $(BUILD)/awzeal-nemochonk $(BUILD)/test_nemochonk
 
 arm64-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity
 
@@ -111,6 +113,16 @@ $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT): src/cpu/awzeal_dsv4_arm64.c s
 
 $(BUILD)/test_arm64_ptq1_parity: tests/test_arm64_ptq1_parity.c $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_CLI) $(OMP_CFLAGS) -o $@ tests/test_arm64_ptq1_parity.c -L$(BUILD) -lawzeal_deepseek_v4_arm64 $(RPATH_ORIGIN) $(OMP_LDFLAGS) -lm
+
+# Native nemochonk (Mistral 5 MoE / AitherGale-95B) CPU engine with TYPE_LB2_BIN v3 Hadamard H_128 support
+$(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT): src/cpu/awzeal_nemochonk.c src/cpu/awzeal_nemochonk.h src/portable/unicode_flags.h | $(BUILD)
+	$(CC) $(CFLAGS_CORE) -Wextra $(OMP_CFLAGS) $(SHLIB_CMD) -o $@ src/cpu/awzeal_nemochonk.c $(OMP_LDFLAGS) -lm
+
+$(BUILD)/awzeal-nemochonk: src/cli/awzeal_nemochonk_cli.c $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -Wextra -o $@ src/cli/awzeal_nemochonk_cli.c -L$(BUILD) -lawzeal_nemochonk $(RPATH_ORIGIN) -lm
+
+$(BUILD)/test_nemochonk: tests/test_nemochonk.c $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_CLI) -Wextra -o $@ tests/test_nemochonk.c -L$(BUILD) -lawzeal_nemochonk $(RPATH_ORIGIN) -lm
 
 # Zero-SDK Vulkan 1.1+ Compute backend (dlopens libvulkan/libMoltenVK at runtime; AMD/Intel/Apple/NVIDIA)
 $(BUILD)/libawzeal_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_vulkan_hooks.c src/vulkan/vk_min.h src/vulkan/awzeal_matmul_spv.h src/portable/bonsai.h | $(BUILD)
