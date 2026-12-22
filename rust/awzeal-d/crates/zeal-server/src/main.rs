@@ -12,6 +12,7 @@ use zeal_server::loop_steer::LoopSteerConfig;
 use zeal_server::nvml::{NvmlReader, run_nvml_helper_main};
 use zeal_server::real_engine::RealQwen4Backend;
 use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
+use zeal_server::stillness::StillnessRuntime;
 use zeal_server::worldmodel::WorldModelRuntime;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -114,10 +115,38 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Some(wm)
     };
 
+    let stillness = if cli.stillness.trim().is_empty() {
+        None
+    } else {
+        let st = StillnessRuntime::load(
+            &cli.stillness,
+            &cli.stillness_lib,
+            cli.stillness_max_k,
+            cli.stillness_halt_threshold,
+            !cli.mock_engine,
+            cli.wm_device,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let info = st.info();
+        let pol = st.policy();
+        tracing::info!(
+            sidecar = %cli.stillness,
+            base_model = %info.base_model_id,
+            hidden_size = info.hidden_size,
+            core_start = info.core_start,
+            core_end = info.core_end,
+            max_k = pol.max_k,
+            halt_threshold = pol.halt_prob,
+            "Anima Stillness Level 2 recurrent-depth sidecar ready inside awzeal-d"
+        );
+        Some(st)
+    };
+
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&scheduler),
         nvml,
         worldmodel,
+        stillness,
     });
 
     let bind = format!("{}:{}", cli.host, cli.port);
