@@ -11,6 +11,7 @@ pub mod kv_3fs;
 pub mod lora;
 pub mod ple;
 pub mod sampling;
+pub mod stillness;
 pub mod tokenizer;
 pub mod worldmodel;
 
@@ -48,6 +49,11 @@ pub use tokenizer::{
     StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
 };
 
+pub use stillness::{
+    stillness_verdict_name, StillnessEngine, StillnessInfo, StillnessLib, StillnessPolicy,
+    StillnessWmResult, AWZ_STILL_ABSTAIN, AWZ_STILL_ANSWER, AWZ_STILL_CONTINUE, AWZ_STILL_HALT,
+    AWZ_STILL_OK, DEFAULT_STILLNESS_CPU_LIB_PATH, DEFAULT_STILLNESS_LIB_PATH,
+};
 pub use worldmodel::{
     wm_arch_name, WmDims, WmRolloutOutput, WmStatus, WorldModelEngine, WorldModelLib,
     AWWM_ARCH_DREAMER, AWWM_ARCH_GENERIC, AWWM_ARCH_HJEPA, AWWM_ARCH_JEPA, AWWM_ARCH_LVJEPA,

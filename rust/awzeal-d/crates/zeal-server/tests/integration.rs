@@ -69,6 +69,7 @@ async fn start_mock_server(
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state)
         .await
@@ -537,6 +538,7 @@ async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -610,6 +612,7 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
         scheduler: Arc::clone(&sched),
         nvml,
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -730,6 +733,7 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
         scheduler: Arc::clone(&sched),
         nvml,
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -815,6 +819,7 @@ async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolat
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1049,6 +1054,7 @@ async fn loop_steer_controlled_reflection_content_escape_and_toggle() {
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1439,6 +1445,7 @@ async fn loop_steer_structured_json_zero_false_positives_and_catches_verbatim_js
         scheduler: Arc::clone(&sched),
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
+            stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1678,6 +1685,7 @@ async fn embedded_worldmodel_rollout_status_unload_reload_and_health() {
         scheduler,
         nvml,
         worldmodel: Some(wm),
+        stillness: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1727,5 +1735,9 @@ async fn worldmodel_unconfigured_returns_503() {
     let (status, _) = http_get_json(addr, "/v1/worldmodel/status").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = http_post_raw(addr, "/v1/worldmodel/rollout", &[], &json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = http_get_json(addr, "/v1/stillness/status").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = http_post_raw(addr, "/v1/stillness/eval", &[], &json!({})).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

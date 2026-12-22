@@ -13,6 +13,7 @@ use crate::ephemeral_recall::{
     extract_surprisal_spans, parse_recall_context,
 };
 use crate::nvml::NvmlReader;
+use crate::stillness::StillnessRuntime;
 use crate::worldmodel::WorldModelRuntime;
 use crate::priority::parse_request_priority;
 use crate::scheduler::{ContinuousBatchScheduler, DoneStats, StreamEvent, SubmitParams};
@@ -42,6 +43,7 @@ pub struct AppState {
     pub scheduler: Arc<ContinuousBatchScheduler>,
     pub nvml: Arc<NvmlReader>,
     pub worldmodel: Option<Arc<WorldModelRuntime>>,
+    pub stillness: Option<Arc<StillnessRuntime>>,
 }
 
 /// Drops immediately on TCP disconnect / future cancellation -> frees GPU slot on next tick.
@@ -139,6 +141,8 @@ pub async fn handle_request(
         (Method::GET, "/v1/worldmodel/status") => handle_worldmodel_status(&state),
         (Method::POST, "/v1/worldmodel/unload") => handle_worldmodel_unload(&state),
         (Method::POST, "/v1/worldmodel/reload") => handle_worldmodel_reload(state).await,
+        (Method::GET, "/v1/stillness/status") => handle_stillness_status(&state),
+        (Method::POST, "/v1/stillness/eval") => handle_stillness_eval(req, state).await,
         _ => json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("Unknown path: {path}") }),
@@ -183,6 +187,7 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             "dflash2_weights_gib": round3(info.dflash2_weights_bytes as f64 / gib),
             "dflash2_quant_mode": info.dflash2_quant_mode,
             "worldmodel_ready": state.worldmodel.is_some(),
+            "stillness_ready": state.stillness.is_some(),
             "worldmodel_loaded": state.worldmodel.as_ref().map(|w| w.status().loaded).unwrap_or(false),
             "worldmodel_vram_mib": state.worldmodel.as_ref().map(|w| w.status().vram_mb).unwrap_or(0.0),
             "worldmodel_arch": state.worldmodel.as_ref().map(|w| w.status().arch).unwrap_or("none"),
@@ -1620,6 +1625,78 @@ async fn handle_worldmodel_rollout(
         Err(e) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "ok": false, "error": format!("worldmodel rollout task panicked: {e}") }),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Anima Stillness endpoints (`/v1/stillness/*`)
+// ---------------------------------------------------------------------------
+
+fn handle_stillness_status(state: &AppState) -> Response<RespBody> {
+    match &state.stillness {
+        Some(st) => json_response(StatusCode::OK, &json!({ "ok": true, "stillness": st.status() })),
+        None => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "stillness not configured (pass --stillness <path>)" }),
+        ),
+    }
+}
+
+async fn handle_stillness_eval(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let Some(st) = state.stillness.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "stillness not configured (pass --stillness <path>)" }),
+        );
+    };
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+            );
+        }
+    };
+    let loop_k = parsed
+        .get("loop_k")
+        .and_then(Value::as_i64)
+        .unwrap_or(1) as i32;
+    let Some(arr) = parsed.get("pooled").and_then(Value::as_array) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing float array field 'pooled'" }),
+        );
+    };
+    let pooled: Vec<f32> = arr
+        .iter()
+        .filter_map(|v| v.as_f64().map(|x| x as f32))
+        .collect();
+    if pooled.len() != arr.len() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "non-numeric element in 'pooled'" }),
+        );
+    }
+    match tokio::task::spawn_blocking(move || st.eval_wm(&pooled, loop_k)).await {
+        Ok(Ok(res)) => json_response(StatusCode::OK, &json!({ "ok": true, "result": res })),
+        Ok(Err(e)) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": e })),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("stillness eval task panicked: {e}") }),
         ),
     }
 }

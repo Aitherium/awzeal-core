@@ -255,6 +255,22 @@ pub struct Cli {
     /// Release world-model VRAM immediately after each rollout (0 MiB idle VRAM)
     #[arg(long = "wm-on-demand", env = "AWZEAL_WM_ON_DEMAND", default_value_t = false)]
     pub wm_on_demand: bool,
+
+    /// Optional Anima Stillness (*.anima-stillness.gguf) Level 2 recurrent-depth bridge + JEPA halting sidecar
+    #[arg(long = "stillness", env = "AWZEAL_STILLNESS", default_value = "")]
+    pub stillness: String,
+
+    /// Path to libawzeal_stillness.so (or libawzeal_stillness_cpu.so) shared library
+    #[arg(long = "stillness-lib", env = "AWZEAL_STILLNESS_LIB", default_value = "")]
+    pub stillness_lib: String,
+
+    /// Maximum adaptive latent recurrent loops K for Anima Stillness (overrides sidecar default)
+    #[arg(long = "stillness-max-k", env = "AWZEAL_STILLNESS_MAX_K")]
+    pub stillness_max_k: Option<usize>,
+
+    /// Correctness probability halting threshold tau in [0, 1] for Anima Stillness
+    #[arg(long = "stillness-halt-threshold", env = "AWZEAL_STILLNESS_HALT_THRESHOLD")]
+    pub stillness_halt_threshold: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -514,5 +530,23 @@ mod tests {
         .expect("--kv-3fs-* args must parse");
         assert_eq!(cli.kv_3fs_dir, "/var/lib/aither/3fs-kv");
         assert_eq!(cli.kv_3fs_max_mb, 8192);
+    }
+
+    #[test]
+    fn cli_accepts_stillness_flags() {
+        let cli = Cli::try_parse_from([
+            "awzeal-d",
+            "--mock-engine",
+            "--stillness",
+            "/models/recurrent_bridge_wm.anima-stillness.gguf",
+            "--stillness-max-k",
+            "3",
+            "--stillness-halt-threshold",
+            "0.72",
+        ])
+        .expect("--stillness* args must parse");
+        assert_eq!(cli.stillness, "/models/recurrent_bridge_wm.anima-stillness.gguf");
+        assert_eq!(cli.stillness_max_k, Some(3));
+        assert_eq!(cli.stillness_halt_threshold, Some(0.72));
     }
 }
