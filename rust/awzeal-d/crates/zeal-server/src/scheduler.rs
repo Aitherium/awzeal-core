@@ -1408,20 +1408,32 @@ impl<B: InferenceBackend> SchedRunner<B> {
         }
 
         // Interactive (or leader of waiting interactive follower) ALWAYS goes first!
+        // Within the same interactive priority rank, use shortest-remaining-first with aging
+        // so a massive 304K critical prefill cannot HOL-starve a 117-token critical prompt.
+        let now = Instant::now();
+        let aging = self.prefill_aging_tps;
         if let Some(&idx) = runnable_indices
             .iter()
             .filter(|&&i| {
                 self.prefilling[i].is_interactive()
                     || boosted_leaders.contains(&self.prefilling[i].seq_no)
             })
-            .min_by_key(|&&i| (self.prefilling[i].priority.rank, self.prefilling[i].seq_no))
+            .min_by(|&&a, &&b| {
+                let ra = &self.prefilling[a];
+                let rb = &self.prefilling[b];
+                ra.priority.rank.cmp(&rb.priority.rank).then_with(|| {
+                    let sa = (ra.prompt_ids.len().saturating_sub(ra.prefill_pos) as f64)
+                        - aging * now.duration_since(ra.t_submit).as_secs_f64();
+                    let sb = (rb.prompt_ids.len().saturating_sub(rb.prefill_pos) as f64)
+                        - aging * now.duration_since(rb.t_submit).as_secs_f64();
+                    sa.total_cmp(&sb).then_with(|| ra.seq_no.cmp(&rb.seq_no))
+                })
+            })
         {
             return Some(idx);
         }
 
         // Background prefills: shortest-remaining-first with aging
-        let now = Instant::now();
-        let aging = self.prefill_aging_tps;
         runnable_indices.into_iter().min_by(|&a, &b| {
             let ra = &self.prefilling[a];
             let rb = &self.prefilling[b];
@@ -1444,7 +1456,25 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let is_last = req.prefill_pos + take == req.prompt_ids.len();
 
         let t0 = Instant::now();
-        let res = if let Err(err) = self.apply_moe_routing(req.moe_routing) {
+        // Keep EMNLP 2026 Eq. 4 high-effort (top_k=16) decode-only during prefill unless
+        // explicitly opted into prefill via AWZEAL_MOE_TOPK_PREFILL=1 (saves 2x MoE prefill cost).
+        let prefill_routing = {
+            static PREFILL_EQ4_OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_eq4_prefill = *PREFILL_EQ4_OPT_IN.get_or_init(|| {
+                std::env::var("AWZEAL_MOE_TOPK_PREFILL")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                    .unwrap_or(false)
+            });
+            if !allow_eq4_prefill && req.moe_routing.eq4_rescale && req.moe_routing.top_k > 8 {
+                MoeRoutingConfig {
+                    top_k: 8,
+                    eq4_rescale: false,
+                }
+            } else {
+                req.moe_routing
+            }
+        };
+        let res = if let Err(err) = self.apply_moe_routing(prefill_routing) {
             Err(err)
         } else if let Some(vis) = req.vision.as_mut() {
             let mut encode_err: Option<String> = None;
@@ -2626,6 +2656,50 @@ mod tests {
         assert_eq!(snap.prefix_kv["anchors_enabled"], json!(true));
         assert_eq!(snap.prefix_kv["policy_anchor_inserts"], json!(4));
         assert_eq!(snap.prefix_kv["policy_anchor_hits"], json!(3));
+        sched.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scheduler_interactive_srf_prevents_hol_starvation() {
+        let sched = test_scheduler(64, 2);
+        let crit = PrioritySpec {
+            label: "critical".to_string(),
+            rank: 0,
+            is_interactive: true,
+            source: "test".to_string(),
+        };
+
+        // Submit a huge critical prompt (4,096 tok = 64 chunks) FIRST
+        let mut long_p = make_params((100..4196).collect(), None);
+        long_p.priority = crit.clone();
+        long_p.max_new_tokens = 2;
+        let h_long = sched.submit(long_p);
+
+        // Submit a short critical prompt (117 tok = 2 chunks) right behind it
+        let mut short_p = make_params((10..127).collect(), None);
+        short_p.priority = crit;
+        short_p.max_new_tokens = 2;
+        let h_short = sched.submit(short_p);
+
+        let t0 = Instant::now();
+        let (short_done_at, long_done_at) = tokio::join!(
+            async {
+                let d = wait_done(h_short).await;
+                (t0.elapsed(), d)
+            },
+            async {
+                let d = wait_done(h_long).await;
+                (t0.elapsed(), d)
+            }
+        );
+        assert_eq!(short_done_at.1.prompt_tokens, 117);
+        assert_eq!(long_done_at.1.prompt_tokens, 4096);
+        assert!(
+            short_done_at.0 < long_done_at.0,
+            "expected 117-tok critical prompt ({:?}) to beat 4096-tok critical prompt ({:?})",
+            short_done_at.0,
+            long_done_at.0
+        );
         sched.shutdown();
     }
 }

@@ -570,7 +570,7 @@ static int moec_ch_for(int B, int ch_override = 0) {
     if (ch <= 0) {
         static int env = -1;
         if (env < 0) { const char *v = getenv("MOEC_CH"); env = v ? atoi(v) : 0; }
-        ch = env > 0 ? env : 2;
+        ch = env > 0 ? env : 8;
     }
     if (ch > 16) ch = 16;
     while (ch > 1 && ch / 2 >= B) ch >>= 1;   /* never wider than B */
@@ -585,10 +585,10 @@ static int moec_ch_for(int B, int ch_override = 0) {
          else { constexpr int NT_ = 16; CALL; } } while (0)
 
 /* Bucket + shared expert gate/up. Call right after k_moe_router_select_and_shgate_b.
- * Shared expert already has 128-512 grid.x blocks (saturates all SMs), so coalesce across full B (sh_ch)
- * to read dense shared-expert weights ONCE per verify step instead of ceil(B/ch) times. */
+ * Shared expert already has 128-512 grid.x blocks (saturates all SMs), so coalesce up to 8 tokens
+ * per warp on prefill (2x fewer shared-expert weight reads without NT=16 register spill). */
 static inline int moec_shexp_ch_for(int B) {
-    return B <= 1 ? 1 : B <= 2 ? 2 : 4;
+    return B <= 1 ? 1 : B <= 2 ? 2 : B <= 4 ? 4 : 8;
 }
 
 static inline void moec_launch_bucket_shexp(

@@ -28,6 +28,8 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
 #ifdef _MSC_VER
 #include <intrin.h>
 #ifndef _OFF_T_DEFINED
@@ -119,6 +121,7 @@ typedef __int64 off_t;
 #define Q4_MAX_B          64
 #endif
 #define Q4_IDX_HIST_BINS  1024
+#define Q4_TC_W_ELEMS     (16u * 1024u * 1024u) /* 32 MiB BF16 strip dequant scratch for cuBLAS Tensor-Core prefill */
 
 #define WARPS_PER_BLK     4    /* 4 warps = 128 threads/blk -> 2x blocks -> saturates 170 SMs! */
 
@@ -575,6 +578,80 @@ static void launch_gemm_b(const void *W, int wtype, const float *X, float *Y, in
     for (int off = 0; off < B; off += 16) {
         int b_sub = (B - off > 16) ? 16 : (B - off);
         launch_gemm_b_tile(W, wtype, X + (size_t)off * K, Y + (size_t)off * M, M, K, b_sub, scale, st);
+    }
+}
+
+/* =========================== Tensor-Core Prefill GEMM Helpers =========================== */
+
+__global__ void k_f32_to_bf16(const float * __restrict__ src, __nv_bfloat16 * __restrict__ dst, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2bfloat16(src[i]);
+}
+
+__global__ void k_dequant_q4k_to_bf16(
+    const block_q4_K * __restrict__ W,
+    __nv_bfloat16 * __restrict__ out,
+    int M_strip, int K
+) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb   = K >> 8;
+    const int total_blks = M_strip * nb;
+    const int gblk = blockIdx.x * WARPS_PER_BLK + wid;
+    if (gblk >= total_blks) return;
+    const int r  = gblk / nb;
+    const int bi = gblk - r * nb;
+    const block_q4_K *blk = W + gblk;
+    const float d   = d_fp16(__ldg(&blk->d));
+    const float min = d_fp16(__ldg(&blk->dmin));
+    __nv_bfloat16 *dst = out + (size_t)r * K + ((size_t)bi << 8);
+    #pragma unroll
+    for (int g = 0; g < 4; g++) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(g * 2 + 0, blk->scales, sc1, m1);
+        get_scale_min_k4(g * 2 + 1, blk->scales, sc2, m2);
+        const float d1 = d * (float)sc1, mm1 = min * (float)m1;
+        const float d2 = d * (float)sc2, mm2 = min * (float)m2;
+        const uint8_t qv = __ldg(&blk->qs[g * 32 + lane]);
+        dst[g * 64 + lane]      = __float2bfloat16(d1 * (float)(qv & 0x0F) - mm1);
+        dst[g * 64 + 32 + lane] = __float2bfloat16(d2 * (float)(qv >> 4)   - mm2);
+    }
+}
+
+__global__ void k_dequant_q6k_to_bf16(
+    const block_q6_K * __restrict__ W,
+    __nv_bfloat16 * __restrict__ out,
+    int M_strip, int K
+) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb   = K >> 8;
+    const int total_blks = M_strip * nb;
+    const int gblk = blockIdx.x * WARPS_PER_BLK + wid;
+    if (gblk >= total_blks) return;
+    const int r  = gblk / nb;
+    const int bi = gblk - r * nb;
+    const block_q6_K *blk = W + gblk;
+    const float d = d_fp16(__ldg(&blk->d));
+    const int is = lane >> 4;
+    __nv_bfloat16 *dst = out + (size_t)r * K + ((size_t)bi << 8);
+    #pragma unroll
+    for (int half = 0; half < 2; half++) {
+        const uint8_t *ql = blk->ql + half * 64;
+        const uint8_t *qh = blk->qh + half * 32;
+        const int8_t  *sc = blk->scales + half * 8;
+        const uint8_t ql0 = __ldg(&ql[lane]);
+        const uint8_t ql1 = __ldg(&ql[lane + 32]);
+        const uint8_t qhv = __ldg(&qh[lane]);
+        const float w1 = d * (float)(sc[is + 0] * ((int)((ql0 & 0x0F) | (((qhv >> 0) & 3) << 4)) - 32));
+        const float w2 = d * (float)(sc[is + 2] * ((int)((ql1 & 0x0F) | (((qhv >> 2) & 3) << 4)) - 32));
+        const float w3 = d * (float)(sc[is + 4] * ((int)((ql0 >> 4)   | (((qhv >> 4) & 3) << 4)) - 32));
+        const float w4 = d * (float)(sc[is + 6] * ((int)((ql1 >> 4)   | (((qhv >> 6) & 3) << 4)) - 32));
+        __nv_bfloat16 *dh = dst + half * 128 + lane;
+        dh[0]  = __float2bfloat16(w1);
+        dh[32] = __float2bfloat16(w2);
+        dh[64] = __float2bfloat16(w3);
+        dh[96] = __float2bfloat16(w4);
     }
 }
 
@@ -1271,6 +1348,8 @@ __global__ void k_qsa_indexer_kpool(
     const int i = threadIdx.x; /* 0..127 */
     const int b_start = is_chunk ? 0 : blockIdx.x;
     const int b_end   = is_chunk ? B : (blockIdx.x + 1);
+    const int half_r = Q4_QSA_ROT >> 1;
+    const double inv_freq = (i < half_r) ? pow((double)rope_base, -2.0 * (double)i / (double)Q4_QSA_ROT) : 0.0;
     __shared__ float s_v[128];
     __shared__ double s_rms[4];
 
@@ -1301,13 +1380,12 @@ __global__ void k_qsa_indexer_kpool(
             __syncthreads();
             s_v[i] = m * (float)s_rms[0] * idx_k_norm[i];
             __syncthreads();
-            const int half_r = Q4_QSA_ROT >> 1;
             if (i < half_r) {
                 int rpos = (thw0 && thw0[3] == pos - 3)
                     ? q4_imrope_select_pos(i, thw0[0], thw0[1], thw0[2])
                     : ((pos - 3) - (d_slot_rope_delta ? d_slot_rope_delta[slot] : 0));
-                double theta = (double)rpos * pow((double)rope_base, -2.0 * (double)i / (double)Q4_QSA_ROT);
-                float sn = sinf((float)theta), cs = cosf((float)theta);
+                float sn, cs;
+                sincosf((float)((double)rpos * inv_freq), &sn, &cs);
                 float x0 = s_v[i], x1 = s_v[i + half_r];
                 s_v[i]          = x0 * cs - x1 * sn;
                 s_v[i + half_r] = x0 * sn + x1 * cs;
@@ -1432,6 +1510,89 @@ __global__ void k_qsa_idx_score_b(
     }
 }
 
+/* Tiled SMEM Batched QSA Sparse Indexer for chunked prefill (is_chunk==1, single slot):
+ * Loads each pool_k[pb] ONCE from VRAM and scores against BT=16 prompt tokens in SMEM ->
+ * 16x reduction in pool_k DRAM bandwidth at 32K..1M context, 100% FP32 bit-exact!
+ * Grid = (64, (B + BT - 1) / BT), Block = (256 = 8 warps, 1 warp per pool). */
+template<int BT>
+__global__ void k_qsa_idx_score_tiled_b(
+    const float * __restrict__ q_idx,       /* [B, 4, 128] */
+    const __half * __restrict__ pool_k_base,/* [max_pages, 10, 16, 128] */
+    const int32_t * __restrict__ d_page_table,
+    int max_lpages, int q_slot,
+    int chunk_slot,
+    const int32_t * __restrict__ d_positions,
+    float * __restrict__ d_scores,          /* [B, max_pools] */
+    uint32_t * __restrict__ d_max_score_u,  /* [B] */
+    int max_pools, int B
+) {
+    const int b0   = blockIdx.y * BT;
+    const int bt_n = min(BT, B - b0);
+    if (bt_n <= 0) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int s_np[BT];
+    if (tid < bt_n) s_np[tid] = (d_positions[b0 + tid] + 1) >> 2;
+    __syncthreads();
+
+    const int max_np = s_np[bt_n - 1];
+    if (max_np <= Q4_QSA_TOPK_POOLS) return;
+
+    __shared__ float sq[BT][4][128]; /* BT=16 -> 32 KiB SMEM (exact FP32) */
+    const int tot_q = bt_n * 512;
+    const float *q_base = q_idx + (size_t)b0 * 512;
+    for (int i = tid; i < tot_q; i += 256) {
+        ((float *)sq)[i] = q_base[i];
+    }
+    __syncthreads();
+
+    const float scale = rsqrtf((float)Q4_QSA_IDX_D);
+    const int32_t *pt = d_page_table + (size_t)chunk_slot * max_lpages;
+    float local_max[BT];
+    #pragma unroll
+    for (int tb = 0; tb < BT; tb++) local_max[tb] = 0.0f;
+
+    const int stride = gridDim.x * 8;
+    for (int pb = blockIdx.x * 8 + wid; pb < max_np; pb += stride) {
+        const int lp   = pb >> 4;
+        const int p_in = pb & 15;
+        const int phys = pt[lp];
+        const __half *pk = pool_k_base + ((((size_t)phys * Q4_N_QSA + q_slot) * Q4_POOL_PER_PAGE) + p_in) * Q4_QSA_IDX_D;
+        const float k0 = __half2float(pk[lane +  0]);
+        const float k1 = __half2float(pk[lane + 32]);
+        const float k2 = __half2float(pk[lane + 64]);
+        const float k3 = __half2float(pk[lane + 96]);
+
+        for (int tb = 0; tb < bt_n; tb++) {
+            const int np = s_np[tb];
+            if (np <= Q4_QSA_TOPK_POOLS || pb >= np) continue;
+            float total = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < 4; h++) {
+                float d = sq[tb][h][lane +  0] * k0 + sq[tb][h][lane + 32] * k1 +
+                          sq[tb][h][lane + 64] * k2 + sq[tb][h][lane + 96] * k3;
+                d = warp_sum(d);
+                if (d > 0.0f) total += d;
+            }
+            if (lane == 0) {
+                float sc = total * scale;
+                d_scores[(size_t)(b0 + tb) * max_pools + pb] = sc;
+                if (sc > local_max[tb]) local_max[tb] = sc;
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int tb = 0; tb < bt_n; tb++) {
+            if (local_max[tb] > 0.0f) {
+                atomicMax(&d_max_score_u[b0 + tb], __float_as_uint(local_max[tb]));
+            }
+        }
+    }
+}
+
 /* 3-kernel O(N) deterministic Top-512 pool selector (100% CUDA-Graph safe up to 1M ctx!) */
 __global__ void k_qsa_idx_zero_meta_b(
     uint32_t * __restrict__ d_max_score_u,
@@ -1477,6 +1638,7 @@ __global__ void k_qsa_idx_hist_b(
     }
 }
 
+/* Warp-parallel O(log 32) threshold finder over 1024 histogram bins. Grid=(B), Block=(32). */
 __global__ void k_qsa_idx_find_thresh_b(
     const uint32_t * __restrict__ d_hist,
     const uint32_t * __restrict__ d_max_score_u,
@@ -1484,27 +1646,45 @@ __global__ void k_qsa_idx_find_thresh_b(
     int32_t * __restrict__ d_thresh_bin, /* [B] */
     int32_t * __restrict__ d_eq_budget   /* [B] */
 ) {
-    int b = blockIdx.x;
-    if (threadIdx.x != 0) return;
+    const int b    = blockIdx.x;
+    const int lane = threadIdx.x; /* 0..31 */
     const int n_pools = (d_positions[b] + 1) >> 2;
     if (n_pools <= Q4_QSA_TOPK_POOLS) return;
     if (__uint_as_float(d_max_score_u[b]) <= 0.0f) {
-        d_thresh_bin[b] = -1;
-        d_eq_budget[b]  = 0;
+        if (lane == 0) {
+            d_thresh_bin[b] = -1;
+            d_eq_budget[b]  = 0;
+        }
         return;
     }
     const uint32_t *h = d_hist + (size_t)b * Q4_IDX_HIST_BINS;
-    uint32_t acc = 0u;
-    int tbin = 0;
-    for (int k = Q4_IDX_HIST_BINS - 1; k >= 0; k--) {
-        if (acc + h[k] >= (uint32_t)Q4_QSA_TOPK_POOLS) {
-            tbin = k;
-            break;
-        }
-        acc += h[k];
+    const int hi = (Q4_IDX_HIST_BINS - 1) - lane * 32;
+    const int lo = hi - 31;
+    uint32_t my_sum = 0u;
+    #pragma unroll 4
+    for (int k = hi; k >= lo; k--) my_sum += h[k];
+
+    uint32_t inc = my_sum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        if (lane >= off) inc += up;
     }
-    d_thresh_bin[b] = tbin;
-    d_eq_budget[b]  = (int32_t)((uint32_t)Q4_QSA_TOPK_POOLS - acc);
+    const uint32_t excl = inc - my_sum;
+    if (excl < (uint32_t)Q4_QSA_TOPK_POOLS && inc >= (uint32_t)Q4_QSA_TOPK_POOLS) {
+        uint32_t acc = excl;
+        for (int k = hi; k >= lo; k--) {
+            if (acc + h[k] >= (uint32_t)Q4_QSA_TOPK_POOLS) {
+                d_thresh_bin[b] = k;
+                d_eq_budget[b]  = (int32_t)((uint32_t)Q4_QSA_TOPK_POOLS - acc);
+                break;
+            }
+            acc += h[k];
+        }
+    } else if (lane == 31 && inc < (uint32_t)Q4_QSA_TOPK_POOLS) {
+        d_thresh_bin[b] = 0;
+        d_eq_budget[b]  = (int32_t)((uint32_t)Q4_QSA_TOPK_POOLS - inc);
+    }
 }
 
 __global__ void k_qsa_idx_gather512_b(
@@ -2566,11 +2746,16 @@ struct Q4Engine {
     int32_t  *d_pos_thw;         /* [Q4_MAX_B, 3] explicit (t, h, w) M-RoPE positions for mm prefill */
     MmProjCtx *mmproj;
 
-    /* Pinned host buffers */
+    /* Pinned host buffers (double-buffered ping-pong for async PLE overlap in q4_prefill_chunk) */
     float    *h_ple_emb;    /* [Q4_MAX_B, 2048] */
     int32_t  *h_toks;       /* [Q4_MAX_B] */
     int32_t  *h_slots;      /* [Q4_MAX_B] */
     int32_t  *h_positions;  /* [Q4_MAX_B] */
+    float    *h_ple_emb2;   /* [Q4_MAX_B, 2048] ping-pong staging buffer 1 */
+    int32_t  *h_toks2;      /* [Q4_MAX_B] */
+    int32_t  *h_slots2;     /* [Q4_MAX_B] */
+    int32_t  *h_positions2; /* [Q4_MAX_B] */
+    cudaEvent_t h2d_done[2];
     int32_t  *h_out_toks;   /* [Q4_MAX_B] */
     float    *h_temps;      /* [Q4_MAX_B] */
     float    *h_top_ps;     /* [Q4_MAX_B] */
@@ -2578,6 +2763,12 @@ struct Q4Engine {
     float    *h_ext_emb;    /* [Q4_MAX_B, 2048] */
     uint8_t  *h_use_ext;    /* [Q4_MAX_B] */
     int32_t  *h_pos_thw;    /* [Q4_MAX_B, 3] */
+
+    /* cuBLAS Tensor-Core prefill GEMM state (used for B >= 16; decode B <= 8 graphs untouched) */
+    cublasHandle_t cublas;
+    int            tc_enabled;
+    __nv_bfloat16 *d_tc_w;  /* [Q4_TC_W_ELEMS] 32 MiB BF16 strip dequant scratch */
+    __nv_bfloat16 *d_tc_x;  /* [Q4_MAX_B * Q4_HC_DIM] 1 MiB BF16 activation scratch */
 
     /* Expert-coalesced MoE dispatch (AWZEAL_MOE_COALESCED=0 disables -> legacy per-token kernels) */
     int             use_moec;
@@ -2994,6 +3185,70 @@ static inline void q4_launch_moe_routed_and_shared(
     q4_lora_apply_hook(e, il, Q4_LORA_SHEXP_DOWN, e->d_sh_act, e->d_blk_out, Q4_E, Q4_SH_INTER, B, e->d_sh_gate, st);
 }
 
+/* cuBLAS Tensor-Core prefill GEMM (B >= 16, outside decode CUDA Graphs):
+ * - GGML_BF16: zero weight dequant -> FP32->BF16 X + cublasGemmEx(CUDA_R_16BF, CUBLAS_COMPUTE_32F)
+ * - GGML_F32:  exact FP32 cublasGemmEx (router logits)
+ * - GGML_Q4_K / GGML_Q6_K: strip-dequant W into 32 MiB BF16 scratch -> cublasGemmEx(CUDA_R_16BF, CUBLAS_COMPUTE_32F)
+ * - B < 16 (including all B=1,2,4,8 decode CUDA graphs): unchanged warp-GEMV path! */
+static inline void launch_gemm_b_ctx(
+    Q4Engine *e, const void *W, int wtype, const float *X, float *Y,
+    int M, int K, int B, float scale, cudaStream_t st
+) {
+    if (!e || !e->tc_enabled || !e->cublas || B < 16 || !e->d_tc_x) {
+        launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+        return;
+    }
+    const float alpha = scale;
+    const float beta  = 0.0f;
+    if (wtype == GGML_BF16) {
+        size_t nx = (size_t)B * (size_t)K;
+        int blks = (int)((nx + 255) / 256);
+        k_f32_to_bf16<<<blks, 256, 0, st>>>(X, e->d_tc_x, nx);
+        cublasGemmEx(
+            e->cublas, CUBLAS_OP_T, CUBLAS_OP_N, M, B, K,
+            &alpha, W, CUDA_R_16BF, K, e->d_tc_x, CUDA_R_16BF, K,
+            &beta, Y, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        return;
+    }
+    if (wtype == GGML_F32) {
+        cublasGemmEx(
+            e->cublas, CUBLAS_OP_T, CUBLAS_OP_N, M, B, K,
+            &alpha, W, CUDA_R_32F, K, X, CUDA_R_32F, K,
+            &beta, Y, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+        );
+        return;
+    }
+    if ((wtype == GGML_Q4_K || wtype == GGML_Q6_K) && e->d_tc_w && (K & 255) == 0) {
+        size_t nx = (size_t)B * (size_t)K;
+        int xblks = (int)((nx + 255) / 256);
+        k_f32_to_bf16<<<xblks, 256, 0, st>>>(X, e->d_tc_x, nx);
+        int max_rows = (int)((size_t)Q4_TC_W_ELEMS / (size_t)K);
+        if (max_rows < 1) max_rows = 1;
+        const int nb = K >> 8;
+        const int tpb = WARPS_PER_BLK * 32;
+        for (int m0 = 0; m0 < M; m0 += max_rows) {
+            int ms = M - m0;
+            if (ms > max_rows) ms = max_rows;
+            int dblks = (ms * nb + WARPS_PER_BLK - 1) / WARPS_PER_BLK;
+            if (wtype == GGML_Q4_K) {
+                k_dequant_q4k_to_bf16<<<dblks, tpb, 0, st>>>(
+                    (const block_q4_K *)W + (size_t)m0 * nb, e->d_tc_w, ms, K);
+            } else {
+                k_dequant_q6k_to_bf16<<<dblks, tpb, 0, st>>>(
+                    (const block_q6_K *)W + (size_t)m0 * nb, e->d_tc_w, ms, K);
+            }
+            cublasGemmEx(
+                e->cublas, CUBLAS_OP_T, CUBLAS_OP_N, ms, B, K,
+                &alpha, e->d_tc_w, CUDA_R_16BF, K, e->d_tc_x, CUDA_R_16BF, K,
+                &beta, Y + m0, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+        }
+        return;
+    }
+    launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+}
+
 static void run_forward_b_ex(
     Q4Engine *e, int B, int is_chunk, int chunk_slot, int logits_mode,
     const float *d_ext_emb, const uint8_t *d_use_ext, const int32_t *d_pos_thw
@@ -3011,8 +3266,8 @@ static void run_forward_b_ex(
         const Q4Layer *L = &e->L[il];
 
         if (L->is_ple) {
-            launch_gemm_b(L->ple_key,   L->ple_key_t,   e->d_ple_emb, e->d_ple_key, Q4_HC_DIM, Q4_E, B, 1.0f, st);
-            launch_gemm_b(L->ple_value, L->ple_value_t, e->d_ple_emb, e->d_ple_val, Q4_E,      Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->ple_key,   L->ple_key_t,   e->d_ple_emb, e->d_ple_key, Q4_HC_DIM, Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->ple_value, L->ple_value_t, e->d_ple_emb, e->d_ple_val, Q4_E,      Q4_E, B, 1.0f, st);
             k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_ple_key, L->ple_norm_key,   e->d_ple_key_n, Q4_E, Q4_HC, e->eps);
             k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc,  L->ple_norm_query, e->d_ple_qry_n, Q4_E, Q4_HC, e->eps);
             k_ple_gate_value_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_ple_key_n, e->d_ple_qry_n, e->d_ple_val, e->d_ple_gated, Q4_E);
@@ -3029,9 +3284,9 @@ static void run_forward_b_ex(
 
         /* HC Attn Mix */
         k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc, L->hc_attn_norm, e->d_xn, Q4_E, Q4_HC, e->eps);
-        launch_gemm_b(L->hc_attn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
+        launch_gemm_b_ctx(e, L->hc_attn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
         k_silu_compact_b<<<B, 256, 0, st>>>(e->d_lo_inj, e->d_cur_rot, Q4_HC_LR, Q4_HC_LR + Q4_HC);
-        launch_gemm_b(L->hc_attn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
+        launch_gemm_b_ctx(e, L->hc_attn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
         k_hc_pre_mix_b<<<dim3(Q4_E / 256, B), 256, 0, st>>>(e->d_xn, e->d_hc_gate, e->d_cur, Q4_E, Q4_HC);
 #ifndef AWZEAL_NO_DFLASH2
         if (e->dflash2) q4_df2_capture_layer_hook(e, il, B, st);
@@ -3039,9 +3294,9 @@ static void run_forward_b_ex(
 
         /* Token Mixer */
         if (L->is_recr) {
-            launch_gemm_b(L->attn_qkv_gate, L->attn_qkv_gate_t, e->d_cur, e->d_qkvz, 12288, Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->attn_qkv_gate, L->attn_qkv_gate_t, e->d_cur, e->d_qkvz, 12288, Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_SSM_QKV_GATE, e->d_cur, e->d_qkvz, 12288, Q4_E, B, NULL, st);
-            launch_gemm_b(L->ssm_beta_alpha, GGML_BF16, e->d_cur, e->d_ba, 64, Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->ssm_beta_alpha, GGML_BF16, e->d_cur, e->d_ba, 64, Q4_E, B, 1.0f, st);
             size_t conv_loff = (size_t)L->slot * 3 * Q4_GDN_CH;
             size_t ssm_loff  = (size_t)L->slot * Q4_GDN_HV * Q4_GDN_S * Q4_GDN_S;
             if (is_chunk) {
@@ -3059,14 +3314,14 @@ static void run_forward_b_ex(
                     e->d_gdn_ssm, gdn_ssm_slot_stride, ssm_loff, e->d_slots, e->d_wconv, e->d_ba, L->ssm_dt, L->ssm_a, e->d_o);
             }
             k_gdn_rmsnorm_gate_b<<<dim3(Q4_GDN_HV, B), Q4_GDN_S, 0, st>>>(e->d_o, L->ssm_norm, e->d_qkvz, e->eps);
-            launch_gemm_b(L->ssm_out, L->ssm_out_t, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->ssm_out, L->ssm_out_t, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_SSM_OUT, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, NULL, st);
         } else {
-            launch_gemm_b(L->attn_q, L->attn_q_t, e->d_cur, e->d_q_full, 8192, Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->attn_q, L->attn_q_t, e->d_cur, e->d_q_full, 8192, Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_Q, e->d_cur, e->d_q_full, 8192, Q4_E, B, NULL, st);
-            launch_gemm_b(L->attn_k, L->attn_k_t, e->d_cur, e->d_k_cur,  512,  Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->attn_k, L->attn_k_t, e->d_cur, e->d_k_cur,  512,  Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_K, e->d_cur, e->d_k_cur,  512,  Q4_E, B, NULL, st);
-            launch_gemm_b(L->attn_v, L->attn_v_t, e->d_cur, e->d_v_cur,  512,  Q4_E, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->attn_v, L->attn_v_t, e->d_cur, e->d_v_cur,  512,  Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_V, e->d_cur, e->d_v_cur,  512,  Q4_E, B, NULL, st);
 
             k_qsa_qk_norm_rope_kv_paged_b<<<dim3(Q4_QSA_HQ + Q4_QSA_HKV, B), Q4_QSA_HD, 0, st>>>(
@@ -3077,23 +3332,29 @@ static void run_forward_b_ex(
 
             /* Native QSA Sparse Indexer (always maintains pooled keys; scores & selects Top-512 when pos >= 2052!) */
             if (L->idx_k_proj && L->idx_q_proj) {
-                launch_gemm_b(L->idx_k_proj, GGML_BF16, e->d_cur, e->d_idx_k, Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
+                launch_gemm_b_ctx(e, L->idx_k_proj, GGML_BF16, e->d_cur, e->d_idx_k, Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
                 k_qsa_indexer_kpool<<<is_chunk ? 1 : B, Q4_QSA_IDX_D, 0, st>>>(
                     e->d_idx_k, e->d_qsa_k_raw_acc, L->idx_k_norm, e->d_pool_k,
                     e->d_page_table, e->max_lpages, L->slot, e->d_slots, e->d_positions,
                     d_pos_thw, e->d_qsa_pool_thw0, e->d_slot_rope_delta,
                     B, is_chunk, e->eps, e->rope_base);
-                launch_gemm_b(L->idx_q_proj, GGML_BF16, e->d_cur, e->d_idx_q, Q4_QSA_IDX_H * Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
+                launch_gemm_b_ctx(e, L->idx_q_proj, GGML_BF16, e->d_cur, e->d_idx_q, Q4_QSA_IDX_H * Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
                 k_qsa_indexer_q_norm_rope_b<<<dim3(Q4_QSA_IDX_H, B), Q4_QSA_IDX_D, 0, st>>>(
                     e->d_idx_q, L->idx_q_norm, e->d_slots, e->d_positions,
                     d_pos_thw, e->d_slot_rope_delta, e->eps, e->rope_base);
                 k_qsa_idx_zero_meta_b<<<dim3(4, B), 256, 0, st>>>(e->d_idx_max_u, e->d_idx_hist, e->d_idx_cnt);
-                k_qsa_idx_score_b<<<dim3(64, B), 256, 0, st>>>(
-                    e->d_idx_q, e->d_pool_k, e->d_page_table, e->max_lpages, L->slot,
-                    e->d_slots, e->d_positions, e->d_idx_scores, e->d_idx_max_u, e->max_pools);
+                if (is_chunk && B > 1) {
+                    k_qsa_idx_score_tiled_b<16><<<dim3(64, (B + 15) / 16), 256, 0, st>>>(
+                        e->d_idx_q, e->d_pool_k, e->d_page_table, e->max_lpages, L->slot,
+                        chunk_slot, e->d_positions, e->d_idx_scores, e->d_idx_max_u, e->max_pools, B);
+                } else {
+                    k_qsa_idx_score_b<<<dim3(64, B), 256, 0, st>>>(
+                        e->d_idx_q, e->d_pool_k, e->d_page_table, e->max_lpages, L->slot,
+                        e->d_slots, e->d_positions, e->d_idx_scores, e->d_idx_max_u, e->max_pools);
+                }
                 k_qsa_idx_hist_b<<<dim3(64, B), 256, 0, st>>>(
                     e->d_idx_scores, e->d_idx_max_u, e->d_positions, e->d_idx_hist, e->max_pools);
-                k_qsa_idx_find_thresh_b<<<B, 1, 0, st>>>(
+                k_qsa_idx_find_thresh_b<<<B, 32, 0, st>>>(
                     e->d_idx_hist, e->d_idx_max_u, e->d_positions, e->d_idx_tbin, e->d_idx_eqb);
 #ifdef AWZEAL_DET_TOPK
                 det_topk_gather512(e->d_idx_scores, e->d_idx_max_u, e->d_positions, e->d_idx_tbin,
@@ -3115,7 +3376,7 @@ static void run_forward_b_ex(
             cudaMemcpyAsync(e->d_kv_tap + (size_t)L->slot * 4096, e->d_o + (size_t)(B - 1) * 4096,
                             4096 * sizeof(float), cudaMemcpyDeviceToDevice, st);
 #endif
-            launch_gemm_b(L->attn_output, L->attn_output_t, e->d_o, e->d_blk_out, Q4_E, 4096, B, 1.0f, st);
+            launch_gemm_b_ctx(e, L->attn_output, L->attn_output_t, e->d_o, e->d_blk_out, Q4_E, 4096, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_OUTPUT, e->d_o, e->d_blk_out, Q4_E, 4096, B, NULL, st);
         }
 
@@ -3125,13 +3386,13 @@ static void run_forward_b_ex(
 
         /* HC FFN Mix */
         k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc, L->hc_ffn_norm, e->d_xn, Q4_E, Q4_HC, e->eps);
-        launch_gemm_b(L->hc_ffn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
+        launch_gemm_b_ctx(e, L->hc_ffn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
         k_silu_compact_b<<<B, 256, 0, st>>>(e->d_lo_inj, e->d_cur_rot, Q4_HC_LR, Q4_HC_LR + Q4_HC);
-        launch_gemm_b(L->hc_ffn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
+        launch_gemm_b_ctx(e, L->hc_ffn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
         k_hc_pre_mix_b<<<dim3(Q4_E / 256, B), 256, 0, st>>>(e->d_xn, e->d_hc_gate, e->d_cur, Q4_E, Q4_HC);
 
         /* MoE Router + Parallel Top-K (with optional EMNLP 2026 Eq. 4 rescale) + Shared Expert Gate */
-        launch_gemm_b(L->ffn_gate_inp, GGML_F32, e->d_cur, e->d_router, e->n_exp, Q4_E, B, 1.0f, st);
+        launch_gemm_b_ctx(e, L->ffn_gate_inp, GGML_F32, e->d_cur, e->d_router, e->n_exp, Q4_E, B, 1.0f, st);
         k_moe_router_select_and_shgate_b<<<B, 256, 0, st>>>(
             e->d_router, L->ffn_gate_inp_shexp, e->d_cur, e->d_topk_ids, e->d_topk_w, e->d_sh_gate,
             e->n_exp, e->moe_top_k, e->moe_eq4_rescale);
@@ -3330,8 +3591,13 @@ static void q4_destroy_v2_impl(Q4Engine *e) {
     Q4_CUFREE(e->d_rs_soft); Q4_CUFREE(e->d_rs_mass); Q4_CUFREE(e->d_rs_cnt);
 
     Q4_HFREE(e->h_ple_emb);  Q4_HFREE(e->h_toks);      Q4_HFREE(e->h_slots);  Q4_HFREE(e->h_positions);
+    Q4_HFREE(e->h_ple_emb2); Q4_HFREE(e->h_toks2);     Q4_HFREE(e->h_slots2); Q4_HFREE(e->h_positions2);
+    if (e->h2d_done[0]) { cudaEventDestroy(e->h2d_done[0]); e->h2d_done[0] = nullptr; }
+    if (e->h2d_done[1]) { cudaEventDestroy(e->h2d_done[1]); e->h2d_done[1] = nullptr; }
     Q4_HFREE(e->h_out_toks); Q4_HFREE(e->h_temps);     Q4_HFREE(e->h_top_ps); Q4_HFREE(e->h_seeds);
     Q4_HFREE(e->h_ext_emb);  Q4_HFREE(e->h_use_ext);   Q4_HFREE(e->h_pos_thw);
+    Q4_CUFREE(e->d_tc_w);    Q4_CUFREE(e->d_tc_x);
+    if (e->cublas) { cublasDestroy(e->cublas); e->cublas = nullptr; }
 
     Q4_CUFREE(e->d_res_hc);      Q4_CUFREE(e->d_xn);          Q4_CUFREE(e->d_lo_inj);     Q4_CUFREE(e->d_hc_gate);
     Q4_CUFREE(e->d_cur);         Q4_CUFREE(e->d_cur_rot);     Q4_CUFREE(e->d_qkvz);       Q4_CUFREE(e->d_ba);
@@ -3585,6 +3851,35 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
     Q4_HALLOC(e->h_toks,      B * sizeof(int32_t));
     Q4_HALLOC(e->h_slots,     B * sizeof(int32_t));
     Q4_HALLOC(e->h_positions, B * sizeof(int32_t));
+    Q4_HALLOC(e->h_ple_emb2,   B * Q4_E * sizeof(float));
+    Q4_HALLOC(e->h_toks2,      B * sizeof(int32_t));
+    Q4_HALLOC(e->h_slots2,     B * sizeof(int32_t));
+    Q4_HALLOC(e->h_positions2, B * sizeof(int32_t));
+    if (alloc_ok) {
+        cudaEventCreateWithFlags(&e->h2d_done[0], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&e->h2d_done[1], cudaEventDisableTiming);
+        const char *tcv = getenv("AWZEAL_TC_PREFILL");
+        e->tc_enabled = (tcv && tcv[0] == '0') ? 0 : 1;
+        if (e->tc_enabled) {
+            if (cublasCreate(&e->cublas) == CUBLAS_STATUS_SUCCESS) {
+                cublasSetStream(e->cublas, e->stream);
+                if (cudaMalloc(&e->d_tc_w, (size_t)Q4_TC_W_ELEMS * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                    cudaMalloc(&e->d_tc_x, B * Q4_HC_DIM * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (e->d_tc_w) { cudaFree(e->d_tc_w); e->d_tc_w = nullptr; }
+                    if (e->d_tc_x) { cudaFree(e->d_tc_x); e->d_tc_x = nullptr; }
+                    cublasDestroy(e->cublas); e->cublas = nullptr;
+                    e->tc_enabled = 0;
+                    fprintf(stderr, "[awzeal-qwen4-v2] Tensor-Core prefill scratch alloc skipped -> warp-GEMV fallback\n");
+                } else {
+                    fprintf(stderr, "[awzeal-qwen4-v2] Tensor-Core prefill GEMM: cuBLAS BF16-TC enabled (33 MiB scratch, B>=16)\n");
+                }
+            } else {
+                e->cublas = nullptr;
+                e->tc_enabled = 0;
+            }
+        }
+    }
     Q4_HALLOC(e->h_out_toks,  B * sizeof(int32_t));
     Q4_HALLOC(e->h_temps,     B * sizeof(float));
     Q4_HALLOC(e->h_top_ps,    B * sizeof(float));
@@ -4079,25 +4374,37 @@ int32_t q4_prefill_chunk(
 #endif
 
     int done = 0;
+    int iter = 0;
     while (done < n_toks) {
-        /* pinned staging buffers are reused per 16-token sub-chunk: wait until the previous sub-chunk's async H2D
-         * copies have consumed them (race fix, see #275) */
-        if (done > 0) cudaStreamSynchronize(e->stream);
+        /* Double-buffered ping-pong staging: overlap CPU gather_ple_batch for sub-chunk `iter`
+         * with GPU run_forward_b of sub-chunk `iter-1`, only waiting for `iter-2`'s tiny H2D copy! */
+        const int buf = iter & 1;
+        if (iter >= 2 && e->h2d_done[buf]) {
+            cudaEventSynchronize(e->h2d_done[buf]);
+        }
         int B = n_toks - done;
         if (B > Q4_MAX_B) B = Q4_MAX_B;
         int is_tail = (done + B == n_toks) ? 1 : 0;
         int logits_mode = (is_tail && compute_last_logits) ? 2 : 0;
 
-        gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, e->h_ple_emb);
+        float   *hp_ple = buf ? e->h_ple_emb2   : e->h_ple_emb;
+        int32_t *hp_tok = buf ? e->h_toks2      : e->h_toks;
+        int32_t *hp_sl  = buf ? e->h_slots2     : e->h_slots;
+        int32_t *hp_pos = buf ? e->h_positions2 : e->h_positions;
+
+        gather_ple_batch(ple_table_mmap, e->ple_type, ple_rows_flat + (size_t)done * Q4_PLE_HEADS, B, hp_ple);
         for (int b = 0; b < B; b++) {
-            e->h_toks[b]      = tok_ids[done + b];
-            e->h_slots[b]     = slot;
-            e->h_positions[b] = start_pos + done + b;
+            hp_tok[b] = tok_ids[done + b];
+            hp_sl[b]  = slot;
+            hp_pos[b] = start_pos + done + b;
         }
-        cudaMemcpyAsync(e->d_ple_emb,   e->h_ple_emb,   (size_t)B * Q4_E * sizeof(float), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_toks,      e->h_toks,      (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_slots,     e->h_slots,     (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_positions, e->h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_ple_emb,   hp_ple, (size_t)B * Q4_E * sizeof(float), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_toks,      hp_tok, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_slots,     hp_sl,  (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_positions, hp_pos, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        if (e->h2d_done[buf]) {
+            cudaEventRecord(e->h2d_done[buf], e->stream);
+        }
 
         run_forward_b(e, B, 1, slot, logits_mode);
 #ifndef AWZEAL_NO_MTP
@@ -4107,6 +4414,7 @@ int32_t q4_prefill_chunk(
         if (e->dflash2) q4_df2_on_prefill_subchunk(e, slot, start_pos + done, B);
 #endif
         done += B;
+        iter++;
     }
 
     int32_t next_tok = -1;

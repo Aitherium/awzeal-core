@@ -113,6 +113,7 @@ struct DFlash2Ctx {
     int is_causal;
     int quant_mode;     /* 0 = exact BF16, 1 = aligned Q8_0, 2 = aligned Q4_0 */
     int ready;
+    int capture_enabled; /* 1 when speculative decoding is active (AWZEAL_DFLASH2_CAPTURE=1 or q4_df2_propose/set_capture) */
     int n_loaded;
     size_t weight_bytes;
 
@@ -1230,7 +1231,7 @@ static inline void df2_launch_linear(
 
 static inline void q4_df2_capture_layer_hook(Q4Engine *e, int il, int B, cudaStream_t st) {
     DFlash2Ctx *df = (DFlash2Ctx *)e->dflash2;
-    if (!df || !df->ready) return;
+    if (!df || !df->ready || !df->capture_enabled) return;
     #pragma unroll
     for (int c = 0; c < DF2_NCAP; c++) {
         if (e->df2_cap_layers[c] == il) {
@@ -1270,13 +1271,13 @@ static void q4_df2_commit_rows(Q4Engine *e, DFlash2Ctx *df, int slot, int start_
 
 static void q4_df2_on_prefill_subchunk(Q4Engine *e, int slot, int start_pos, int n_rows) {
     DFlash2Ctx *df = (DFlash2Ctx *)e->dflash2;
-    if (!df || !df->ready) return;
+    if (!df || !df->ready || !df->capture_enabled) return;
     q4_df2_commit_rows(e, df, slot, start_pos, e->d_df2_cap, n_rows);
 }
 
 static void q4_df2_on_batch_decode(Q4Engine *e, int B, const int32_t *slots, const int32_t *positions) {
     DFlash2Ctx *df = (DFlash2Ctx *)e->dflash2;
-    if (!df || !df->ready) return;
+    if (!df || !df->ready || !df->capture_enabled) return;
     for (int b = 0; b < B; b++) {
         if (slots[b] >= 0 && slots[b] < e->n_slots) {
             q4_df2_commit_rows(e, df, slots[b], positions[b], e->d_df2_cap + (size_t)b * DF2_FC_IN, 1);
@@ -1287,6 +1288,7 @@ static void q4_df2_on_batch_decode(Q4Engine *e, int B, const int32_t *slots, con
 static void q4_df2_on_spec_step(Q4Engine *e, int slot, int start_pos, int n_emit) {
     DFlash2Ctx *df = (DFlash2Ctx *)e->dflash2;
     if (!df || !df->ready) return;
+    df->capture_enabled = 1;
     q4_df2_commit_rows(e, df, slot, start_pos, e->d_df2_cap, n_emit);
 }
 
@@ -1673,14 +1675,42 @@ int q4_df2_finalize(void *handle) {
     }
 
     df->ready = 1;
-    /* If bucketed decode graphs were captured before DFlash2 attached, invalidate them so plain B=1..16
-     * steps capture k_df2_scatter_cap rather than running stale pre-DFlash2 graphs. */
-    q4_invalidate_all_graphs(e);
-    fprintf(stderr, "[awzeal-dflash2] ready tensors=%d resident=%.2f MiB quant_mode=%d cap_layers=[%d,%d,%d,%d,%d]\n",
-            df->n_loaded, (double)df->weight_bytes / 1048576.0, df->quant_mode,
+    {
+        const char *cv = getenv("AWZEAL_DFLASH2_CAPTURE");
+        const char *sv = getenv("AWZEAL_SPECULATIVE");
+        if (cv && cv[0]) {
+            df->capture_enabled = (atoi(cv) != 0) ? 1 : 0;
+        } else if (sv && sv[0]) {
+            df->capture_enabled = (atoi(sv) != 0) ? 1 : 0;
+        } else {
+            df->capture_enabled = 0; /* zero prefill/decode overhead when speculative decoding is OFF */
+        }
+    }
+    /* If bucketed decode graphs were captured before DFlash2 attached, invalidate cached graph
+     * handles while PRESERVING e->graphs_enabled so decode B=1..8 lazily recaptures CUDA Graphs! */
+    {
+        int was_graphs = e->graphs_enabled;
+        q4_invalidate_all_graphs(e);
+        e->graphs_enabled = was_graphs;
+    }
+    fprintf(stderr, "[awzeal-dflash2] ready tensors=%d resident=%.2f MiB quant_mode=%d capture=%d cap_layers=[%d,%d,%d,%d,%d]\n",
+            df->n_loaded, (double)df->weight_bytes / 1048576.0, df->quant_mode, df->capture_enabled,
             e->df2_cap_layers[0], e->df2_cap_layers[1], e->df2_cap_layers[2],
             e->df2_cap_layers[3], e->df2_cap_layers[4]);
     return 0;
+}
+
+extern "C" void q4_df2_set_capture(void *handle, int enabled) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e || !e->dflash2) return;
+    DFlash2Ctx *df = (DFlash2Ctx *)e->dflash2;
+    int v = enabled ? 1 : 0;
+    if (df->capture_enabled != v) {
+        df->capture_enabled = v;
+        int was_graphs = e->graphs_enabled;
+        q4_invalidate_all_graphs(e);
+        e->graphs_enabled = was_graphs;
+    }
 }
 
 int q4_df2_is_ready(void *handle) {
