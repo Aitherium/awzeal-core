@@ -142,11 +142,19 @@ pub trait PromptTokenizer: Send + Sync {
 pub struct LoraAdapterEntry {
     pub id: usize,
     pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub dynamic: bool,
     pub architecture: String,
     pub alpha: f32,
     pub rank: usize,
     pub n_tensors: usize,
     pub scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +255,30 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
     fn set_slot_rope_delta(&mut self, _slot: usize, _rope_delta: i32) {}
 
     fn apply_slot_lora(&mut self, _slot: usize, _scales: &[(usize, f32)]) {}
+
+    /// Maximum hardware LoRA adapter slots supported by this backend.
+    fn lora_max_adapters(&self) -> usize {
+        0
+    }
+
+    /// True if LoRA scales are applied engine-globally (e.g. Bonsai/Qwen3.5) rather than per-KV-slot (Qwen4).
+    fn lora_is_global_scale(&self) -> bool {
+        false
+    }
+
+    /// Upload a parsed GGUF LoRA adapter into hardware slot `hw_slot` on the GPU scheduler thread.
+    fn load_lora_hw_slot(
+        &mut self,
+        _hw_slot: usize,
+        _adapter: zeal_ffi::lora::LoraAdapterGguf,
+    ) -> Result<zeal_ffi::lora::LoraAdapterInfo, String> {
+        Err("dynamic LoRA hot-loading not supported on this backend".into())
+    }
+
+    /// Unload a LoRA adapter from hardware slot `hw_slot`, freeing VRAM/CPU backing tensors.
+    fn unload_lora_hw_slot(&mut self, _hw_slot: usize) -> Result<(), String> {
+        Err("dynamic LoRA unloading not supported on this backend".into())
+    }
 
     fn set_moe_routing(&mut self, _routing: MoeRoutingConfig) -> Result<(), String> {
         Ok(())
@@ -647,6 +679,7 @@ struct MockSlotState {
     script: Vec<i32>,
     cursor: usize,
     pages_used: usize,
+    lora_scales: Vec<(usize, f32)>,
 }
 
 pub struct MockBackend {
@@ -664,6 +697,8 @@ pub struct MockBackend {
     spec_ready: bool,
     active_moe_routing: MoeRoutingConfig,
     moe_routing_log: Option<Arc<Mutex<Vec<(&'static str, Vec<usize>, MoeRoutingConfig)>>>>,
+    max_lora_adapters: usize,
+    loaded_loras: HashMap<usize, zeal_ffi::lora::LoraAdapterGguf>,
 }
 
 impl MockBackend {
@@ -753,7 +788,72 @@ impl MockBackend {
             spec_ready: false,
             active_moe_routing: MoeRoutingConfig::default(),
             moe_routing_log: None,
+            max_lora_adapters: 64,
+            loaded_loras: HashMap::new(),
         }
+    }
+
+    pub fn with_max_lora_adapters(mut self, max_adapters: usize) -> Self {
+        self.max_lora_adapters = max_adapters;
+        self
+    }
+
+    /// Compute deterministic low-rank LoRA logit delta `sum_i scale_i * (alpha_i / rank_i) * B_i * (A_i * x)`
+    /// across all active loaded GGUF LoRA adapters on a slot.
+    pub fn compute_lora_logit_delta(
+        &self,
+        prompt_bytes: &[u8],
+        lora_scales: &[(usize, f32)],
+    ) -> [f32; 16] {
+        let mut delta = [0.0f32; 16];
+        for &(hw_slot, scale) in lora_scales {
+            if scale.abs() <= 1e-8 {
+                continue;
+            }
+            let Some(ad) = self.loaded_loras.get(&hw_slot) else {
+                continue;
+            };
+            let base_scale = if ad.rank > 0 {
+                scale * (ad.alpha / (ad.rank as f32))
+            } else {
+                0.0
+            };
+            if base_scale.abs() <= 1e-8 {
+                continue;
+            }
+            for pair in &ad.pairs {
+                let in_dim = pair.in_dim.max(0) as usize;
+                let out_dim = pair.out_dim.max(0) as usize;
+                let rank = pair.rank.max(0) as usize;
+                if in_dim == 0 || out_dim == 0 || rank == 0 {
+                    continue;
+                }
+                let mut h = vec![0.0f32; rank];
+                for r in 0..rank {
+                    let row = &pair.lora_a[r * in_dim..(r + 1) * in_dim];
+                    let mut acc = 0.0f32;
+                    for (k, &a_val) in row.iter().enumerate() {
+                        let b = if prompt_bytes.is_empty() {
+                            1.0f32
+                        } else {
+                            let byte = prompt_bytes[k % prompt_bytes.len()] as f32;
+                            (byte - 64.0) / 64.0 + 0.25
+                        };
+                        acc += a_val * b;
+                    }
+                    h[r] = acc;
+                }
+                for o in 0..out_dim {
+                    let b_row = &pair.lora_b[o * rank..(o + 1) * rank];
+                    let mut y = 0.0f32;
+                    for r in 0..rank {
+                        y += b_row[r] * h[r];
+                    }
+                    delta[o % delta.len()] += base_scale * y;
+                }
+            }
+        }
+        delta
     }
 
     pub fn with_lora_adapters(mut self, adapters: Vec<LoraAdapterEntry>) -> Self {
@@ -973,7 +1073,53 @@ impl InferenceBackend for MockBackend {
             st.script.clear();
             st.cursor = 0;
             st.pages_used = 0;
+            st.lora_scales.clear();
         }
+    }
+
+    fn apply_slot_lora(&mut self, slot: usize, scales: &[(usize, f32)]) {
+        if let Some(st) = self.slots.get_mut(slot) {
+            st.lora_scales = scales
+                .iter()
+                .copied()
+                .filter(|(_, s)| s.abs() > 1e-8)
+                .collect();
+        }
+    }
+
+    fn lora_max_adapters(&self) -> usize {
+        self.max_lora_adapters
+    }
+
+    fn load_lora_hw_slot(
+        &mut self,
+        hw_slot: usize,
+        adapter: zeal_ffi::lora::LoraAdapterGguf,
+    ) -> Result<zeal_ffi::lora::LoraAdapterInfo, String> {
+        if hw_slot >= self.max_lora_adapters {
+            return Err(format!(
+                "mock LoRA hw_slot {hw_slot} exceeds max {}",
+                self.max_lora_adapters
+            ));
+        }
+        let info = zeal_ffi::lora::LoraAdapterInfo {
+            id: hw_slot,
+            path: adapter.path.clone(),
+            architecture: adapter.architecture.clone(),
+            alpha: adapter.alpha,
+            rank: adapter.rank,
+            n_tensors: adapter.pairs.len(),
+        };
+        self.loaded_loras.insert(hw_slot, adapter);
+        Ok(info)
+    }
+
+    fn unload_lora_hw_slot(&mut self, hw_slot: usize) -> Result<(), String> {
+        self.loaded_loras.remove(&hw_slot);
+        for st in &mut self.slots {
+            st.lora_scales.retain(|(id, _)| *id != hw_slot);
+        }
+        Ok(())
     }
 
     fn set_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {
@@ -1007,7 +1153,28 @@ impl InferenceBackend for MockBackend {
         }
         st.pages_used = (start_pos + tokens.len()).div_ceil(64);
         if is_last {
-            st.script = Self::build_script_for_prompt(&st.prompt_bytes);
+            let prompt_clone = st.prompt_bytes.clone();
+            let lora_scales = st.lora_scales.clone();
+            let lora_delta = self.compute_lora_logit_delta(&prompt_clone, &lora_scales);
+            let max_delta = lora_delta
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max);
+            let st = self
+                .slots
+                .get_mut(slot)
+                .ok_or_else(|| format!("invalid mock slot {slot}"))?;
+            st.script = if max_delta > 1e-6 {
+                let sum_signed: f32 = lora_delta.iter().sum();
+                let perturbed = format!(
+                    "[lora-active max_delta={max_delta:.4} sum={sum_signed:.4}] Adapted output from awzeal-d."
+                );
+                let mut ids: Vec<i32> = perturbed.as_bytes().iter().map(|&b| b as i32).collect();
+                ids.push(MOCK_EOS_ID);
+                ids
+            } else {
+                Self::build_script_for_prompt(&st.prompt_bytes)
+            };
             st.cursor = 0;
             Ok(Self::next_script_token(st))
         } else {

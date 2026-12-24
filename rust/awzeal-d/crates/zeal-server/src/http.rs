@@ -12,6 +12,7 @@ use crate::ephemeral_recall::{
     EphemeralRecallSummary, SurprisalSpan, build_prompt_with_ephemeral_recall,
     extract_surprisal_spans, parse_recall_context,
 };
+use crate::lora_manager::{LoraLoadRequest, check_admin_auth};
 use crate::nvml::NvmlReader;
 use crate::stillness::StillnessRuntime;
 use crate::worldmodel::WorldModelRuntime;
@@ -124,7 +125,11 @@ pub async fn handle_request(
         (Method::GET, "/props") => handle_props(&state),
         (Method::GET, "/slots") => handle_slots(&state),
         (Method::GET, "/lora-adapters") => handle_get_lora_adapters(&state),
-        (Method::POST, "/lora-adapters") => handle_post_lora_adapters(req, state).await,
+        (Method::POST, "/lora-adapters") => handle_post_lora_adapters(req, &headers, state).await,
+        (Method::POST, "/v1/loras/load") => handle_post_v1_lora_load(req, &headers, state).await,
+        (Method::DELETE, p) if p.starts_with("/v1/loras/") => {
+            handle_delete_v1_lora(p, &headers, state).await
+        }
         (Method::GET, "/v1/usage" | "/usage") => handle_usage(&state, query.as_deref()),
         (Method::GET, "/v1/scheduler/status" | "/scheduler") => handle_scheduler_status(&state),
         (Method::GET, "/v1/compute/status") => handle_compute_status(&state),
@@ -313,8 +318,13 @@ fn handle_get_lora_adapters(state: &AppState) -> Response<RespBody> {
 
 async fn handle_post_lora_adapters(
     req: Request<Incoming>,
+    headers: &HeaderMap,
     state: Arc<AppState>,
 ) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
     let raw = match req.collect().await {
         Ok(c) => c.to_bytes(),
         Err(e) => {
@@ -360,6 +370,71 @@ async fn handle_post_lora_adapters(
     match state.scheduler.set_default_lora_scales(&updates) {
         Ok(updated) => json_response(StatusCode::OK, &json!(updated)),
         Err(msg) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg })),
+    }
+}
+
+async fn handle_post_v1_lora_load(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: LoraLoadRequest = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+            );
+        }
+    };
+
+    match state.scheduler.hotload_lora(parsed).await {
+        Ok(resp) => json_response(StatusCode::OK, &json!(resp)),
+        Err((status, msg)) => json_response(status, &json!({ "ok": false, "error": msg })),
+    }
+}
+
+async fn handle_delete_v1_lora(
+    path: &str,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+
+    let id_str = path.trim_start_matches("/v1/loras/").trim_end_matches('/');
+    if id_str.is_empty() || id_str.contains('/') {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": format!("Invalid LoRA adapter id path: {path}") }),
+        );
+    }
+    let Ok(id) = id_str.parse::<usize>() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": format!("Invalid integer LoRA adapter id: '{id_str}'") }),
+        );
+    };
+
+    match state.scheduler.unload_lora(id).await {
+        Ok(resp) => json_response(StatusCode::OK, &json!(resp)),
+        Err((status, msg)) => json_response(status, &json!({ "ok": false, "error": msg })),
     }
 }
 

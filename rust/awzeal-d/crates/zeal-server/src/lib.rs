@@ -8,6 +8,7 @@ pub mod ephemeral_recall;
 pub mod flux;
 pub mod http;
 pub mod loop_steer;
+pub mod lora_manager;
 pub mod nvml;
 pub mod prefix_kv;
 pub mod priority;

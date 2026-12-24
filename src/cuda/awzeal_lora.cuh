@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define Q4_LORA_MAX_ADAPTERS 16
+#define Q4_LORA_MAX_ADAPTERS 32
 #define Q4_LORA_MAX_SLOTS    33   /* n_slots <= 32 + 1 dummy slot */
 #define Q4_LORA_MAX_RANK     128
 

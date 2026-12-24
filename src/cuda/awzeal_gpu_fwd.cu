@@ -1799,6 +1799,12 @@ extern "C" int awzeal_cuda_lora_register(int adapter_id, float alpha, int rank) 
     gm->lora[adapter_id].alpha = alpha;
     gm->lora[adapter_id].rank = rank;
     gm->lora[adapter_id].scale = 0.0f;
+    int any = 0;
+    for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
+        if (gm->lora[i].registered && gm->lora[i].scale != 0.0f) any = 1;
+    }
+    gm->lora_any_active = any;
+    gpu_invalidate_decode_graphs(gm);
     return 0;
 }
 
@@ -1884,6 +1890,31 @@ extern "C" int awzeal_cuda_lora_set_scale(int adapter_id, float scale) {
     if (gm->lora[adapter_id].scale == scale) return 0;
     cudaStreamSynchronize(gm->stream);
     gm->lora[adapter_id].scale = scale;
+    int any = 0;
+    for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
+        if (gm->lora[i].registered && gm->lora[i].scale != 0.0f) any = 1;
+    }
+    gm->lora_any_active = any;
+    gpu_invalidate_decode_graphs(gm);
+    return 0;
+}
+
+extern "C" int awzeal_cuda_lora_max_adapters(void) {
+    return BZ_LORA_MAX_ADAPTERS;
+}
+
+extern "C" int awzeal_cuda_lora_unregister(int adapter_id) {
+    if (!g_gpu_model || !g_gpu_model->ready) return -1;
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS) return -2;
+    GpuModelCtx *gm = g_gpu_model;
+    cudaStreamSynchronize(gm->stream);
+    for (int l = 0; l < 64; l++) {
+        for (int tg = 0; tg < BZ_LORA_N_TARGETS; tg++) {
+            if (gm->lora[adapter_id].mat[l][tg].d_a) cudaFree(gm->lora[adapter_id].mat[l][tg].d_a);
+            if (gm->lora[adapter_id].mat[l][tg].d_b) cudaFree(gm->lora[adapter_id].mat[l][tg].d_b);
+        }
+    }
+    memset(&gm->lora[adapter_id], 0, sizeof(gm->lora[adapter_id]));
     int any = 0;
     for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
         if (gm->lora[i].registered && gm->lora[i].scale != 0.0f) any = 1;

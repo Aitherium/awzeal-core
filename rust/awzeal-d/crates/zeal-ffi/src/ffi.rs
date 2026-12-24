@@ -539,6 +539,8 @@ pub type FnBzLoraSetTensor = unsafe extern "C" fn(
     rank: c_int,
 ) -> c_int;
 pub type FnBzLoraSetScale = unsafe extern "C" fn(adapter_id: c_int, scale: c_float) -> c_int;
+pub type FnBzLoraUnregister = unsafe extern "C" fn(adapter_id: c_int) -> c_int;
+pub type FnBzLoraMaxAdapters = unsafe extern "C" fn() -> c_int;
 pub type FnBzLoraClearAll = unsafe extern "C" fn();
 
 pub type FnAwzealCudaInit =
@@ -678,6 +680,8 @@ pub type FnQ4LoraSetSlotScale = unsafe extern "C" fn(
 ) -> c_int;
 pub type FnQ4LoraClearSlot = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
 pub type FnQ4LoraSlotHasActive = unsafe extern "C" fn(handle: *mut c_void, slot: c_int) -> c_int;
+pub type FnQ4LoraUnregister = unsafe extern "C" fn(handle: *mut c_void, adapter_id: c_int) -> c_int;
+pub type FnQ4LoraMaxAdapters = unsafe extern "C" fn() -> c_int;
 
 // DeepSeek-V4 / V4.1 (`dsv4_*`)
 pub type FnDsv4Configure = unsafe extern "C" fn(
@@ -1253,6 +1257,8 @@ pub struct AwzealLib {
     pub q4_lora_clear_slot: Option<FnQ4LoraClearSlot>,
     pub q4_lora_slot_has_active: Option<FnQ4LoraSlotHasActive>,
     pub q4_lora_graph_ready: Option<FnQ4PkvEnabled>,
+    pub q4_lora_unregister: Option<FnQ4LoraUnregister>,
+    pub q4_lora_max_adapters: Option<FnQ4LoraMaxAdapters>,
 
     // DeepSeek-V4 / V4.1 (`dsv4_*`)
     pub dsv4_configure: Option<FnDsv4Configure>,
@@ -1466,6 +1472,8 @@ impl AwzealLib {
                 q4_lora_clear_slot: load_opt(&lib, b"q4_lora_clear_slot\0"),
                 q4_lora_slot_has_active: load_opt(&lib, b"q4_lora_slot_has_active\0"),
                 q4_lora_graph_ready: load_opt(&lib, b"q4_lora_graph_ready\0"),
+                q4_lora_unregister: load_opt(&lib, b"q4_lora_unregister\0"),
+                q4_lora_max_adapters: load_opt(&lib, b"q4_lora_max_adapters\0"),
 
                 dsv4_configure: load_opt(&lib, b"dsv4_configure\0"),
                 dsv4_set_layer_arrays: load_opt(&lib, b"dsv4_set_layer_arrays\0"),
@@ -1710,6 +1718,8 @@ pub struct BonsaiLib {
     pub bz_lora_register: Option<FnBzLoraRegister>,
     pub bz_lora_set_tensor: Option<FnBzLoraSetTensor>,
     pub bz_lora_set_scale: Option<FnBzLoraSetScale>,
+    pub bz_lora_unregister: Option<FnBzLoraUnregister>,
+    pub bz_lora_max_adapters: Option<FnBzLoraMaxAdapters>,
     pub bz_lora_clear_all: Option<FnBzLoraClearAll>,
     _lib: Library,
 }
@@ -1748,6 +1758,8 @@ impl BonsaiLib {
                 bz_lora_register: load_opt(&lib, b"bz_lora_register\0"),
                 bz_lora_set_tensor: load_opt(&lib, b"bz_lora_set_tensor\0"),
                 bz_lora_set_scale: load_opt(&lib, b"bz_lora_set_scale\0"),
+                bz_lora_unregister: load_opt(&lib, b"bz_lora_unregister\0"),
+                bz_lora_max_adapters: load_opt(&lib, b"bz_lora_max_adapters\0"),
                 bz_lora_clear_all: load_opt(&lib, b"bz_lora_clear_all\0"),
                 _lib: lib,
             }))
@@ -1777,6 +1789,8 @@ pub struct BonsaiGpuLib {
     pub awzeal_cuda_lora_register: Option<FnBzLoraRegister>,
     pub awzeal_cuda_lora_set_tensor: Option<FnBzLoraSetTensor>,
     pub awzeal_cuda_lora_set_scale: Option<FnBzLoraSetScale>,
+    pub awzeal_cuda_lora_unregister: Option<FnBzLoraUnregister>,
+    pub awzeal_cuda_lora_max_adapters: Option<FnBzLoraMaxAdapters>,
     pub awzeal_cuda_lora_clear: Option<FnBzLoraClearAll>,
     pub bz_whisper_load_encoder: Option<FnBzWhisperLoadEncoder>,
     pub bz_audioproj_load: Option<FnBzAudioprojLoad>,
@@ -1824,6 +1838,8 @@ impl BonsaiGpuLib {
                 awzeal_cuda_lora_register: load_opt(&lib, b"awzeal_cuda_lora_register\0"),
                 awzeal_cuda_lora_set_tensor: load_opt(&lib, b"awzeal_cuda_lora_set_tensor\0"),
                 awzeal_cuda_lora_set_scale: load_opt(&lib, b"awzeal_cuda_lora_set_scale\0"),
+                awzeal_cuda_lora_unregister: load_opt(&lib, b"awzeal_cuda_lora_unregister\0"),
+                awzeal_cuda_lora_max_adapters: load_opt(&lib, b"awzeal_cuda_lora_max_adapters\0"),
                 awzeal_cuda_lora_clear: load_opt(&lib, b"awzeal_cuda_lora_clear\0"),
                 bz_whisper_load_encoder: load_opt(&lib, b"bz_whisper_load_encoder\0"),
                 bz_audioproj_load: load_opt(&lib, b"bz_audioproj_load\0"),
