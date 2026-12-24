@@ -697,10 +697,20 @@ impl ContinuousBatchScheduler {
             )
         })??;
 
-        // Step 2: Fast-path idempotency check (canonical path / SHA-256 already loaded).
+        let tenant_id = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Step 2: Fast-path idempotency check (canonical path / SHA-256 within same tenant scope).
         {
             let mut reg = self.lora_registry.write();
-            if let Some(existing) = reg.find_idempotent(&canon_path, &sha256).cloned() {
+            if let Some(existing) = reg
+                .find_idempotent(&canon_path, &sha256, tenant_id.as_deref())
+                .cloned()
+            {
                 reg.touch(existing.id);
                 let api_entry = existing.to_api_entry();
                 let load_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -750,12 +760,6 @@ impl ContinuousBatchScheduler {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| default_adapter_name(&canon_path));
-        let tenant_id = req
-            .tenant_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
 
         // Step 4: Dispatch GPU/CPU upload + LRU management cleanly onto the dedicated scheduler thread.
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1135,7 +1139,10 @@ impl<B: InferenceBackend> SchedRunner<B> {
         // Re-check idempotency on GPU thread (prevents duplicate loads under concurrent HTTP races).
         {
             let mut reg = self.lora_registry.write();
-            if let Some(existing) = reg.find_idempotent(&canonical_path, &sha256).cloned() {
+            if let Some(existing) = reg
+                .find_idempotent(&canonical_path, &sha256, tenant_id.as_deref())
+                .cloned()
+            {
                 reg.touch(existing.id);
                 let api_entry = existing.to_api_entry();
                 let load_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;

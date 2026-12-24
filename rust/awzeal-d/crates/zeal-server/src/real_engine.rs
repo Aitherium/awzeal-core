@@ -354,7 +354,7 @@ impl RealQwen4Backend {
                         alpha: a.alpha,
                         rank: a.rank as usize,
                         n_tensors: a.n_tensors,
-                        scale: 1.0,
+                        scale: if engine.is_bonsai() { 1.0 } else { 0.0 },
                         sha256,
                     }
                 })

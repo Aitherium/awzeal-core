@@ -527,14 +527,27 @@ impl LoraRegistry {
         }
     }
 
-    /// Find an existing loaded adapter matching either the exact `(canonical_path, sha256)`
-    /// or the exact file `sha256` (or exact `canonical_path` when boot-time pinned has no sha256).
+    /// Find an existing loaded adapter matching the canonical path / SHA-256 within the same tenant scope.
+    /// Never aliases dynamic slots across two distinct tenants (`Some(t1) != Some(t2)`).
     pub fn find_idempotent(
         &self,
         canonical_path: &Path,
         sha256: &str,
+        tenant_id: Option<&str>,
     ) -> Option<&LoraSlotRecord> {
         self.slots.values().find(|rec| {
+            // Tenant-isolation guard: never return tenant A's dynamic slot ID to tenant B.
+            if rec.dynamic {
+                match (rec.tenant_id.as_deref(), tenant_id) {
+                    (Some(a), Some(b)) if a != b => return false,
+                    (None, Some(_)) => return false,
+                    (Some(_), None) => {
+                        // Allow unscoped idempotent lookup only if exact canonical path + sha256 match
+                        // or exact same sha256 from a local copy without cross-tenant claim.
+                    }
+                    _ => {}
+                }
+            }
             if let Some(ref s) = rec.sha256 {
                 if s == sha256 {
                     return true;
@@ -813,5 +826,16 @@ mod tests {
         // Mark both id1 & id2 as in-use -> no victim available (pinned id 0 protected)
         in_use.insert(id1);
         assert!(reg.pick_lru_eviction_victim(&in_use).is_none());
+
+        // Cross-tenant idempotency isolation: same SHA-256 for different tenant MUST NOT alias!
+        assert_eq!(
+            reg.find_idempotent(Path::new("/models/d1.gguf"), "111", Some("t1"))
+                .map(|r| r.id),
+            Some(id1)
+        );
+        assert!(
+            reg.find_idempotent(Path::new("/models/d1.gguf"), "111", Some("t_other"))
+                .is_none()
+        );
     }
 }
