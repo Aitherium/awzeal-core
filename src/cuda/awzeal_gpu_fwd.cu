@@ -2222,8 +2222,10 @@ static int gpu_forward_full(
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, T, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_QKV, gm->d_xn, E, CH, T, gm->d_big);
             if (L->wgate_f != L->wqkv_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wgate_f);
             gpu_matmul(gm, L->wgate, L->wgate_t, VD, E, T, gm->d_z);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_GATE, gm->d_xn, E, VD, T, gm->d_z);
             dim3 g_ab(HV, T, 1u);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->alpha, gm->d_xn, gm->d_al, E, HV);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->beta,  gm->d_xn, gm->d_be, E, HV);
@@ -2243,6 +2245,7 @@ static int gpu_forward_full(
             }
             gpu_prep_q8(gm, gm->d_o, VD, T, L->wout_f);
             gpu_matmul(gm, L->wout, L->wout_t, E, VD, T, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_SSM_OUT, gm->d_o, VD, E, T, gm->d_att);
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, T, gm->d_big);
@@ -2428,8 +2431,10 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, 1u, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_QKV, gm->d_xn, E, CH, 1u, gm->d_big);
             if (L->wgate_f != L->wqkv_f) gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wgate_f);
             gpu_matmul(gm, L->wgate, L->wgate_t, VD, E, 1u, gm->d_z);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_GATE, gm->d_xn, E, VD, 1u, gm->d_z);
             dim3 g_ab(HV, 1u, 1u);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->alpha, gm->d_xn, gm->d_al, E, HV);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->beta,  gm->d_xn, gm->d_be, E, HV);
@@ -2443,6 +2448,7 @@ static int32_t gpu_forward_argmax(void *vctx, const float *x_in, int64_t T64, in
             );
             gpu_prep_q8(gm, gm->d_o, VD, 1u, L->wout_f);
             gpu_matmul(gm, L->wout, L->wout_t, E, VD, 1u, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_SSM_OUT, gm->d_o, VD, E, 1u, gm->d_att);
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, 1u, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, 1u, gm->d_big);
@@ -2911,3 +2917,96 @@ extern "C" int awzeal_cuda_rec_restore(void) {
 #include "awzeal_batch.cu"
 #include "awzeal_mmproj.cu"
 #include "awzeal_worldmodel.cu"
+
+/* ── bz_mmproj_* & bz_audioproj_* C ABI (bonsai.h) ── */
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
+extern "C" int bz_mmproj_load(const char *gguf_path) {
+    return awzeal_mmproj_load(gguf_path);
+}
+extern "C" void bz_mmproj_free(void) {
+    awzeal_mmproj_free();
+}
+extern "C" int bz_mmproj_ready(void) {
+    return (g_mmproj && g_mmproj->ready) ? 1 : 0;
+}
+extern "C" int bz_mmproj_is_pixtral(void) {
+    return awzeal_mmproj_is_pixtral();
+}
+extern "C" size_t bz_mmproj_vram_bytes(void) {
+    return (g_mmproj && g_mmproj->ready) ? g_mmproj->vram_weights_bytes : 0;
+}
+extern "C" int bz_mmproj_dims(int *out_patch, int *out_merge, int *out_proj_dim, int *out_img_size,
+                              float *out_mean3, float *out_std3) {
+    return awzeal_mmproj_dims(out_patch, out_merge, out_proj_dim, out_img_size, out_mean3, out_std3);
+}
+extern "C" int bz_mmproj_encode_rgb(const float *rgb_chw, int width, int height,
+                                    float *out_embd_f32, int *out_nx, int *out_ny) {
+    return awzeal_mmproj_encode_rgb(rgb_chw, width, height, out_embd_f32, out_nx, out_ny);
+}
+
+static void *g_cuda_wh_so = NULL;
+static int (*g_cuda_wh_load)(const char *, int) = NULL;
+static int (*g_cuda_ap_load)(const char *) = NULL;
+static void (*g_cuda_ap_free)(void) = NULL;
+static int (*g_cuda_ap_ready)(void) = NULL;
+static size_t (*g_cuda_ap_vram)(void) = NULL;
+static int (*g_cuda_ap_dims)(int *, int *, int *, int *, int *) = NULL;
+static int (*g_cuda_ap_enc)(const float *, int, int, float *, int *) = NULL;
+
+static void cuda_resolve_whisper_ap(void) {
+    if (g_cuda_wh_so) return;
+#ifndef _WIN32
+    Dl_info dli;
+    if (dladdr((const void *)&cuda_resolve_whisper_ap, &dli) && dli.dli_fname) {
+        const char *slash = strrchr(dli.dli_fname, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - dli.dli_fname);
+            char sib[1024];
+            if (dlen + 32 < sizeof(sib)) {
+                memcpy(sib, dli.dli_fname, dlen);
+                snprintf(sib + dlen, sizeof(sib) - dlen, "/libawzeal_whisper.so");
+                g_cuda_wh_so = dlopen(sib, RTLD_LAZY | RTLD_LOCAL);
+            }
+        }
+    }
+    if (!g_cuda_wh_so) g_cuda_wh_so = dlopen("libawzeal_whisper.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_cuda_wh_so) g_cuda_wh_so = dlopen("/opt/awzeal/out-bonsai/libawzeal_whisper.so", RTLD_LAZY | RTLD_LOCAL);
+    if (g_cuda_wh_so) {
+        g_cuda_wh_load  = (int (*)(const char *, int))dlsym(g_cuda_wh_so, "awzeal_whisper_load");
+        g_cuda_ap_load  = (int (*)(const char *))dlsym(g_cuda_wh_so, "awzeal_audioproj_load");
+        g_cuda_ap_free  = (void (*)(void))dlsym(g_cuda_wh_so, "awzeal_audioproj_free");
+        g_cuda_ap_ready = (int (*)(void))dlsym(g_cuda_wh_so, "awzeal_audioproj_is_ready");
+        g_cuda_ap_vram  = (size_t (*)(void))dlsym(g_cuda_wh_so, "awzeal_audioproj_vram_bytes");
+        g_cuda_ap_dims  = (int (*)(int *, int *, int *, int *, int *))dlsym(g_cuda_wh_so, "awzeal_audioproj_dims");
+        g_cuda_ap_enc   = (int (*)(const float *, int, int, float *, int *))dlsym(g_cuda_wh_so, "awzeal_audio_encode_mel");
+    }
+#endif
+}
+
+extern "C" int bz_whisper_load_encoder(const char *gguf_path) {
+    cuda_resolve_whisper_ap();
+    return g_cuda_wh_load ? g_cuda_wh_load(gguf_path, 0) : -1;
+}
+extern "C" int bz_audioproj_load(const char *gguf_path) {
+    cuda_resolve_whisper_ap();
+    return g_cuda_ap_load ? g_cuda_ap_load(gguf_path) : -1;
+}
+extern "C" void bz_audioproj_free(void) {
+    if (g_cuda_ap_free) g_cuda_ap_free();
+}
+extern "C" int bz_audioproj_ready(void) {
+    return g_cuda_ap_ready ? g_cuda_ap_ready() : 0;
+}
+extern "C" size_t bz_audioproj_vram_bytes(void) {
+    return g_cuda_ap_vram ? g_cuda_ap_vram() : 0;
+}
+extern "C" int bz_audioproj_dims(int *out_n_mels, int *out_downsample, int *out_d_in, int *out_d_hidden, int *out_d_out) {
+    return g_cuda_ap_dims ? g_cuda_ap_dims(out_n_mels, out_downsample, out_d_in, out_d_hidden, out_d_out) : -1;
+}
+extern "C" int bz_audioproj_encode_mel(const float *mel_f32, int n_mels, int n_frames,
+                                       float *out_embd_f32, int *out_n_toks) {
+    return g_cuda_ap_enc ? g_cuda_ap_enc(mel_f32, n_mels, n_frames, out_embd_f32, out_n_toks) : -1;
+}

@@ -209,7 +209,7 @@ pub struct PrefillView<'a> {
     pub seq_no: u64,
     pub slot: Option<usize>,
     pub is_interactive: bool,
-    pub has_vision: bool,
+    pub has_multimodal: bool,
     pub lora_key: u64,
     pub prefill_pos: usize,
     pub prompt_ids: &'a [i32],
@@ -277,12 +277,12 @@ impl PrefixKvPolicy {
     /// GPU GDN/SWA state on the next decode step.
     pub fn arm_decode_anchor(
         &self,
-        has_vision: bool,
+        has_multimodal: bool,
         tok_id: i32,
         target_hist_len: usize,
         state: &mut PrefixKvReqState,
     ) -> bool {
-        if !self.is_anchor_token(tok_id) || has_vision || target_hist_len == 0 {
+        if !self.is_anchor_token(tok_id) || has_multimodal || target_hist_len == 0 {
             return false;
         }
         if matches!(state.max_snap_len, Some(cap) if target_hist_len > cap) {
@@ -305,13 +305,13 @@ impl PrefixKvPolicy {
         &mut self,
         backend: &mut B,
         slot: usize,
-        has_vision: bool,
+        has_multimodal: bool,
         lora_key: u64,
         tokens: &[i32],
         pos: usize,
         state: &mut PrefixKvReqState,
     ) -> Option<i32> {
-        if !self.anchors_enabled() || has_vision || pos == 0 || pos > tokens.len() {
+        if !self.anchors_enabled() || has_multimodal || pos == 0 || pos > tokens.len() {
             return None;
         }
         if lora_key != 0 && !backend.pkv_lora_keyed() {
@@ -345,7 +345,7 @@ impl PrefixKvPolicy {
         &mut self,
         backend: &mut B,
         slot: usize,
-        has_vision: bool,
+        has_multimodal: bool,
         lora_key: u64,
         hist: &[i32],
         state: &mut PrefixKvReqState,
@@ -356,7 +356,7 @@ impl PrefixKvPolicy {
         if hist.len() != target_len {
             return None;
         }
-        self.snapshot_anchor_now(backend, slot, has_vision, lora_key, hist, target_len, state)
+        self.snapshot_anchor_now(backend, slot, has_multimodal, lora_key, hist, target_len, state)
     }
 
     /// Highest page-aligned snapshot boundary valid for a prompt of length `prompt_len`
@@ -431,7 +431,7 @@ impl PrefixKvPolicy {
         backend: &mut B,
         req_seq: u64,
         slot: usize,
-        has_vision: bool,
+        has_multimodal: bool,
         lora_key: u64,
         prompt_ids: &[i32],
         prefill_pos: &mut usize,
@@ -445,7 +445,7 @@ impl PrefixKvPolicy {
         state.pending_anchor = None;
         state.anchor_snapped.clear();
 
-        if !self.enabled || has_vision || (lora_key != 0 && !backend.pkv_lora_keyed()) {
+        if !self.enabled || has_multimodal || (lora_key != 0 && !backend.pkv_lora_keyed()) {
             return (0, None);
         }
         let n = prompt_ids.len();
@@ -473,7 +473,7 @@ impl PrefixKvPolicy {
         for lead in other_prefilling {
             if lead.seq_no == req_seq
                 || lead.slot.is_none()
-                || lead.has_vision
+                || lead.has_multimodal
                 || lead.lora_key != lora_key
             {
                 continue;
@@ -781,6 +781,12 @@ mod tests {
         let (mut pos_b, mut hist_b, mut st_b) = (0, Vec::new(), PrefixKvReqState::default());
         let (hit_b, _) = pkv.admit(&mut backend, 5, 1, false, k_a1, &prompt, &mut pos_b, &mut hist_b, &mut st_b, &[]);
         assert_eq!(hit_b, 0);
+
+        // 5. Multimodal (vision/audio) requests bypass PrefixKV lookup & insert completely
+        let (mut pos_mm, mut hist_mm, mut st_mm) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit_mm, _) = pkv.admit(&mut backend, 6, 1, true, k_base, &prompt, &mut pos_mm, &mut hist_mm, &mut st_mm, &[]);
+        assert_eq!(hit_mm, 0);
+        assert!(st_mm.snaps.is_empty());
     }
 
     #[test]
@@ -862,7 +868,7 @@ mod tests {
             seq_no: 1,
             slot: Some(0),
             is_interactive: true,
-            has_vision: false,
+            has_multimodal: false,
             lora_key: 0,
             prefill_pos: lead_pos,
             prompt_ids: &lead_prompt,
@@ -917,7 +923,7 @@ mod tests {
             seq_no: 1,
             slot: Some(0),
             is_interactive: true,
-            has_vision: false,
+            has_multimodal: false,
             lora_key: 0,
             prefill_pos: 128,
             prompt_ids: &lead_prompt,
@@ -960,7 +966,7 @@ mod tests {
             seq_no: 3,
             slot: Some(0),
             is_interactive: true,
-            has_vision: false,
+            has_multimodal: false,
             lora_key: 0,
             prefill_pos: 0,
             prompt_ids: &short_lead,
@@ -1009,7 +1015,7 @@ mod tests {
                 seq_no: 10,
                 slot: Some(0),
                 is_interactive: true,
-                has_vision: false,
+                has_multimodal: false,
                 lora_key: 0,
                 prefill_pos: 0,
                 prompt_ids: &lead_prompt,

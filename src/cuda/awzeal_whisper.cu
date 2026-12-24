@@ -26,6 +26,7 @@
 #include <cublas_v2.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +45,8 @@
 enum WhGgmlType {
     WH_TYPE_F32  = 0,
     WH_TYPE_F16  = 1,
-    WH_TYPE_Q8_0 = 8
+    WH_TYPE_Q8_0 = 8,
+    WH_TYPE_BF16 = 30
 };
 
 enum WhGgufValType {
@@ -96,14 +98,24 @@ static inline uint16_t wh_f32_to_f16_host(float f) {
     if (e <= 0) {
         if (e < -10) return (uint16_t)s;
         m = (m | 0x00800000u) >> (1 - e);
-        return (uint16_t)(s | ((m + 0x00001000u) >> 13));
+        uint32_t res = (m + 0x00000FFFu + ((m >> 13) & 1u)) >> 13;
+        return (uint16_t)(s | res);
     } else if (e == 143) {
         if (m == 0) return (uint16_t)(s | 0x7C00u);
         return (uint16_t)(s | 0x7C00u | (m >> 13) | 1u);
     } else if (e > 30) {
         return (uint16_t)(s | 0x7C00u);
     }
-    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x00001000u) >> 13));
+    uint32_t res = ((uint32_t)e << 10) + ((m + 0x00000FFFu + ((m >> 13) & 1u)) >> 13);
+    if (res > 0x7C00u) res = 0x7C00u;
+    return (uint16_t)(s | res);
+}
+
+static inline float wh_bf16_to_f32_host(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
 }
 
 /* ============================================================================
@@ -168,6 +180,7 @@ struct WhDecLayer {
 struct WhCtx {
     int ready;
     int q8_resident;
+    int encoder_only;
 
     /* POSIX mmap backing store */
     int      fd;
@@ -223,6 +236,7 @@ struct WhCtx {
     float  *d_enc_ff;      /* [n_audio_ctx, n_ff] */
     __half *d_x_h;         /* [max(n_audio_ctx * max(D, n_ff), D)] */
     __half *d_deq_w;       /* [max(n_ff * D, D * D)] */
+    float  *d_deq_w_f32;   /* [max(n_ff * D, D * D)] FP32 accum for WhisperV3 drift < 1e-2 */
     size_t  cap_deq_w;
 
     /* Decoder state & KV caches */
@@ -243,6 +257,7 @@ struct WhCtx {
 };
 
 static WhCtx *g_wh = NULL;
+static pthread_mutex_t g_wh_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ============================================================================
  * 2. POSIX mmap Cursor & Tensor Directory (GGML + GGUF)
@@ -335,6 +350,7 @@ struct WhTensorDesc {
 static size_t wh_calc_nbytes(uint32_t type, uint64_t nelem) {
     if (type == WH_TYPE_F32)  return (size_t)(nelem * 4ULL);
     if (type == WH_TYPE_F16)  return (size_t)(nelem * 2ULL);
+    if (type == WH_TYPE_BF16) return (size_t)(nelem * 2ULL);
     if (type == WH_TYPE_Q8_0) return (size_t)((nelem / 32ULL) * 34ULL);
     return 0;
 }
@@ -368,6 +384,12 @@ static int wh_upload_f32(const WhTensorDesc *td, float **d_out, size_t *vram_acc
         must_free = 1;
         const uint16_t *src = (const uint16_t *)td->data;
         for (uint64_t i = 0; i < nelem; i++) h_f32[i] = wh_f16_to_f32_host(src[i]);
+    } else if (td->type == WH_TYPE_BF16) {
+        h_f32 = (float *)malloc(gpu_bytes);
+        if (!h_f32) return -2;
+        must_free = 1;
+        const uint16_t *src = (const uint16_t *)td->data;
+        for (uint64_t i = 0; i < nelem; i++) h_f32[i] = wh_bf16_to_f32_host(src[i]);
     } else if (td->type == WH_TYPE_Q8_0) {
         h_f32 = (float *)malloc(gpu_bytes);
         if (!h_f32) return -2;
@@ -427,6 +449,12 @@ static int wh_upload_weight(const WhTensorDesc *td, int q8_resident, WhWeight *o
         must_free = 1;
         const float *src = (const float *)td->data;
         for (size_t i = 0; i < nelem; i++) h_f16[i] = wh_f32_to_f16_host(src[i]);
+    } else if (td->type == WH_TYPE_BF16) {
+        h_f16 = (uint16_t *)malloc(f16_bytes);
+        if (!h_f16) return -4;
+        must_free = 1;
+        const uint16_t *src = (const uint16_t *)td->data;
+        for (size_t i = 0; i < nelem; i++) h_f16[i] = wh_f32_to_f16_host(wh_bf16_to_f32_host(src[i]));
     } else if (td->type == WH_TYPE_Q8_0) {
         h_f16 = (uint16_t *)malloc(f16_bytes);
         if (!h_f16) return -5;
@@ -632,6 +660,26 @@ __global__ void k_wh_dequant_q8_to_f16(
     float d = __half2float(__ushort_as_half(d_bits));
     int8_t q = (int8_t)bp[2 + lane];
     dst[(size_t)blk * 32u + lane] = __float2half_rn(d * (float)q);
+}
+
+/* On-the-fly Q8_0 -> FP32 dequantization (8 Q8_0 blocks / 256 threads per CTA) */
+__global__ void k_wh_dequant_q8_to_f32(
+    const uint8_t * __restrict__ src, float * __restrict__ dst, uint32_t n_blocks
+) {
+    uint32_t wid  = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t blk  = blockIdx.x * (blockDim.x >> 5) + wid;
+    if (blk >= n_blocks) return;
+    const uint8_t *bp = src + (size_t)blk * 34u;
+    uint16_t d_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+    float d = __half2float(__ushort_as_half(d_bits));
+    int8_t q = (int8_t)bp[2 + lane];
+    dst[(size_t)blk * 32u + lane] = d * (float)q;
+}
+
+__global__ void k_wh_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
 }
 
 __global__ void k_wh_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, size_t n) {
@@ -843,37 +891,68 @@ static int wh_linear(
         return 0;
     }
 
-    const __half *d_w_f16 = NULL;
-    if (w->is_q8) {
-        uint32_t n_blocks = (uint32_t)(((size_t)N * (size_t)K) / 32u);
-        uint32_t grid_dq  = (n_blocks + 7u) / 8u;
-        k_wh_dequant_q8_to_f16<<<grid_dq, 256, 0, ctx->stream>>>(
-            (const uint8_t *)w->d_ptr, ctx->d_deq_w, n_blocks
+    size_t nelem = (size_t)N * (size_t)K;
+    if (ctx->d_deq_w_f32 && nelem <= ctx->cap_deq_w) {
+        if (w->is_q8) {
+            uint32_t n_blocks = (uint32_t)(nelem / 32u);
+            uint32_t grid_dq  = (n_blocks + 7u) / 8u;
+            k_wh_dequant_q8_to_f32<<<grid_dq, 256, 0, ctx->stream>>>(
+                (const uint8_t *)w->d_ptr, ctx->d_deq_w_f32, n_blocks
+            );
+        } else {
+            int f_blks = (int)((nelem + 255u) / 256u);
+            k_wh_f16_to_f32<<<f_blks, 256, 0, ctx->stream>>>(
+                (const __half *)w->d_ptr, ctx->d_deq_w_f32, nelem
+            );
+        }
+        float alpha = 1.0f;
+        float beta  = add_residual ? 1.0f : 0.0f;
+        cublasStatus_t st = cublasGemmEx(
+            ctx->cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            N, T, K,
+            &alpha,
+            ctx->d_deq_w_f32, CUDA_R_32F, K,
+            d_x, CUDA_R_32F, K,
+            &beta,
+            d_y, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F_PEDANTIC,
+            CUBLAS_GEMM_DEFAULT
         );
-        d_w_f16 = ctx->d_deq_w;
+        if (st != CUBLAS_STATUS_SUCCESS) return -1;
     } else {
-        d_w_f16 = (const __half *)w->d_ptr;
+        const __half *d_w_f16 = NULL;
+        if (w->is_q8) {
+            uint32_t n_blocks = (uint32_t)(nelem / 32u);
+            uint32_t grid_dq  = (n_blocks + 7u) / 8u;
+            k_wh_dequant_q8_to_f16<<<grid_dq, 256, 0, ctx->stream>>>(
+                (const uint8_t *)w->d_ptr, ctx->d_deq_w, n_blocks
+            );
+            d_w_f16 = ctx->d_deq_w;
+        } else {
+            d_w_f16 = (const __half *)w->d_ptr;
+        }
+
+        size_t x_elems = (size_t)T * (size_t)K;
+        int x_blks = (int)((x_elems + 255u) / 256u);
+        k_wh_f32_to_f16<<<x_blks, 256, 0, ctx->stream>>>(d_x, ctx->d_x_h, x_elems);
+
+        float alpha = 1.0f;
+        float beta  = add_residual ? 1.0f : 0.0f;
+        cublasStatus_t st = cublasGemmEx(
+            ctx->cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            N, T, K,
+            &alpha,
+            d_w_f16, CUDA_R_16F, K,
+            ctx->d_x_h, CUDA_R_16F, K,
+            &beta,
+            d_y, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return -1;
     }
-
-    size_t x_elems = (size_t)T * (size_t)K;
-    int x_blks = (int)((x_elems + 255u) / 256u);
-    k_wh_f32_to_f16<<<x_blks, 256, 0, ctx->stream>>>(d_x, ctx->d_x_h, x_elems);
-
-    float alpha = 1.0f;
-    float beta  = add_residual ? 1.0f : 0.0f;
-    cublasStatus_t st = cublasGemmEx(
-        ctx->cublas,
-        CUBLAS_OP_T, CUBLAS_OP_N,
-        N, T, K,
-        &alpha,
-        d_w_f16, CUDA_R_16F, K,
-        ctx->d_x_h, CUDA_R_16F, K,
-        &beta,
-        d_y, CUDA_R_32F, N,
-        CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-    );
-    if (st != CUBLAS_STATUS_SUCCESS) return -1;
 
     if (d_bias) {
         size_t tot = (size_t)T * (size_t)N;
@@ -1065,9 +1144,8 @@ static void wh_free_weight(WhWeight *w) {
     }
 }
 
-extern "C" void awzeal_whisper_unload(void) {
-    if (!g_wh) return;
-    WhCtx *c = g_wh;
+static void wh_ctx_free(WhCtx *c) {
+    if (!c) return;
     if (c->stream) cudaStreamSynchronize(c->stream);
 
     if (c->d_conv1_w)       cudaFree(c->d_conv1_w);
@@ -1150,6 +1228,7 @@ extern "C" void awzeal_whisper_unload(void) {
     if (c->d_enc_ff)        cudaFree(c->d_enc_ff);
     if (c->d_x_h)           cudaFree(c->d_x_h);
     if (c->d_deq_w)         cudaFree(c->d_deq_w);
+    if (c->d_deq_w_f32)     cudaFree(c->d_deq_w_f32);
     if (c->d_cross_k_cache) cudaFree(c->d_cross_k_cache);
     if (c->d_cross_v_cache) cudaFree(c->d_cross_v_cache);
     if (c->d_self_k_cache)  cudaFree(c->d_self_k_cache);
@@ -1170,7 +1249,15 @@ extern "C" void awzeal_whisper_unload(void) {
     if (c->fd >= 0) close(c->fd);
 
     free(c);
-    g_wh = NULL;
+}
+
+extern "C" void awzeal_whisper_unload(void) {
+    pthread_mutex_lock(&g_wh_mu);
+    if (g_wh) {
+        wh_ctx_free(g_wh);
+        g_wh = NULL;
+    }
+    pthread_mutex_unlock(&g_wh_mu);
 }
 
 static int wh_alloc_gpu(void **ptr, size_t bytes, size_t *vram_acc) {
@@ -1179,26 +1266,27 @@ static int wh_alloc_gpu(void **ptr, size_t bytes, size_t *vram_acc) {
     return 0;
 }
 
-extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
-    if (!model_path || !*model_path) return -1;
-    if (g_wh) awzeal_whisper_unload();
+static WhCtx *wh_ctx_create_internal(const char *model_path, int q8_resident, int encoder_only, int *out_err) {
+    if (!model_path || !*model_path) { if (out_err) *out_err = -1; return NULL; }
 
     int fd = open(model_path, O_RDONLY);
-    if (fd < 0) return -2;
+    if (fd < 0) { if (out_err) *out_err = -2; return NULL; }
 
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 16) {
         close(fd);
-        return -3;
+        if (out_err) *out_err = -3;
+        return NULL;
     }
     void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapped == MAP_FAILED) {
         close(fd);
-        return -4;
+        if (out_err) *out_err = -4;
+        return NULL;
     }
 
     WhCtx *ctx = (WhCtx *)calloc(1, sizeof(WhCtx));
-    if (!ctx) { munmap(mapped, (size_t)st.st_size); close(fd); return -5; }
+    if (!ctx) { munmap(mapped, (size_t)st.st_size); close(fd); if (out_err) *out_err = -5; return NULL; }
     ctx->fd          = fd;
     ctx->mmap_base   = mapped;
     ctx->mmap_size   = (size_t)st.st_size;
@@ -1227,16 +1315,25 @@ extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
     } else if (magic == WH_GGUF_MAGIC) {
         prc = wh_parse_gguf(ctx, &ts, &n_tensors);
     } else {
-        g_wh = ctx; awzeal_whisper_unload(); return -6;
+        wh_ctx_free(ctx);
+        if (out_err) *out_err = -6;
+        return NULL;
     }
     if (prc != 0 || !ts || n_tensors == 0) {
         if (ts) free(ts);
-        g_wh = ctx; awzeal_whisper_unload(); return -7;
+        wh_ctx_free(ctx);
+        if (out_err) *out_err = -7;
+        return NULL;
+    }
+
+    if (encoder_only || ctx->n_dec_layers <= 0) {
+        ctx->encoder_only = 1;
+        ctx->n_dec_layers = 0;
     }
 
     if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess ||
         cublasCreate(&ctx->cublas) != CUBLAS_STATUS_SUCCESS) {
-        free(ts); g_wh = ctx; awzeal_whisper_unload(); return -8;
+        free(ts); wh_ctx_free(ctx); if (out_err) *out_err = -8; return NULL;
     }
     cublasSetStream(ctx->cublas, ctx->stream);
 
@@ -1248,7 +1345,7 @@ extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
         wh_upload_f32(wh_find(ts, n_tensors, "encoder.positional_embedding"), &ctx->d_enc_pos_emb, &ctx->vram_bytes) ||
         wh_upload_f32(wh_find(ts, n_tensors, "encoder.ln_post.weight"), &ctx->d_enc_ln_post_w, &ctx->vram_bytes) ||
         wh_upload_f32(wh_find(ts, n_tensors, "encoder.ln_post.bias"),   &ctx->d_enc_ln_post_b, &ctx->vram_bytes)) {
-        free(ts); g_wh = ctx; awzeal_whisper_unload(); return -9;
+        free(ts); wh_ctx_free(ctx); if (out_err) *out_err = -9; return NULL;
     }
 
     /* Infer n_ff from encoder.blocks.0.mlp.0.weight */
@@ -1261,7 +1358,7 @@ extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
 
     /* Encoder layers */
     ctx->enc_layers = (WhEncLayer *)calloc((size_t)ctx->n_enc_layers, sizeof(WhEncLayer));
-    if (!ctx->enc_layers) { free(ts); g_wh = ctx; awzeal_whisper_unload(); return -10; }
+    if (!ctx->enc_layers) { free(ts); wh_ctx_free(ctx); if (out_err) *out_err = -10; return NULL; }
 
     char nm[128];
     for (int l = 0; l < ctx->n_enc_layers; l++) {
@@ -1305,95 +1402,97 @@ extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
         if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_fc2_b, &ctx->vram_bytes)) goto fail_load;
     }
 
-    /* Decoder embeddings, final norm & optional untied projection */
-    if (wh_upload_weight(wh_find(ts, n_tensors, "decoder.token_embedding.weight"),
-                         ctx->q8_resident, &ctx->tok_emb_w, &ctx->vram_bytes) ||
-        wh_upload_f32(wh_find(ts, n_tensors, "decoder.positional_embedding"), &ctx->d_dec_pos_emb, &ctx->vram_bytes) ||
-        wh_upload_f32(wh_find(ts, n_tensors, "decoder.ln.weight"), &ctx->d_dec_ln_w, &ctx->vram_bytes) ||
-        wh_upload_f32(wh_find(ts, n_tensors, "decoder.ln.bias"),   &ctx->d_dec_ln_b, &ctx->vram_bytes)) {
-        goto fail_load;
-    }
-    ctx->n_vocab = (int)ctx->tok_emb_w.rows;
-    {
-        const WhTensorDesc *t_proj = wh_find2(ts, n_tensors, "decoder.proj.weight", "decoder.proj_out.weight");
-        if (t_proj) {
-            ctx->proj_tied = 0;
-            if (wh_upload_weight(t_proj, ctx->q8_resident, &ctx->proj_w, &ctx->vram_bytes)) goto fail_load;
-        } else {
-            ctx->proj_tied = 1;
-            ctx->proj_w    = ctx->tok_emb_w;
+    if (!ctx->encoder_only && ctx->n_dec_layers > 0) {
+        /* Decoder embeddings, final norm & optional untied projection */
+        if (wh_upload_weight(wh_find(ts, n_tensors, "decoder.token_embedding.weight"),
+                             ctx->q8_resident, &ctx->tok_emb_w, &ctx->vram_bytes) ||
+            wh_upload_f32(wh_find(ts, n_tensors, "decoder.positional_embedding"), &ctx->d_dec_pos_emb, &ctx->vram_bytes) ||
+            wh_upload_f32(wh_find(ts, n_tensors, "decoder.ln.weight"), &ctx->d_dec_ln_w, &ctx->vram_bytes) ||
+            wh_upload_f32(wh_find(ts, n_tensors, "decoder.ln.bias"),   &ctx->d_dec_ln_b, &ctx->vram_bytes)) {
+            goto fail_load;
+        }
+        ctx->n_vocab = (int)ctx->tok_emb_w.rows;
+        {
+            const WhTensorDesc *t_proj = wh_find2(ts, n_tensors, "decoder.proj.weight", "decoder.proj_out.weight");
+            if (t_proj) {
+                ctx->proj_tied = 0;
+                if (wh_upload_weight(t_proj, ctx->q8_resident, &ctx->proj_w, &ctx->vram_bytes)) goto fail_load;
+            } else {
+                ctx->proj_tied = 1;
+                ctx->proj_w    = ctx->tok_emb_w;
+            }
+        }
+
+        /* Decoder layers */
+        ctx->dec_layers = (WhDecLayer *)calloc((size_t)ctx->n_dec_layers, sizeof(WhDecLayer));
+        if (!ctx->dec_layers) goto fail_load;
+
+        for (int l = 0; l < ctx->n_dec_layers; l++) {
+            WhDecLayer *L = &ctx->dec_layers[l];
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.weight", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_attn_ln_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_attn_ln_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_q_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_q_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.key.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_k_w, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_v_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_v_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_o_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_o_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.weight", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_ln_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_ln_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_q_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_q_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.key.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_k_w, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_v_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_v_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_o_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_o_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.weight", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_mlp_ln_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_mlp_ln_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->fc1_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_fc1_b, &ctx->vram_bytes)) goto fail_load;
+
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.weight", l);
+            if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->fc2_w, &ctx->vram_bytes)) goto fail_load;
+            snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.bias", l);
+            if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_fc2_b, &ctx->vram_bytes)) goto fail_load;
         }
     }
 
-    /* Decoder layers */
-    ctx->dec_layers = (WhDecLayer *)calloc((size_t)ctx->n_dec_layers, sizeof(WhDecLayer));
-    if (!ctx->dec_layers) goto fail_load;
-
-    for (int l = 0; l < ctx->n_dec_layers; l++) {
-        WhDecLayer *L = &ctx->dec_layers[l];
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.weight", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_attn_ln_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_attn_ln_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_q_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_q_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.key.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_k_w, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_v_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_v_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->self_o_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_self_o_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.weight", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_ln_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_ln_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_q_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_q_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.key.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_k_w, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_v_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_v_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->cross_o_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_cross_o_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.weight", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_mlp_ln_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_mlp_ln_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->fc1_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_fc1_b, &ctx->vram_bytes)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.weight", l);
-        if (wh_upload_weight(wh_find(ts, n_tensors, nm), ctx->q8_resident, &L->fc2_w, &ctx->vram_bytes)) goto fail_load;
-        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.bias", l);
-        if (wh_upload_f32(wh_find(ts, n_tensors, nm), &L->d_fc2_b, &ctx->vram_bytes)) goto fail_load;
-    }
-
-    /* Allocate encoder/decoder scratch & KV caches */
+    /* Allocate encoder (& optional decoder) scratch & KV caches */
     {
         int D = ctx->d_model;
         int F = ctx->n_ff;
@@ -1403,62 +1502,107 @@ extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
         ctx->cap_mel_frames = T_mel;
 
         size_t max_deq = (size_t)F * (size_t)D;
-        if ((size_t)ctx->n_vocab * (size_t)D > max_deq && !ctx->proj_w.is_q8) {
-            /* vocab projection stays FP16 if not q8, so max_deq only needs F*D */
-        }
         ctx->cap_deq_w = max_deq;
 
         size_t xh_elems = (size_t)T_enc * (size_t)(F > D ? F : D);
-        if (wh_alloc_gpu((void **)&ctx->d_mel,           (size_t)ctx->n_mels * T_mel * sizeof(float), &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_conv1_out,     (size_t)D * T_mel * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_x,         (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_xn,        (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_q,         (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_k,         (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_v,         (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_attn,      (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_enc_ff,        (size_t)T_enc * F * sizeof(float),           &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_x_h,           xh_elems * sizeof(__half),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_deq_w,         ctx->cap_deq_w * sizeof(__half),             &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_cross_k_cache, (size_t)ctx->n_dec_layers * T_enc * D * sizeof(float), &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_cross_v_cache, (size_t)ctx->n_dec_layers * T_enc * D * sizeof(float), &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_self_k_cache,  (size_t)ctx->n_dec_layers * T_dec * D * sizeof(float), &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_self_v_cache,  (size_t)ctx->n_dec_layers * T_dec * D * sizeof(float), &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_dec_x,         (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_dec_xn,        (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_dec_q,         (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_dec_attn,      (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_dec_ff,        (size_t)F * sizeof(float),                   &ctx->vram_bytes) ||
-            wh_alloc_gpu((void **)&ctx->d_logits,        (size_t)ctx->n_vocab * sizeof(float),        &ctx->vram_bytes)) {
+        if (wh_alloc_gpu((void **)&ctx->d_mel,       (size_t)ctx->n_mels * T_mel * sizeof(float), &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_conv1_out, (size_t)D * T_mel * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_x,     (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_xn,    (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_q,     (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_k,     (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_v,     (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_attn,  (size_t)T_enc * D * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_enc_ff,    (size_t)T_enc * F * sizeof(float),           &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_x_h,       xh_elems * sizeof(__half),                   &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_deq_w,     ctx->cap_deq_w * sizeof(__half),             &ctx->vram_bytes) ||
+            wh_alloc_gpu((void **)&ctx->d_deq_w_f32, ctx->cap_deq_w * sizeof(float),              &ctx->vram_bytes)) {
             goto fail_load;
+        }
+        if (!ctx->encoder_only && ctx->n_dec_layers > 0) {
+            if (wh_alloc_gpu((void **)&ctx->d_cross_k_cache, (size_t)ctx->n_dec_layers * T_enc * D * sizeof(float), &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_cross_v_cache, (size_t)ctx->n_dec_layers * T_enc * D * sizeof(float), &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_self_k_cache,  (size_t)ctx->n_dec_layers * T_dec * D * sizeof(float), &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_self_v_cache,  (size_t)ctx->n_dec_layers * T_dec * D * sizeof(float), &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_dec_x,         (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_dec_xn,        (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_dec_q,         (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_dec_attn,      (size_t)D * sizeof(float),                   &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_dec_ff,        (size_t)F * sizeof(float),                   &ctx->vram_bytes) ||
+                wh_alloc_gpu((void **)&ctx->d_logits,        (size_t)ctx->n_vocab * sizeof(float),        &ctx->vram_bytes)) {
+                goto fail_load;
+            }
         }
     }
 
     free(ts);
     ctx->ready = 1;
-    g_wh = ctx;
-    return 0;
+    if (out_err) *out_err = 0;
+    return ctx;
 
 fail_load:
     free(ts);
+    wh_ctx_free(ctx);
+    if (out_err) *out_err = -11;
+    return NULL;
+}
+
+extern "C" void *awzeal_whisper_ctx_create(const char *model_path, int q8_resident, int encoder_only) {
+    int err = 0;
+    return (void *)wh_ctx_create_internal(model_path, q8_resident, encoder_only, &err);
+}
+
+extern "C" void awzeal_whisper_ctx_destroy(void *ctx_ptr) {
+    wh_ctx_free((WhCtx *)ctx_ptr);
+}
+
+extern "C" int awzeal_whisper_load(const char *model_path, int q8_resident) {
+    const char *eo = getenv("AWZEAL_WHISPER_ENCODER_ONLY");
+    int enc_only = (eo && (!strcmp(eo, "1") || !strcmp(eo, "true") || !strcmp(eo, "TRUE"))) ? 1 : 0;
+    int err = 0;
+    WhCtx *ctx = wh_ctx_create_internal(model_path, q8_resident, enc_only, &err);
+    if (!ctx) return err ? err : -1;
+    pthread_mutex_lock(&g_wh_mu);
+    if (g_wh) wh_ctx_free(g_wh);
     g_wh = ctx;
-    awzeal_whisper_unload();
-    return -11;
+    pthread_mutex_unlock(&g_wh_mu);
+    return 0;
+}
+
+extern "C" int awzeal_whisper_load_encoder(const char *model_path, int q8_resident) {
+    int err = 0;
+    WhCtx *ctx = wh_ctx_create_internal(model_path, q8_resident, 1, &err);
+    if (!ctx) return err ? err : -1;
+    pthread_mutex_lock(&g_wh_mu);
+    if (g_wh) wh_ctx_free(g_wh);
+    g_wh = ctx;
+    pthread_mutex_unlock(&g_wh_mu);
+    return 0;
 }
 
 extern "C" int awzeal_whisper_is_ready(void) {
-    return (g_wh && g_wh->ready) ? 1 : 0;
+    pthread_mutex_lock(&g_wh_mu);
+    int r = (g_wh && g_wh->ready) ? 1 : 0;
+    pthread_mutex_unlock(&g_wh_mu);
+    return r;
 }
 
 extern "C" size_t awzeal_whisper_vram_bytes(void) {
-    return (g_wh && g_wh->ready) ? g_wh->vram_bytes : 0;
+    pthread_mutex_lock(&g_wh_mu);
+    size_t b = (g_wh && g_wh->ready) ? g_wh->vram_bytes : 0;
+    pthread_mutex_unlock(&g_wh_mu);
+    return b;
 }
 
 extern "C" int awzeal_whisper_dims(
     int *out_n_mels, int *out_d_model, int *out_n_enc_layers, int *out_n_dec_layers,
     int *out_n_head, int *out_n_vocab, int *out_n_audio_ctx, int *out_n_text_ctx
 ) {
-    if (!g_wh || !g_wh->ready) return -1;
+    pthread_mutex_lock(&g_wh_mu);
+    if (!g_wh || !g_wh->ready) {
+        pthread_mutex_unlock(&g_wh_mu);
+        return -1;
+    }
     if (out_n_mels)       *out_n_mels       = g_wh->n_mels;
     if (out_d_model)      *out_d_model      = g_wh->d_model;
     if (out_n_enc_layers) *out_n_enc_layers = g_wh->n_enc_layers;
@@ -1467,6 +1611,7 @@ extern "C" int awzeal_whisper_dims(
     if (out_n_vocab)      *out_n_vocab      = g_wh->n_vocab;
     if (out_n_audio_ctx)  *out_n_audio_ctx  = g_wh->n_audio_ctx;
     if (out_n_text_ctx)   *out_n_text_ctx   = g_wh->n_text_ctx;
+    pthread_mutex_unlock(&g_wh_mu);
     return 0;
 }
 
@@ -1474,14 +1619,14 @@ extern "C" int awzeal_whisper_dims(
  * 7. Inference API: awzeal_whisper_encode & awzeal_whisper_decode_step
  * ============================================================================ */
 
-extern "C" int awzeal_whisper_encode(
+static int wh_ctx_encode_unlocked(
+    WhCtx       *ctx,
     const float *mel_f32,
     int          n_mels,
     int          n_frames,
     float       *out_enc_f32
 ) {
-    if (!g_wh || !g_wh->ready) return -1;
-    WhCtx *ctx = g_wh;
+    if (!ctx || !ctx->ready) return -1;
     if (!mel_f32 || n_mels != ctx->n_mels || n_frames <= 0 || n_frames > ctx->cap_mel_frames) {
         return -2;
     }
@@ -1542,13 +1687,15 @@ extern "C" int awzeal_whisper_encode(
         ctx->d_enc_x, ctx->d_enc_x, ctx->d_enc_ln_post_w, ctx->d_enc_ln_post_b, D, ctx->eps
     );
 
-    /* 5. Pre-compute cross-attention K/V cache for all decoder layers */
-    for (int l = 0; l < ctx->n_dec_layers; l++) {
-        WhDecLayer *L = &ctx->dec_layers[l];
-        float *k_dst = ctx->d_cross_k_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
-        float *v_dst = ctx->d_cross_v_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
-        if (wh_linear(ctx, &L->cross_k_w, NULL,          ctx->d_enc_x, k_dst, T_enc, 0)) return -7;
-        if (wh_linear(ctx, &L->cross_v_w, L->d_cross_v_b, ctx->d_enc_x, v_dst, T_enc, 0)) return -8;
+    /* 5. Pre-compute cross-attention K/V cache for decoder layers (skipped in encoder-only mode) */
+    if (!ctx->encoder_only && ctx->dec_layers && ctx->n_dec_layers > 0) {
+        for (int l = 0; l < ctx->n_dec_layers; l++) {
+            WhDecLayer *L = &ctx->dec_layers[l];
+            float *k_dst = ctx->d_cross_k_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
+            float *v_dst = ctx->d_cross_v_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
+            if (wh_linear(ctx, &L->cross_k_w, NULL,          ctx->d_enc_x, k_dst, T_enc, 0)) return -7;
+            if (wh_linear(ctx, &L->cross_v_w, L->d_cross_v_b, ctx->d_enc_x, v_dst, T_enc, 0)) return -8;
+        }
     }
 
     if (out_enc_f32) {
@@ -1563,14 +1710,41 @@ extern "C" int awzeal_whisper_encode(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -9;
 }
 
+extern "C" int awzeal_whisper_ctx_encode(
+    void        *ctx_ptr,
+    const float *mel_f32,
+    int          n_mels,
+    int          n_frames,
+    float       *out_enc_f32
+) {
+    return wh_ctx_encode_unlocked((WhCtx *)ctx_ptr, mel_f32, n_mels, n_frames, out_enc_f32);
+}
+
+extern "C" int awzeal_whisper_encode(
+    const float *mel_f32,
+    int          n_mels,
+    int          n_frames,
+    float       *out_enc_f32
+) {
+    pthread_mutex_lock(&g_wh_mu);
+    int rc = wh_ctx_encode_unlocked(g_wh, mel_f32, n_mels, n_frames, out_enc_f32);
+    pthread_mutex_unlock(&g_wh_mu);
+    return rc;
+}
+
 extern "C" int awzeal_whisper_decode_step(
     int32_t token_id,
     int32_t pos,
     float  *out_logits_f32
 ) {
-    if (!g_wh || !g_wh->ready) return -1;
+    pthread_mutex_lock(&g_wh_mu);
+    if (!g_wh || !g_wh->ready || g_wh->encoder_only || !g_wh->dec_layers || g_wh->n_dec_layers <= 0) {
+        pthread_mutex_unlock(&g_wh_mu);
+        return -1;
+    }
     WhCtx *ctx = g_wh;
     if (pos < 0 || pos >= ctx->n_text_ctx || ctx->cur_enc_frames <= 0 || !out_logits_f32) {
+        pthread_mutex_unlock(&g_wh_mu);
         return -2;
     }
 
@@ -1599,40 +1773,40 @@ extern "C" int awzeal_whisper_decode_step(
 
         /* 2a. Causal Self-Attention */
         k_wh_layernorm<<<1, 256, 0, ctx->stream>>>(ctx->d_dec_xn, ctx->d_dec_x, L->d_attn_ln_w, L->d_attn_ln_b, D, ctx->eps);
-        if (wh_linear(ctx, &L->self_q_w, L->d_self_q_b, ctx->d_dec_xn, ctx->d_dec_q, 1, 0)) return -3;
-        if (wh_linear(ctx, &L->self_k_w, NULL,          ctx->d_dec_xn, sk_cur,       1, 0)) return -3;
-        if (wh_linear(ctx, &L->self_v_w, L->d_self_v_b, ctx->d_dec_xn, sv_cur,       1, 0)) return -3;
+        if (wh_linear(ctx, &L->self_q_w, L->d_self_q_b, ctx->d_dec_xn, ctx->d_dec_q, 1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -3; }
+        if (wh_linear(ctx, &L->self_k_w, NULL,          ctx->d_dec_xn, sk_cur,       1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -3; }
+        if (wh_linear(ctx, &L->self_v_w, L->d_self_v_b, ctx->d_dec_xn, sv_cur,       1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -3; }
 
         k_wh_dec_mha_step<<<ctx->n_head, ctx->d_head, 0, ctx->stream>>>(
             ctx->d_dec_q, sk_layer, sv_layer, ctx->d_dec_attn,
             kv_self_len, ctx->n_head, ctx->d_head
         );
-        if (wh_linear(ctx, &L->self_o_w, L->d_self_o_b, ctx->d_dec_attn, ctx->d_dec_x, 1, 1)) return -4;
+        if (wh_linear(ctx, &L->self_o_w, L->d_self_o_b, ctx->d_dec_attn, ctx->d_dec_x, 1, 1)) { pthread_mutex_unlock(&g_wh_mu); return -4; }
 
         /* 2b. Cross-Attention over pre-computed encoder K/V cache */
         float *ck_layer = ctx->d_cross_k_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
         float *cv_layer = ctx->d_cross_v_cache + (size_t)l * (size_t)ctx->n_audio_ctx * (size_t)D;
         k_wh_layernorm<<<1, 256, 0, ctx->stream>>>(ctx->d_dec_xn, ctx->d_dec_x, L->d_cross_ln_w, L->d_cross_ln_b, D, ctx->eps);
-        if (wh_linear(ctx, &L->cross_q_w, L->d_cross_q_b, ctx->d_dec_xn, ctx->d_dec_q, 1, 0)) return -5;
+        if (wh_linear(ctx, &L->cross_q_w, L->d_cross_q_b, ctx->d_dec_xn, ctx->d_dec_q, 1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -5; }
 
         k_wh_dec_mha_step<<<ctx->n_head, ctx->d_head, 0, ctx->stream>>>(
             ctx->d_dec_q, ck_layer, cv_layer, ctx->d_dec_attn,
             T_enc, ctx->n_head, ctx->d_head
         );
-        if (wh_linear(ctx, &L->cross_o_w, L->d_cross_o_b, ctx->d_dec_attn, ctx->d_dec_x, 1, 1)) return -6;
+        if (wh_linear(ctx, &L->cross_o_w, L->d_cross_o_b, ctx->d_dec_attn, ctx->d_dec_x, 1, 1)) { pthread_mutex_unlock(&g_wh_mu); return -6; }
 
         /* 2c. MLP (FC1 + GELU + FC2) */
         k_wh_layernorm<<<1, 256, 0, ctx->stream>>>(ctx->d_dec_xn, ctx->d_dec_x, L->d_mlp_ln_w, L->d_mlp_ln_b, D, ctx->eps);
-        if (wh_linear(ctx, &L->fc1_w, L->d_fc1_b, ctx->d_dec_xn, ctx->d_dec_ff, 1, 0)) return -7;
+        if (wh_linear(ctx, &L->fc1_w, L->d_fc1_b, ctx->d_dec_xn, ctx->d_dec_ff, 1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -7; }
         k_wh_gelu<<<gelu_blks, 256, 0, ctx->stream>>>(ctx->d_dec_ff, (size_t)F);
-        if (wh_linear(ctx, &L->fc2_w, L->d_fc2_b, ctx->d_dec_ff, ctx->d_dec_x, 1, 1)) return -8;
+        if (wh_linear(ctx, &L->fc2_w, L->d_fc2_b, ctx->d_dec_ff, ctx->d_dec_x, 1, 1)) { pthread_mutex_unlock(&g_wh_mu); return -8; }
     }
 
     /* 3. Final decoder LayerNorm + vocab projection -> d_logits [n_vocab] */
     k_wh_layernorm<<<1, 256, 0, ctx->stream>>>(
         ctx->d_dec_xn, ctx->d_dec_x, ctx->d_dec_ln_w, ctx->d_dec_ln_b, D, ctx->eps
     );
-    if (wh_linear(ctx, &ctx->proj_w, NULL, ctx->d_dec_xn, ctx->d_logits, 1, 0)) return -9;
+    if (wh_linear(ctx, &ctx->proj_w, NULL, ctx->d_dec_xn, ctx->d_logits, 1, 0)) { pthread_mutex_unlock(&g_wh_mu); return -9; }
 
     cudaMemcpyAsync(
         out_logits_f32, ctx->d_logits,
@@ -1640,5 +1814,608 @@ extern "C" int awzeal_whisper_decode_step(
         cudaMemcpyDeviceToHost, ctx->stream
     );
     cudaStreamSynchronize(ctx->stream);
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    int rc_dec = (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    pthread_mutex_unlock(&g_wh_mu);
+    return rc_dec;
+}
+
+/* ============================================================================
+ * 8. .audioproj.gguf Audio Projector + Chunked 300s Mel->Embedding Pipeline
+ * ============================================================================ */
+
+#define WH_MAX_AUDIO_SECONDS 300
+#define WH_MAX_MEL_FRAMES    (WH_MAX_AUDIO_SECONDS * 100) /* 30,000 frames */
+#define WH_AP_CHUNK_TOKS     1500
+
+enum WhAudioProjType {
+    AP_STACK_SWIGLU = 0,
+    AP_STACK_GELU   = 1,
+    AP_CONV_MLP     = 2
+};
+
+struct WhAudioProjCtx {
+    int ready;
+    int fd;
+    void *mmap_base;
+    size_t mmap_size;
+
+    int projector_type;
+    int sample_rate;
+    int n_mels;
+    int downsample_factor;
+    int d_in;
+    int d_hidden;
+    int d_out;
+    float rms_eps;
+    char target_arch[64];
+
+    cudaStream_t stream;
+    cublasHandle_t cublas;
+
+    float   *d_norm_w;     /* [mlp_in or d_in] */
+    WhWeight fc_up_w;      /* [d_hidden, mlp_in] */
+    float   *d_fc_up_b;
+    WhWeight fc_gate_w;    /* [d_hidden, mlp_in] (stack_swiglu only) */
+    float   *d_fc_gate_b;
+    WhWeight fc_out_w;     /* [d_out, d_hidden] */
+    float   *d_fc_out_b;
+    float   *d_conv_w;     /* [d_in, d_in, downsample] (conv_mlp only) */
+    float   *d_conv_b;     /* [d_in] */
+
+    int     cap_enc_frames;
+    int     cap_toks;
+    float  *d_enc_in;      /* [cap_enc_frames + downsample, d_in] */
+    float  *d_conv_out;    /* [cap_toks, d_in] */
+    float  *d_norm_in;     /* [cap_toks, mlp_in] */
+    float  *d_h_up;        /* [cap_toks, d_hidden] */
+    float  *d_h_gate;      /* [cap_toks, d_hidden] */
+    float  *d_out_buf;     /* [cap_toks, d_out] */
+    __half *d_x_h;         /* [cap_toks * max(mlp_in, d_hidden)] */
+    float  *d_deq_w_f32;   /* [max(d_hidden*mlp_in, d_out*d_hidden)] FP32 accum */
+    size_t  cap_deq_w;
+    size_t  vram_bytes;
+};
+
+static WhAudioProjCtx *g_ap = NULL;
+static pthread_mutex_t g_ap_mu = PTHREAD_MUTEX_INITIALIZER;
+
+__global__ void k_wh_rmsnorm(
+    const float * __restrict__ x,
+    float       * __restrict__ y,
+    const float * __restrict__ w,
+    int D, float eps
+) {
+    int t = blockIdx.x;
+    const float *xt = x + (size_t)t * (size_t)D;
+    float       *yt = y + (size_t)t * (size_t)D;
+    double sq = 0.0;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        double v = (double)xt[i];
+        sq += v * v;
+    }
+    __shared__ double s_sq[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    if (lane == 0) s_sq[wid] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double tot = 0.0;
+        int nw = blockDim.x >> 5;
+        for (int k = 0; k < nw; k++) tot += s_sq[k];
+        s_sq[0] = 1.0 / sqrt(tot / (double)D + (double)eps);
+    }
+    __syncthreads();
+    float inv_rms = (float)s_sq[0];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float nrm = xt[i] * inv_rms;
+        yt[i] = w ? (nrm * w[i]) : nrm;
+    }
+}
+
+__global__ void k_wh_swiglu(float * __restrict__ gate, const float * __restrict__ up, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        float s = g / (1.0f + expf(-g));
+        gate[i] = s * up[i];
+    }
+}
+
+/* 1D stride-k conv over [n_frames_enc, D_in] zero-padded tail -> [T_tok, D_out].
+ * w layout: [D_out, D_in, K=k] (PyTorch Conv1d / GGUF [k, D_in, D_out]).
+ * Grid: (T_tok, D_out), blockDim: 128. */
+__global__ void k_wh_conv_down_pad(
+    const float * __restrict__ x,
+    const float * __restrict__ w,
+    const float * __restrict__ b,
+    float       * __restrict__ y,
+    int D_in, int D_out, int k, int n_frames_enc, int T_tok
+) {
+    int to = blockIdx.x;
+    int oc = blockIdx.y;
+    if (to >= T_tok || oc >= D_out) return;
+    int t0 = to * k;
+    const float *w_oc = w + (size_t)oc * (size_t)D_in * (size_t)k;
+    float sum = 0.0f;
+    for (int ic = threadIdx.x; ic < D_in; ic += blockDim.x) {
+        const float *wk = w_oc + (size_t)ic * (size_t)k;
+        for (int ki = 0; ki < k; ki++) {
+            int ti = t0 + ki;
+            if (ti < n_frames_enc) {
+                sum += wk[ki] * x[(size_t)ti * (size_t)D_in + ic];
+            }
+        }
+    }
+    __shared__ float s_sum[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0) s_sum[wid] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = b ? b[oc] : 0.0f;
+        int nw = blockDim.x >> 5;
+        for (int m = 0; m < nw; m++) tot += s_sum[m];
+        y[(size_t)to * (size_t)D_out + oc] = tot;
+    }
+}
+
+static int wh_ap_linear(
+    WhAudioProjCtx *ap, const WhWeight *w, const float *d_bias,
+    const float *d_x, float *d_y, int T
+) {
+    int N = (int)w->rows;
+    int K = (int)w->cols;
+    size_t nelem = (size_t)N * (size_t)K;
+    if (ap->d_deq_w_f32 && nelem <= ap->cap_deq_w) {
+        int f_blks = (int)((nelem + 255u) / 256u);
+        k_wh_f16_to_f32<<<f_blks, 256, 0, ap->stream>>>(
+            (const __half *)w->d_ptr, ap->d_deq_w_f32, nelem
+        );
+        float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t st = cublasGemmEx(
+            ap->cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            N, T, K,
+            &alpha,
+            ap->d_deq_w_f32, CUDA_R_32F, K,
+            d_x, CUDA_R_32F, K,
+            &beta,
+            d_y, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F_PEDANTIC,
+            CUBLAS_GEMM_DEFAULT
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return -1;
+    } else {
+        size_t x_elems = (size_t)T * (size_t)K;
+        int x_blks = (int)((x_elems + 255u) / 256u);
+        k_wh_f32_to_f16<<<x_blks, 256, 0, ap->stream>>>(d_x, ap->d_x_h, x_elems);
+
+        float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t st = cublasGemmEx(
+            ap->cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            N, T, K,
+            &alpha,
+            (const __half *)w->d_ptr, CUDA_R_16F, K,
+            ap->d_x_h, CUDA_R_16F, K,
+            &beta,
+            d_y, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return -1;
+    }
+    if (d_bias) {
+        size_t tot = (size_t)T * (size_t)N;
+        int blks = (int)((tot + 255u) / 256u);
+        k_wh_add_bias<<<blks, 256, 0, ap->stream>>>(d_y, d_bias, T, N);
+    }
+    return 0;
+}
+
+static void wh_ap_free_unlocked(WhAudioProjCtx *ap) {
+    if (!ap) return;
+    if (ap->stream) cudaStreamSynchronize(ap->stream);
+    if (ap->d_norm_w)    cudaFree(ap->d_norm_w);
+    wh_free_weight(&ap->fc_up_w);
+    if (ap->d_fc_up_b)   cudaFree(ap->d_fc_up_b);
+    wh_free_weight(&ap->fc_gate_w);
+    if (ap->d_fc_gate_b) cudaFree(ap->d_fc_gate_b);
+    wh_free_weight(&ap->fc_out_w);
+    if (ap->d_fc_out_b)  cudaFree(ap->d_fc_out_b);
+    if (ap->d_conv_w)    cudaFree(ap->d_conv_w);
+    if (ap->d_conv_b)    cudaFree(ap->d_conv_b);
+    if (ap->d_enc_in)    cudaFree(ap->d_enc_in);
+    if (ap->d_conv_out)  cudaFree(ap->d_conv_out);
+    if (ap->d_norm_in)   cudaFree(ap->d_norm_in);
+    if (ap->d_h_up)      cudaFree(ap->d_h_up);
+    if (ap->d_h_gate)    cudaFree(ap->d_h_gate);
+    if (ap->d_out_buf)   cudaFree(ap->d_out_buf);
+    if (ap->d_x_h)       cudaFree(ap->d_x_h);
+    if (ap->d_deq_w_f32) cudaFree(ap->d_deq_w_f32);
+    if (ap->cublas) cublasDestroy(ap->cublas);
+    if (ap->stream) cudaStreamDestroy(ap->stream);
+    if (ap->mmap_base && ap->mmap_base != MAP_FAILED) munmap(ap->mmap_base, ap->mmap_size);
+    if (ap->fd >= 0) close(ap->fd);
+    free(ap);
+}
+
+static int wh_parse_ap_gguf(WhAudioProjCtx *ap, WhTensorDesc **out_ts, size_t *out_n) {
+    WhMmapCur cur = { (const uint8_t *)ap->mmap_base, ap->mmap_size, 0 };
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (cur_u32(&cur, &magic) != 0 || magic != WH_GGUF_MAGIC ||
+        cur_u32(&cur, &version) != 0 || version < 2 || version > 3 ||
+        cur_u64(&cur, &n_tensors) != 0 || cur_u64(&cur, &n_kv) != 0) {
+        return -1;
+    }
+
+    uint32_t alignment = 32;
+    char key[256];
+    char strval[256];
+    for (uint64_t i = 0; i < n_kv; i++) {
+        uint32_t vt = 0;
+        if (cur_gguf_str(&cur, key, sizeof(key)) != 0 || cur_u32(&cur, &vt) != 0) return -2;
+        int64_t iv = 0;
+        if (strcmp(key, "general.alignment") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            if (iv > 0) alignment = (uint32_t)iv;
+        } else if (strcmp(key, "general.architecture") == 0) {
+            if (vt != WH_GT_STRING || cur_gguf_str(&cur, strval, sizeof(strval)) != 0) return -3;
+            if (strcmp(strval, "awzeal_audioproj") != 0) return -14;
+        } else if (strcmp(key, "audio.target_arch") == 0) {
+            if (vt != WH_GT_STRING || cur_gguf_str(&cur, ap->target_arch, sizeof(ap->target_arch)) != 0) return -3;
+        } else if (strcmp(key, "audio.projector_type") == 0) {
+            if (vt != WH_GT_STRING || cur_gguf_str(&cur, strval, sizeof(strval)) != 0) return -3;
+            if (strcmp(strval, "stack_swiglu") == 0) ap->projector_type = AP_STACK_SWIGLU;
+            else if (strcmp(strval, "stack_gelu") == 0) ap->projector_type = AP_STACK_GELU;
+            else if (strcmp(strval, "conv_mlp") == 0) ap->projector_type = AP_CONV_MLP;
+            else return -15;
+        } else if (strcmp(key, "audio.sample_rate") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->sample_rate = (int)iv;
+        } else if (strcmp(key, "audio.n_mels") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->n_mels = (int)iv;
+        } else if (strcmp(key, "audio.downsample_factor") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->downsample_factor = (int)iv;
+        } else if (strcmp(key, "audio.d_in") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->d_in = (int)iv;
+        } else if (strcmp(key, "audio.d_hidden") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->d_hidden = (int)iv;
+        } else if (strcmp(key, "audio.d_out") == 0) {
+            if (cur_gguf_int(&cur, vt, &iv)) return -3;
+            ap->d_out = (int)iv;
+        } else {
+            if (cur_gguf_skip_val(&cur, vt) != 0) return -4;
+        }
+    }
+
+    if (ap->n_mels <= 0 || ap->downsample_factor <= 0 ||
+        ap->d_in <= 0 || ap->d_hidden <= 0 || ap->d_out <= 0) {
+        return -16;
+    }
+
+    WhTensorDesc *ts = (WhTensorDesc *)calloc((size_t)n_tensors, sizeof(WhTensorDesc));
+    if (!ts) return -5;
+    uint64_t *offs = (uint64_t *)calloc((size_t)n_tensors, sizeof(uint64_t));
+    if (!offs) { free(ts); return -5; }
+
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        WhTensorDesc *td = &ts[i];
+        if (cur_gguf_str(&cur, td->name, sizeof(td->name)) != 0 ||
+            cur_u32(&cur, &td->n_dims) != 0 || td->n_dims > 4) {
+            free(offs); free(ts); return -6;
+        }
+        uint64_t nelem = 1;
+        for (uint32_t d = 0; d < td->n_dims; d++) {
+            if (cur_u64(&cur, &td->ne[d]) != 0) { free(offs); free(ts); return -6; }
+            nelem *= td->ne[d];
+        }
+        if (cur_u32(&cur, &td->type) != 0 || cur_u64(&cur, &offs[i]) != 0) {
+            free(offs); free(ts); return -6;
+        }
+        td->nbytes = wh_calc_nbytes(td->type, nelem);
+    }
+
+    size_t data_base = ((cur.pos + (size_t)alignment - 1u) / (size_t)alignment) * (size_t)alignment;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        size_t off = data_base + (size_t)offs[i];
+        if (off + ts[i].nbytes > cur.size) {
+            free(offs); free(ts); return -7;
+        }
+        ts[i].data = cur.base + off;
+    }
+
+    free(offs);
+    *out_ts = ts;
+    *out_n  = (size_t)n_tensors;
+    return 0;
+}
+
+extern "C" void awzeal_audioproj_free(void) {
+    pthread_mutex_lock(&g_ap_mu);
+    if (g_ap) {
+        wh_ap_free_unlocked(g_ap);
+        g_ap = NULL;
+    }
+    pthread_mutex_unlock(&g_ap_mu);
+}
+
+extern "C" int awzeal_audioproj_load(const char *gguf_path) {
+    if (!gguf_path || !*gguf_path) return -1;
+    int fd = open(gguf_path, O_RDONLY);
+    if (fd < 0) return -2;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16) { close(fd); return -3; }
+    void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) { close(fd); return -4; }
+
+    WhAudioProjCtx *ap = (WhAudioProjCtx *)calloc(1, sizeof(WhAudioProjCtx));
+    if (!ap) { munmap(mapped, (size_t)st.st_size); close(fd); return -5; }
+    ap->fd = fd;
+    ap->mmap_base = mapped;
+    ap->mmap_size = (size_t)st.st_size;
+    ap->projector_type = AP_STACK_SWIGLU;
+    ap->sample_rate = 16000;
+    ap->n_mels = 128;
+    ap->downsample_factor = 4;
+    ap->rms_eps = 1e-6f;
+
+    WhTensorDesc *ts = NULL;
+    size_t n_tensors = 0;
+    int prc = wh_parse_ap_gguf(ap, &ts, &n_tensors);
+    if (prc != 0 || !ts || n_tensors == 0) {
+        if (ts) free(ts);
+        wh_ap_free_unlocked(ap);
+        return prc ? prc : -6;
+    }
+
+    if (cudaStreamCreateWithFlags(&ap->stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cublasCreate(&ap->cublas) != CUBLAS_STATUS_SUCCESS) {
+        free(ts); wh_ap_free_unlocked(ap); return -7;
+    }
+    cublasSetStream(ap->cublas, ap->stream);
+
+    if (wh_upload_f32(wh_find(ts, n_tensors, "audio_proj.norm.weight"), &ap->d_norm_w, &ap->vram_bytes) ||
+        wh_upload_weight(wh_find(ts, n_tensors, "audio_proj.fc_up.weight"), 0, &ap->fc_up_w, &ap->vram_bytes) ||
+        wh_upload_weight(wh_find(ts, n_tensors, "audio_proj.fc_out.weight"), 0, &ap->fc_out_w, &ap->vram_bytes)) {
+        free(ts); wh_ap_free_unlocked(ap); return -8;
+    }
+    const WhTensorDesc *tb_up  = wh_find(ts, n_tensors, "audio_proj.fc_up.bias");
+    const WhTensorDesc *tb_out = wh_find(ts, n_tensors, "audio_proj.fc_out.bias");
+    if (tb_up  && wh_upload_f32(tb_up,  &ap->d_fc_up_b,  &ap->vram_bytes)) { free(ts); wh_ap_free_unlocked(ap); return -8; }
+    if (tb_out && wh_upload_f32(tb_out, &ap->d_fc_out_b, &ap->vram_bytes)) { free(ts); wh_ap_free_unlocked(ap); return -8; }
+
+    if (ap->projector_type == AP_STACK_SWIGLU) {
+        if (wh_upload_weight(wh_find(ts, n_tensors, "audio_proj.fc_gate.weight"), 0, &ap->fc_gate_w, &ap->vram_bytes)) {
+            free(ts); wh_ap_free_unlocked(ap); return -9;
+        }
+        const WhTensorDesc *tb_g = wh_find(ts, n_tensors, "audio_proj.fc_gate.bias");
+        if (tb_g && wh_upload_f32(tb_g, &ap->d_fc_gate_b, &ap->vram_bytes)) {
+            free(ts); wh_ap_free_unlocked(ap); return -9;
+        }
+    } else if (ap->projector_type == AP_CONV_MLP) {
+        if (wh_upload_f32(wh_find(ts, n_tensors, "audio_proj.conv_down.weight"), &ap->d_conv_w, &ap->vram_bytes)) {
+            free(ts); wh_ap_free_unlocked(ap); return -9;
+        }
+        const WhTensorDesc *tb_c = wh_find(ts, n_tensors, "audio_proj.conv_down.bias");
+        if (tb_c && wh_upload_f32(tb_c, &ap->d_conv_b, &ap->vram_bytes)) {
+            free(ts); wh_ap_free_unlocked(ap); return -9;
+        }
+    }
+
+    int k = ap->downsample_factor;
+    int mlp_in = (ap->projector_type == AP_CONV_MLP) ? ap->d_hidden : (ap->d_in * k);
+    if ((int)ap->fc_up_w.cols != mlp_in || (int)ap->fc_up_w.rows != ap->d_hidden ||
+        (int)ap->fc_out_w.cols != ap->d_hidden || (int)ap->fc_out_w.rows != ap->d_out) {
+        free(ts); wh_ap_free_unlocked(ap); return -10;
+    }
+
+    ap->cap_toks = WH_AP_CHUNK_TOKS;
+    ap->cap_enc_frames = ap->cap_toks * k;
+    int max_x = (mlp_in > ap->d_hidden) ? mlp_in : ap->d_hidden;
+    size_t w1_elems = (size_t)ap->d_hidden * (size_t)mlp_in;
+    size_t w2_elems = (size_t)ap->d_out * (size_t)ap->d_hidden;
+    ap->cap_deq_w = (w1_elems > w2_elems) ? w1_elems : w2_elems;
+    int conv_out_dim = (ap->projector_type == AP_CONV_MLP) ? ap->d_hidden : ap->d_in;
+    if (wh_alloc_gpu((void **)&ap->d_enc_in,    (size_t)ap->cap_enc_frames * (size_t)ap->d_in * sizeof(float), &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_conv_out,  (size_t)ap->cap_toks * (size_t)conv_out_dim * sizeof(float), &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_norm_in,   (size_t)ap->cap_toks * (size_t)mlp_in * sizeof(float),       &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_h_up,      (size_t)ap->cap_toks * (size_t)ap->d_hidden * sizeof(float), &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_h_gate,    (size_t)ap->cap_toks * (size_t)ap->d_hidden * sizeof(float), &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_out_buf,   (size_t)ap->cap_toks * (size_t)ap->d_out * sizeof(float),    &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_x_h,       (size_t)ap->cap_toks * (size_t)max_x * sizeof(__half),       &ap->vram_bytes) ||
+        wh_alloc_gpu((void **)&ap->d_deq_w_f32, ap->cap_deq_w * sizeof(float),                               &ap->vram_bytes)) {
+        free(ts); wh_ap_free_unlocked(ap); return -11;
+    }
+
+    free(ts);
+    ap->ready = 1;
+
+    pthread_mutex_lock(&g_ap_mu);
+    if (g_ap) wh_ap_free_unlocked(g_ap);
+    g_ap = ap;
+    pthread_mutex_unlock(&g_ap_mu);
+    return 0;
+}
+
+extern "C" int awzeal_audioproj_is_ready(void) {
+    pthread_mutex_lock(&g_ap_mu);
+    int r = (g_ap && g_ap->ready) ? 1 : 0;
+    pthread_mutex_unlock(&g_ap_mu);
+    return r;
+}
+
+extern "C" size_t awzeal_audioproj_vram_bytes(void) {
+    pthread_mutex_lock(&g_ap_mu);
+    size_t b = (g_ap && g_ap->ready) ? g_ap->vram_bytes : 0;
+    pthread_mutex_unlock(&g_ap_mu);
+    return b;
+}
+
+extern "C" int awzeal_audioproj_dims(
+    int *out_n_mels, int *out_downsample, int *out_d_in, int *out_d_hidden, int *out_d_out
+) {
+    pthread_mutex_lock(&g_ap_mu);
+    if (!g_ap || !g_ap->ready) {
+        pthread_mutex_unlock(&g_ap_mu);
+        return -1;
+    }
+    if (out_n_mels)     *out_n_mels     = g_ap->n_mels;
+    if (out_downsample) *out_downsample = g_ap->downsample_factor;
+    if (out_d_in)       *out_d_in       = g_ap->d_in;
+    if (out_d_hidden)   *out_d_hidden   = g_ap->d_hidden;
+    if (out_d_out)      *out_d_out      = g_ap->d_out;
+    pthread_mutex_unlock(&g_ap_mu);
+    return 0;
+}
+
+static int wh_ap_forward_unlocked(
+    WhAudioProjCtx *ap, const float *enc_f32, int n_frames_enc, float *out_llm_emb_f32, int *out_n_toks
+) {
+    if (!ap || !ap->ready || !enc_f32 || !out_llm_emb_f32 || n_frames_enc <= 0) return -1;
+    int k = ap->downsample_factor;
+    int D = ap->d_in;
+    int mlp_in = (ap->projector_type == AP_CONV_MLP) ? ap->d_hidden : (D * k);
+    int done_enc = 0;
+    int done_tok = 0;
+    int max_enc_step = ap->cap_toks * k; /* divisible by k */
+
+    while (done_enc < n_frames_enc) {
+        int c_enc = n_frames_enc - done_enc;
+        if (c_enc > max_enc_step) c_enc = max_enc_step;
+        int t_tok = (c_enc + k - 1) / k;
+        int padded_enc = t_tok * k;
+
+        if (ap->projector_type != AP_CONV_MLP) {
+            if (padded_enc > c_enc) {
+                cudaMemsetAsync(
+                    ap->d_enc_in + (size_t)c_enc * (size_t)D, 0,
+                    (size_t)(padded_enc - c_enc) * (size_t)D * sizeof(float), ap->stream
+                );
+            }
+            cudaMemcpyAsync(
+                ap->d_enc_in, enc_f32 + (size_t)done_enc * (size_t)D,
+                (size_t)c_enc * (size_t)D * sizeof(float), cudaMemcpyHostToDevice, ap->stream
+            );
+            k_wh_rmsnorm<<<t_tok, 256, 0, ap->stream>>>(
+                ap->d_enc_in, ap->d_norm_in, ap->d_norm_w, mlp_in, ap->rms_eps
+            );
+        } else {
+            cudaMemcpyAsync(
+                ap->d_enc_in, enc_f32 + (size_t)done_enc * (size_t)D,
+                (size_t)c_enc * (size_t)D * sizeof(float), cudaMemcpyHostToDevice, ap->stream
+            );
+            dim3 g_cd(t_tok, ap->d_hidden);
+            k_wh_conv_down_pad<<<g_cd, 128, 0, ap->stream>>>(
+                ap->d_enc_in, ap->d_conv_w, ap->d_conv_b, ap->d_conv_out, D, ap->d_hidden, k, c_enc, t_tok
+            );
+            k_wh_rmsnorm<<<t_tok, 256, 0, ap->stream>>>(
+                ap->d_conv_out, ap->d_norm_in, ap->d_norm_w, mlp_in, ap->rms_eps
+            );
+        }
+
+        if (wh_ap_linear(ap, &ap->fc_up_w, ap->d_fc_up_b, ap->d_norm_in, ap->d_h_up, t_tok)) return -2;
+        size_t hid_elems = (size_t)t_tok * (size_t)ap->d_hidden;
+        int h_blks = (int)((hid_elems + 255u) / 256u);
+        if (ap->projector_type == AP_STACK_SWIGLU) {
+            if (wh_ap_linear(ap, &ap->fc_gate_w, ap->d_fc_gate_b, ap->d_norm_in, ap->d_h_gate, t_tok)) return -3;
+            k_wh_swiglu<<<h_blks, 256, 0, ap->stream>>>(ap->d_h_gate, ap->d_h_up, hid_elems);
+            if (wh_ap_linear(ap, &ap->fc_out_w, ap->d_fc_out_b, ap->d_h_gate, ap->d_out_buf, t_tok)) return -4;
+        } else {
+            k_wh_gelu<<<h_blks, 256, 0, ap->stream>>>(ap->d_h_up, hid_elems);
+            if (wh_ap_linear(ap, &ap->fc_out_w, ap->d_fc_out_b, ap->d_h_up, ap->d_out_buf, t_tok)) return -4;
+        }
+
+        cudaMemcpyAsync(
+            out_llm_emb_f32 + (size_t)done_tok * (size_t)ap->d_out,
+            ap->d_out_buf,
+            (size_t)t_tok * (size_t)ap->d_out * sizeof(float),
+            cudaMemcpyDeviceToHost, ap->stream
+        );
+        done_enc += c_enc;
+        done_tok += t_tok;
+    }
+
+    cudaStreamSynchronize(ap->stream);
+    if (out_n_toks) *out_n_toks = done_tok;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -5;
+}
+
+extern "C" int awzeal_audioproj_forward(const float *enc_f32, int n_frames_enc, float *out_llm_emb_f32) {
+    pthread_mutex_lock(&g_ap_mu);
+    int dummy = 0;
+    int rc = wh_ap_forward_unlocked(g_ap, enc_f32, n_frames_enc, out_llm_emb_f32, &dummy);
+    pthread_mutex_unlock(&g_ap_mu);
+    return rc;
+}
+
+extern "C" int awzeal_audio_encode_mel(
+    const float *mel_f32, int n_mels, int n_frames,
+    float *out_llm_emb_f32, int *out_n_toks
+) {
+    if (!mel_f32 || !out_llm_emb_f32 || n_frames <= 0 || n_frames > WH_MAX_MEL_FRAMES) return -2;
+
+    pthread_mutex_lock(&g_wh_mu);
+    pthread_mutex_lock(&g_ap_mu);
+    if (!g_wh || !g_wh->ready || !g_ap || !g_ap->ready) {
+        pthread_mutex_unlock(&g_ap_mu);
+        pthread_mutex_unlock(&g_wh_mu);
+        return -1;
+    }
+    if (n_mels != g_wh->n_mels || n_mels != g_ap->n_mels || g_wh->d_model != g_ap->d_in) {
+        pthread_mutex_unlock(&g_ap_mu);
+        pthread_mutex_unlock(&g_wh_mu);
+        return -3;
+    }
+
+    int chunk_cap = g_wh->cap_mel_frames;
+    int max_enc_per_chunk = g_wh->n_audio_ctx;
+    int D = g_wh->d_model;
+    float *h_chunk_mel = (float *)malloc((size_t)n_mels * (size_t)chunk_cap * sizeof(float));
+    float *h_chunk_enc = (float *)malloc((size_t)max_enc_per_chunk * (size_t)D * sizeof(float));
+    if (!h_chunk_mel || !h_chunk_enc) {
+        free(h_chunk_mel);
+        free(h_chunk_enc);
+        pthread_mutex_unlock(&g_ap_mu);
+        pthread_mutex_unlock(&g_wh_mu);
+        return -4;
+    }
+
+    int total_toks = 0;
+    int rc = 0;
+    for (int c_off = 0; c_off < n_frames; c_off += chunk_cap) {
+        int c_len = n_frames - c_off;
+        if (c_len > chunk_cap) c_len = chunk_cap;
+        /* Pad odd tail frame count cleanly to even frames for Whisper stride-2 conv2 */
+        int c_len_pad = (c_len & 1) ? ((c_len + 1 <= chunk_cap) ? (c_len + 1) : c_len) : c_len;
+        for (int m = 0; m < n_mels; m++) {
+            float *dst = h_chunk_mel + (size_t)m * (size_t)c_len_pad;
+            const float *src = mel_f32 + (size_t)m * (size_t)n_frames + (size_t)c_off;
+            memcpy(dst, src, (size_t)c_len * sizeof(float));
+            if (c_len_pad > c_len) dst[c_len] = 0.0f;
+        }
+        rc = wh_ctx_encode_unlocked(g_wh, h_chunk_mel, n_mels, c_len_pad, h_chunk_enc);
+        if (rc != 0) { rc -= 20; break; }
+        int t_enc_chunk = g_wh->cur_enc_frames;
+        int t_tok_chunk = 0;
+        rc = wh_ap_forward_unlocked(
+            g_ap, h_chunk_enc, t_enc_chunk,
+            out_llm_emb_f32 + (size_t)total_toks * (size_t)g_ap->d_out, &t_tok_chunk
+        );
+        if (rc != 0) { rc -= 40; break; }
+        total_toks += t_tok_chunk;
+    }
+
+    free(h_chunk_mel);
+    free(h_chunk_enc);
+    pthread_mutex_unlock(&g_ap_mu);
+    pthread_mutex_unlock(&g_wh_mu);
+    if (rc == 0 && out_n_toks) *out_n_toks = total_toks;
+    return rc;
 }

@@ -1741,3 +1741,176 @@ async fn worldmodel_unconfigured_returns_503() {
     let (status, _) = http_post_raw(addr, "/v1/stillness/eval", &[], &json!({})).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn audio_fail_closed_and_mock_multimodal_pipeline() {
+    use base64::Engine as _;
+
+    // 1. Audio input without --audio-proj fails closed with 400 audio_unavailable
+    let (addr_no_aud, sched_no_aud, srv_no_aud) = start_mock_server(2, 1, 128, 32, 1, 1).await;
+    let (st, raw) = http_post_raw(
+        addr_no_aud,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "transcribe"},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "pcm16"}}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let err: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(err["error"]["code"], "audio_unavailable");
+    srv_no_aud.shutdown().await;
+    sched_no_aud.shutdown();
+
+    // 2. Audio-enabled mock backend validates bad formats / remote URLs AND serves valid WAV clips
+    let backend = MockBackend::new(2, 512, 64, KvQuant::Tq2, 1, 1, true).with_audio(
+        zeal_ffi::ffi::AudioProjDims {
+            n_mels: 80,
+            downsample: 4,
+            d_in: 512,
+            d_hidden: 2048,
+            d_out: 2048,
+        },
+    );
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 64,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 4,
+            min_tokens: 64,
+        },
+        loop_steer: LoopSteerConfig::default(),
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+        worldmodel: None,
+        stillness: None,
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    let (st_h, health) = http_get_json(addr, "/health").await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert_eq!(health["audio"], true);
+    assert_eq!(health["audio_ready"], true);
+
+    // Reject http:// audio URL
+    let (st_url, raw_url) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "https://example.com/clip.wav", "format": "wav"}
+                }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st_url, StatusCode::BAD_REQUEST);
+    let err_url: Value = serde_json::from_slice(&raw_url).unwrap();
+    assert_eq!(err_url["error"]["code"], "invalid_audio_input");
+
+    // Reject corrupt base64
+    let (st_bad, raw_bad) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "!!!not-base64!!!", "format": "wav"}
+                }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    let err_bad: Value = serde_json::from_slice(&raw_bad).unwrap();
+    assert_eq!(err_bad["error"]["code"], "invalid_audio_input");
+
+    // Build minimal 0.5s 16 kHz mono WAV PCM16 -> 50 mel frames -> 7 audio tokens
+    let n_samp = 8000usize;
+    let data_bytes = (n_samp * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + n_samp * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&32000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..n_samp {
+        let s = ((i as f32 * 0.05).sin() * 8000.0) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+
+    // Valid WAV succeeds AND bypasses PrefixKV insert even when prompt repeats
+    for _ in 0..2 {
+        let (st_ok, raw_ok) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            &[],
+            &json!({
+                "model": "aitherzeal-35b",
+                "max_tokens": 16,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Listen carefully to this prompt and repeat what you hear cleanly."},
+                        {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+                    ]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        let resp: Value = serde_json::from_slice(&raw_ok).unwrap();
+        assert!(!resp["choices"][0]["message"]["content"].as_str().unwrap_or("").is_empty());
+    }
+    let (_, stats_json) = http_get_json(addr, "/stats").await;
+    assert_eq!(stats_json["prefix_kv"]["policy_hits"].as_u64().unwrap_or(0), 0);
+
+    srv.shutdown().await;
+    sched.shutdown();
+}

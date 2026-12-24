@@ -58,6 +58,29 @@ const ALWAYS_SPECIAL_TOKENS: &[&str] = &[
     "<|vision_end|>",
     "<|image_pad|>",
     "<|video_pad|>",
+    "<|audio_start|>",
+    "<|audio_pad|>",
+    "<|audio_end|>",
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[BEGIN_AUDIO]",
+    "[AUDIO]",
+    "[TOOL_CALLS]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
 ];
 
 // ---------------------------------------------------------------------------
@@ -332,6 +355,8 @@ pub struct Qwen4Tokenizer {
     decoded_table: Vec<DecodedPiece>,
     piece_cache: RwLock<FxHashMap<String, Vec<i32>>>,
     eos_id: i32,
+    bos_id: Option<i32>,
+    is_mistral3: bool,
     stop_ids: Vec<i32>,
 }
 
@@ -444,6 +469,83 @@ impl Qwen4Tokenizer {
             }
         }
 
+        let is_mistral3 =
+            tok_to_id.contains_key("[INST]") && tok_to_id.contains_key("[/INST]");
+        let bos_id = if is_mistral3 {
+            tok_to_id.get("<s>").copied()
+        } else {
+            tok_to_id
+                .get("<｜begin▁of▁sentence｜>")
+                .or_else(|| tok_to_id.get("<s>"))
+                .copied()
+        };
+
+        // Allocate distinct reserved/padding slots for Qwen4/DeepSeek4 multimodal special tokens
+        // when missing from the GGUF vocabulary (never needed for Mistral-3 Tekken, which natively
+        // defines [IMG]/[IMG_BREAK]/[IMG_END]/[BEGIN_AUDIO]/[AUDIO]).
+        let mut allocated_specials: HashMap<usize, String> = HashMap::new();
+        if !is_mistral3 {
+            let mut used_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+            used_ids.insert(eos_id);
+            if let Some(b) = bos_id {
+                used_ids.insert(b);
+            }
+            for &id in specials.values() {
+                used_ids.insert(id);
+            }
+            for &st in &["<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>"] {
+                if let Some(&id) = tok_to_id.get(st) {
+                    used_ids.insert(id);
+                }
+            }
+            for &mm_tok in &[
+                "<|audio_start|>",
+                "<|audio_pad|>",
+                "<|audio_end|>",
+                "<|vision_start|>",
+                "<|image_pad|>",
+                "<|vision_end|>",
+            ] {
+                if specials.contains_key(mm_tok) || tok_to_id.contains_key(mm_tok) {
+                    continue;
+                }
+                let mut picked: Option<usize> = None;
+                for i in (0..tokens.len()).rev() {
+                    let id = i as i32;
+                    if used_ids.contains(&id) {
+                        continue;
+                    }
+                    let t = tokens[i].as_str();
+                    if t.is_empty()
+                        || t.starts_with("[PAD")
+                        || t.starts_with("<|reserved")
+                        || t.starts_with("<|extra")
+                        || t.starts_with("<｜unused")
+                    {
+                        picked = Some(i);
+                        break;
+                    }
+                }
+                if picked.is_none() && tokens.len() >= 1024 {
+                    let floor = tokens.len().saturating_sub(256);
+                    for i in (floor..tokens.len()).rev() {
+                        let id = i as i32;
+                        if !used_ids.contains(&id) {
+                            picked = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(slot_idx) = picked {
+                    let id = slot_idx as i32;
+                    used_ids.insert(id);
+                    specials.insert(mm_tok.to_string(), id);
+                    tok_to_id.insert(mm_tok.to_string(), id);
+                    allocated_specials.insert(slot_idx, mm_tok.to_string());
+                }
+            }
+        }
+
         let mut sorted_specials: Vec<(&String, &i32)> = specials.iter().collect();
         sorted_specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
 
@@ -461,8 +563,10 @@ impl Qwen4Tokenizer {
 
         // Precompute per-token byte/special table for O(1) decoding & streaming detokenization.
         let mut decoded_table = Vec::with_capacity(tokens.len());
-        for tok in tokens {
-            if specials.contains_key(tok) {
+        for (idx, tok) in tokens.iter().enumerate() {
+            if let Some(alloc_sp) = allocated_specials.get(&idx) {
+                decoded_table.push(DecodedPiece::Special(alloc_sp.clone()));
+            } else if specials.contains_key(tok) {
                 decoded_table.push(DecodedPiece::Special(tok.clone()));
             } else {
                 let mut buf = Vec::with_capacity(tok.len());
@@ -480,8 +584,15 @@ impl Qwen4Tokenizer {
         }
 
         let mut stop_ids = vec![eos_id];
-        for &st in &["<|im_end|>", "<|endoftext|>"] {
+        for &st in &["<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>"] {
             if let Some(&id) = tok_to_id.get(st) {
+                if !stop_ids.contains(&id) {
+                    stop_ids.push(id);
+                }
+            }
+        }
+        if is_mistral3 {
+            if let Some(&id) = tok_to_id.get("</s>") {
                 if !stop_ids.contains(&id) {
                     stop_ids.push(id);
                 }
@@ -503,6 +614,8 @@ impl Qwen4Tokenizer {
             decoded_table,
             piece_cache: RwLock::new(FxHashMap::default()),
             eos_id,
+            bos_id,
+            is_mistral3,
             stop_ids,
         })
     }
@@ -518,8 +631,34 @@ impl Qwen4Tokenizer {
     }
 
     #[inline]
+    pub fn bos_id(&self) -> Option<i32> {
+        self.bos_id
+    }
+
+    #[inline]
+    pub fn is_mistral3(&self) -> bool {
+        self.is_mistral3
+    }
+
+    #[inline]
     pub fn stop_ids(&self) -> &[i32] {
         &self.stop_ids
+    }
+
+    /// Format chat messages using the active model's chat template (Mistral-3 Tekken when
+    /// `is_mistral3()`, otherwise Qwen4 ChatML).
+    pub fn format_chat_messages(
+        &self,
+        messages: &[ChatMessage],
+        enable_thinking: bool,
+        tools: Option<&[serde_json::Value]>,
+        allow_vision: bool,
+    ) -> Result<String> {
+        if self.is_mistral3 {
+            format_mistral3_messages(messages, tools, allow_vision)
+        } else {
+            format_qwen4_messages(messages, enable_thinking, tools, allow_vision)
+        }
     }
 
     #[inline]
@@ -1197,6 +1336,130 @@ pub fn format_qwen4_messages(
     Ok(parts.concat())
 }
 
+/// Format an OpenAI messages list into the exact Mistral-3 Tekken template:
+/// `<s>` (`bos_id`, 1), optional `[SYSTEM_PROMPT]` (17) + text + `[/SYSTEM_PROMPT]` (18),
+/// `[INST]` (3) + user + `[/INST]` (4), assistant + `</s>` (2).
+pub fn format_mistral3_messages(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    allow_vision: bool,
+) -> Result<String> {
+    let mut sys_chunks: Vec<String> = Vec::new();
+    for msg in messages {
+        if !allow_vision && message_contains_vision_input(msg) {
+            return Err(ZealError::VisionUnavailable(
+                "Vision input (`image_url`) is not supported because this text-only engine has no `mmproj` loaded."
+                    .into(),
+            ));
+        }
+        if msg.role.trim().eq_ignore_ascii_case("system") {
+            let txt = extract_content_text(msg.content.as_ref(), false);
+            if !txt.is_empty() {
+                sys_chunks.push(txt);
+            }
+        }
+    }
+    if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        let tool_lines = tool_list
+            .iter()
+            .map(json_to_python_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        sys_chunks.push(format!("Available tools (JSON schema):\n{tool_lines}"));
+    }
+
+    let mut out = String::from("<s>");
+    if !sys_chunks.is_empty() {
+        out.push_str("[SYSTEM_PROMPT]");
+        out.push_str(&sys_chunks.join("\n\n"));
+        out.push_str("[/SYSTEM_PROMPT]");
+    }
+
+    for msg in messages {
+        let role = {
+            let r = msg.role.trim();
+            if r.is_empty() { "user" } else { r }
+        };
+        if role.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        let mut content = extract_content_text(msg.content.as_ref(), false);
+        if allow_vision {
+            let mut n_imgs = msg.images.as_ref().map(|v| v.len()).unwrap_or(0);
+            if let Some(serde_json::Value::Array(parts)) = &msg.content {
+                for p in parts {
+                    if let Some(obj) = p.as_object() {
+                        let ptype = obj
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if is_vision_part_type(&ptype)
+                            || obj.contains_key("image_url")
+                            || obj.contains_key("image")
+                        {
+                            n_imgs += 1;
+                        }
+                    }
+                }
+            }
+            if n_imgs > 0 {
+                let prefix = "[IMG][IMG_END]".repeat(n_imgs);
+                content.insert_str(0, &prefix);
+            }
+        }
+
+        if role.eq_ignore_ascii_case("assistant") {
+            if let Some(tc_list) = msg.tool_calls.as_ref().filter(|v| !v.is_empty()) {
+                let mut tc_blocks = Vec::with_capacity(tc_list.len());
+                for tc in tc_list {
+                    if let Some(fn_obj) = tc.get("function").and_then(|v| v.as_object()) {
+                        let fn_name = fn_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let fn_args_val = match fn_obj.get("arguments") {
+                            Some(serde_json::Value::String(s)) => {
+                                serde_json::from_str::<serde_json::Value>(s)
+                                    .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                            }
+                            Some(v) => v.clone(),
+                            None => serde_json::Value::Object(serde_json::Map::new()),
+                        };
+                        let name_json =
+                            serde_json::to_string(fn_name).unwrap_or_else(|_| "\"\"".into());
+                        let args_json = json_to_python_string(&fn_args_val);
+                        tc_blocks.push(format!(
+                            "<tool_call>\n{{\"name\": {name_json}, \"arguments\": {args_json}}}\n</tool_call>"
+                        ));
+                    }
+                }
+                if !tc_blocks.is_empty() {
+                    let joined = tc_blocks.join("\n");
+                    if content.trim().is_empty() {
+                        content = joined;
+                    } else {
+                        content = format!("{content}\n{joined}").trim().to_string();
+                    }
+                }
+            }
+            out.push_str(&content);
+            out.push_str("</s>");
+        } else if role.eq_ignore_ascii_case("tool") {
+            out.push_str("[INST]<tool_response>\n");
+            out.push_str(&content);
+            out.push_str("\n</tool_response>[/INST]");
+        } else {
+            out.push_str("[INST]");
+            out.push_str(&content);
+            out.push_str("[/INST]");
+        }
+    }
+
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // `<think>` and `<tool_call>` extraction (batch & streaming)
 // ---------------------------------------------------------------------------
@@ -1747,5 +2010,109 @@ mod tests {
         let out = format_qwen4_messages(&msgs, false, None, false).unwrap();
         assert!(!out.contains("Ignored"));
         assert!(out.contains("<|im_start|>assistant\nHi<|im_end|>\n"));
+    }
+
+    #[test]
+    fn allocates_distinct_audio_and_vision_special_ids_when_missing() {
+        let mut tokens = Vec::with_capacity(140);
+        for i in 0..130 {
+            tokens.push(format!("tok_{i}"));
+        }
+        tokens.push("<|endoftext|>".to_string());
+        tokens.push("<|im_start|>".to_string());
+        tokens.push("<|im_end|>".to_string());
+        tokens.push("[PAD0]".to_string());
+        tokens.push("[PAD1]".to_string());
+        tokens.push("[PAD2]".to_string());
+        tokens.push("<|reserved_0|>".to_string());
+        tokens.push("<|reserved_1|>".to_string());
+        tokens.push("<|reserved_2|>".to_string());
+        tokens.push("<|reserved_3|>".to_string());
+
+        let tok = Qwen4Tokenizer::new(&tokens, &[], None, 130).expect("tokenizer init");
+        let ids: Vec<i32> = [
+            "<|audio_start|>",
+            "<|audio_pad|>",
+            "<|audio_end|>",
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+        ]
+        .iter()
+        .map(|s| tok.token_to_id(s).expect("allocated special id"))
+        .collect();
+
+        for &id in &ids {
+            assert!(id >= 0 && (id as usize) < tokens.len(), "id {id} out of range");
+            assert_ne!(id, 130, "must not collide with eos_id");
+            assert!(tok.is_special_id(id), "id {id} must be marked special");
+        }
+        let uniq: std::collections::HashSet<i32> = ids.iter().copied().collect();
+        assert_eq!(uniq.len(), ids.len(), "allocated special IDs must be distinct: {ids:?}");
+    }
+
+    #[test]
+    fn mistral3_tekken_template_and_stop_ids() {
+        let mut tokens = vec![String::new(); 300];
+        for i in 0..300 {
+            tokens[i] = format!("<SPECIAL_{i}>");
+        }
+        tokens[0] = "<unk>".to_string();
+        tokens[1] = "<s>".to_string();
+        tokens[2] = "</s>".to_string();
+        tokens[3] = "[INST]".to_string();
+        tokens[4] = "[/INST]".to_string();
+        tokens[10] = "[IMG]".to_string();
+        tokens[12] = "[IMG_BREAK]".to_string();
+        tokens[13] = "[IMG_END]".to_string();
+        tokens[17] = "[SYSTEM_PROMPT]".to_string();
+        tokens[18] = "[/SYSTEM_PROMPT]".to_string();
+        tokens[24] = "[AUDIO]".to_string();
+        tokens[25] = "[BEGIN_AUDIO]".to_string();
+        // Add ASCII single-byte tokens starting at 40
+        let (b2u, _) = build_bytes_to_unicode();
+        for b in 0u8..=127u8 {
+            tokens[40 + b as usize] = b2u[b as usize].to_string();
+        }
+
+        let tok = Qwen4Tokenizer::new(&tokens, &[], None, 2).expect("mistral3 tok");
+        assert!(tok.is_mistral3());
+        assert_eq!(tok.bos_id(), Some(1));
+        assert!(tok.stop_ids().contains(&2));
+
+        // Even if eos_id were something else, </s> (2) must be in stop_ids when is_mistral3
+        let tok_other_eos = Qwen4Tokenizer::new(&tokens, &[], None, 99).expect("mistral3 tok");
+        assert!(tok_other_eos.stop_ids().contains(&2));
+
+        let msgs = vec![
+            ChatMessage::text("system", "Be brief."),
+            ChatMessage::text("user", "Hi"),
+            ChatMessage::text("assistant", "Yo"),
+            ChatMessage::text("user", "Next"),
+        ];
+        let rendered = tok
+            .format_chat_messages(&msgs, false, None, false)
+            .expect("format mistral3");
+        assert_eq!(
+            rendered,
+            "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hi[/INST]Yo</s>[INST]Next[/INST]"
+        );
+
+        let encoded = tok.encode(&rendered);
+        assert_eq!(encoded[0], 1); // <s>
+        assert_eq!(encoded[1], 17); // [SYSTEM_PROMPT]
+        assert!(encoded.contains(&18)); // [/SYSTEM_PROMPT]
+        assert!(encoded.contains(&3)); // [INST]
+        assert!(encoded.contains(&4)); // [/INST]
+        assert!(encoded.contains(&2)); // </s>
+        assert_eq!(*encoded.last().unwrap(), 4); // ends with [/INST]
+
+        // Without system message, [SYSTEM_PROMPT] is omitted
+        let no_sys = tok
+            .format_chat_messages(&[ChatMessage::text("user", "Hello")], true, None, false)
+            .expect("format mistral3 no sys");
+        assert_eq!(no_sys, "<s>[INST]Hello[/INST]");
+        assert!(!no_sys.contains("<|im_start|>"));
+        assert!(!no_sys.contains("<think>"));
     }
 }

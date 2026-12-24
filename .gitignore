@@ -16,3 +16,4 @@ __pycache__/
 .ruff_cache/
 .wrangler/
 node_modules/
+rust/awzeal-d/target/

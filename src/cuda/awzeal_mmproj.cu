@@ -60,6 +60,7 @@ struct MmLayer {
     float    *d_qkv_b;    /* [3*D] */
     MmWeight  out_w;      /* [D, D] */
     float    *d_out_b;    /* [D] */
+    MmWeight  ffn_gate_w; /* [F, D] (Pixtral SwiGLU gate; unused on Qwen3-VL) */
     MmWeight  ffn_up_w;   /* [F, D] */
     float    *d_ffn_up_b; /* [F] */
     MmWeight  ffn_dn_w;   /* [D, F] */
@@ -69,19 +70,21 @@ struct MmLayer {
 struct MmProjCtx {
     int       ready;
     int       q8_resident;
+    int       is_pixtral;  /* 1 for Mistral-3 Pixtral ViT + PatchMerger + GELU MLP */
 
     /* Hyperparameters from GGUF */
     int       image_size;
     int       patch_size;
     int       merge_size;
-    int       n_embd;      /* 1152 */
-    int       n_ff;        /* 4304 */
-    int       n_layer;     /* 27 */
+    int       n_embd;      /* 1152 (Qwen3-VL) or 1024 (Pixtral) */
+    int       n_ff;        /* 4304 (Qwen3-VL) or 4096 (Pixtral) */
+    int       n_layer;     /* 27 (Qwen3-VL) or 24 (Pixtral) */
     int       n_head;      /* 16 */
-    int       d_head;      /* 72 */
-    int       proj_dim;    /* 5120 */
-    int       pos_grid;    /* 48 */
-    float     eps;         /* 1e-6 */
+    int       d_head;      /* 72 (Qwen3-VL) or 64 (Pixtral) */
+    int       proj_dim;    /* 5120 / 4096 / 3072 */
+    int       pos_grid;    /* 48 (Qwen3-VL); 0 for Pixtral (2D RoPE only) */
+    float     eps;         /* 1e-6 (Qwen3-VL) or 1e-5 (Pixtral) */
+    float     rope_theta;  /* 10000.0 */
     float     image_mean[3];
     float     image_std[3];
 
@@ -92,15 +95,16 @@ struct MmProjCtx {
     int            own_cublas;
 
     /* Weights on GPU */
-    __half   *d_patch_w;   /* [D, 3*P*P] FP16 (W0 + W1 pre-summed) */
-    float    *d_patch_b;   /* [D] F32 */
-    float    *d_pos_embd;  /* [pos_grid*pos_grid, D] F32 */
+    __half   *d_patch_w;   /* [D, 3*P*P] FP16 (W0 + W1 pre-summed or Pixtral patch_conv) */
+    float    *d_patch_b;   /* [D] F32 (NULL on Pixtral) */
+    float    *d_pos_embd;  /* [pos_grid*pos_grid, D] F32 (NULL on Pixtral) */
     float    *d_pre_ln_w,  *d_pre_ln_b;
     float    *d_post_ln_w, *d_post_ln_b;
     MmLayer  *layers;
-    MmWeight  mm0_w;       /* [4*D, 4*D] */
+    MmWeight  mm0_w;       /* Qwen3-VL: mm.0 [4*D, 4*D]; Pixtral: mm.patch_merger [D, 4*D] */
     float    *d_mm0_b;     /* [4*D] */
-    MmWeight  mm2_w;       /* [proj_dim, 4*D] */
+    MmWeight  mm1_w;       /* Pixtral: mm.linear_1 [proj_dim, D] */
+    MmWeight  mm2_w;       /* Qwen3-VL: mm.2 [proj_dim, 4*D]; Pixtral: mm.linear_2 [proj_dim, proj_dim] */
     float    *d_mm2_b;     /* [proj_dim] */
 
     /* Reusable scratch buffers */
@@ -109,8 +113,10 @@ struct MmProjCtx {
     __half   *d_x0;        /* [N, D] */
     __half   *d_x1;        /* [N, D] */
     __half   *d_big;       /* [N, max(3*D, F)] */
+    __half   *d_ffn_gate;  /* [N, F] (Pixtral SwiGLU gate scratch) */
     __half   *d_mm_mid;    /* [N/4, 4*D] */
     __half   *d_mm_out_h;  /* [N/4, proj_dim] */
+    __half   *d_mm_out_h2; /* [N/4, proj_dim] (Pixtral linear_2 output) */
     float    *d_mm_out_f;  /* [N/4, proj_dim] */
     int       cap_patches;
 
@@ -342,6 +348,241 @@ static int mm_load_weight_to_gpu(FILE *f, uint64_t data_base, const MmTensorInfo
     free(h_f16);
     *vram_acc += f16_bytes;
     return 0;
+}
+
+/* Concatenate 3 [D, D] matrices (attn_q, attn_k, attn_v) into one contiguous [3*D, D] MmWeight */
+static int mm_load_qkv_concat_to_gpu(
+    FILE *f, uint64_t data_base,
+    const MmTensorInfo *tq, const MmTensorInfo *tk, const MmTensorInfo *tv,
+    int q8_resident, MmWeight *out, size_t *vram_acc
+) {
+    if (!tq || !tk || !tv || tq->n_dims < 2 || tk->n_dims < 2 || tv->n_dims < 2) return -1;
+    uint32_t cols = (uint32_t)tq->ne[0];
+    uint32_t rows = (uint32_t)tq->ne[1];
+    if ((uint32_t)tk->ne[0] != cols || (uint32_t)tk->ne[1] != rows ||
+        (uint32_t)tv->ne[0] != cols || (uint32_t)tv->ne[1] != rows) return -2;
+
+    MmWeight parts[3];
+    memset(parts, 0, sizeof(parts));
+    size_t tmp_acc = 0;
+    const MmTensorInfo *tis[3] = { tq, tk, tv };
+    for (int i = 0; i < 3; i++) {
+        if (mm_load_weight_to_gpu(f, data_base, tis[i], q8_resident, &parts[i], &tmp_acc) != 0) {
+            for (int j = 0; j < i; j++) cudaFree(parts[j].d_ptr);
+            return -3;
+        }
+    }
+    int is_q8 = (parts[0].is_q8 && parts[1].is_q8 && parts[2].is_q8) ? 1 : 0;
+    size_t part_bytes = is_q8
+        ? ((size_t)rows * (size_t)cols / 32u) * 34u
+        : (size_t)rows * (size_t)cols * sizeof(uint16_t);
+    if (parts[0].is_q8 != is_q8 || parts[1].is_q8 != is_q8 || parts[2].is_q8 != is_q8) {
+        for (int i = 0; i < 3; i++) cudaFree(parts[i].d_ptr);
+        return -4;
+    }
+    if (cudaMalloc(&out->d_ptr, part_bytes * 3u) != cudaSuccess) {
+        for (int i = 0; i < 3; i++) cudaFree(parts[i].d_ptr);
+        return -5;
+    }
+    for (int i = 0; i < 3; i++) {
+        cudaMemcpy((uint8_t *)out->d_ptr + (size_t)i * part_bytes, parts[i].d_ptr, part_bytes, cudaMemcpyDeviceToDevice);
+        cudaFree(parts[i].d_ptr);
+    }
+    out->rows  = rows * 3u;
+    out->cols  = cols;
+    out->is_q8 = is_q8;
+    *vram_acc += part_bytes * 3u;
+    return 0;
+}
+
+/* ── Pixtral ViT CUDA Kernels (Mistral-3 native vision, zero biases) ─────── */
+
+/* Extract RGB [3, H, W] into row-major patches [H_p * W_p, 3 * P * P] FP16 */
+__global__ void k_pixtral_patch_extract(
+    const float * __restrict__ rgb_chw,
+    __half      * __restrict__ out_patches,
+    int H, int W, int P, int W_p
+) {
+    int ptr = blockIdx.x; /* 0 .. H_p * W_p - 1 */
+    int py  = ptr / W_p;
+    int px  = ptr - py * W_p;
+    int pp  = P * P;
+    int K   = 3 * pp;
+    __half *dst = out_patches + (size_t)ptr * K;
+    for (int idx = threadIdx.x; idx < K; idx += blockDim.x) {
+        int c   = idx / pp;
+        int rem = idx - c * pp;
+        int dy  = rem / P;
+        int dx  = rem - dy * P;
+        int y   = py * P + dy;
+        int x   = px * P + dx;
+        dst[idx] = __float2half_rn(rgb_chw[((size_t)c * H + y) * W + x]);
+    }
+}
+
+/* RMSNorm on [N, D] FP16 with FP32 weight, zero bias */
+__global__ void k_mm_rmsnorm(
+    const __half * __restrict__ x,
+    const float  * __restrict__ w,
+    __half       * __restrict__ out,
+    int D, float eps
+) {
+    __shared__ float smem[8];
+    int row = blockIdx.x;
+    const __half *src = x + (size_t)row * D;
+    __half       *dst = out + (size_t)row * D;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int nwarps = blockDim.x >> 5;
+
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        float v = __half2float(src[i]);
+        ss += v * v;
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int wi = 0; wi < nwarps; wi++) tot += smem[wi];
+        smem[0] = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (int i = tid; i < D; i += blockDim.x) {
+        dst[i] = __float2half_rn(__half2float(src[i]) * inv * w[i]);
+    }
+}
+
+/* Fused residual add (r += s) + RMSNorm -> o on [N, D] FP16, zero bias */
+__global__ void k_mm_residual_rmsnorm(
+    __half       * __restrict__ res,
+    const __half * __restrict__ add,
+    const float  * __restrict__ w,
+    __half       * __restrict__ out,
+    int D, float eps
+) {
+    __shared__ float smem[8];
+    int row = blockIdx.x;
+    __half       *r = res + (size_t)row * D;
+    const __half *s = add + (size_t)row * D;
+    __half       *o = out + (size_t)row * D;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int nwarps = blockDim.x >> 5;
+
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        float v = __half2float(r[i]) + __half2float(s[i]);
+        __half h = __float2half_rn(v);
+        r[i] = h;
+        float hf = __half2float(h);
+        ss += hf * hf;
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) smem[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int wi = 0; wi < nwarps; wi++) tot += smem[wi];
+        smem[0] = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (int i = tid; i < D; i += blockDim.x) {
+        o[i] = __float2half_rn(__half2float(r[i]) * inv * w[i]);
+    }
+}
+
+/* Pixtral 2D Axial RoPE matching transformers PixtralVisionRotaryEmbedding:
+ *   inv_freq_h[j] = theta^(-4*j / d_head)       for j in [0, d_head/4)
+ *   inv_freq_w[j] = theta^(-(4*j + 2) / d_head) for j in [0, d_head/4)
+ *   rotate_half: (v[s], v[s + d_head/2]) for s in [0, d_head/2).
+ * Grid: (N, n_head), Block: (d_head) -> tid < d_head/2 = Q, tid >= d_head/2 = K. */
+__global__ void k_pixtral_rope_2d(
+    __half * __restrict__ qkv,
+    int N, int D, int n_head, int d_head, int W_p, float rope_theta
+) {
+    int ptr = blockIdx.x;
+    int h   = blockIdx.y;
+    int tid = threadIdx.x;
+    int half = d_head >> 1;
+    int quart = d_head >> 2;
+    if (ptr >= N || h >= n_head || tid >= d_head) return;
+
+    int is_k   = (tid >= half) ? 1 : 0;
+    int sector = is_k ? (tid - half) : tid;
+    int py = ptr / W_p;
+    int px = ptr - py * W_p;
+
+    float exp_idx = (sector < quart) ? (float)(4 * sector) : (float)(4 * (sector - quart) + 2);
+    float pos     = (sector < quart) ? (float)py : (float)px;
+    float angle   = pos * powf(rope_theta, -exp_idx / (float)d_head);
+    float c = cosf(angle);
+    float s = sinf(angle);
+
+    __half *vec = qkv + (size_t)ptr * (3 * D) + (size_t)(is_k ? D : 0) + (size_t)h * d_head;
+    float x0 = __half2float(vec[sector]);
+    float x1 = __half2float(vec[sector + half]);
+    vec[sector]        = __float2half_rn(x0 * c - x1 * s);
+    vec[sector + half] = __float2half_rn(x0 * s + x1 * c);
+}
+
+/* SwiGLU in-place: gate[i] = silu(gate[i]) * up[i] on [N, F] FP16 */
+__global__ void k_mm_swiglu_f16(
+    __half * __restrict__ gate, const __half * __restrict__ up, size_t tot
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < tot) {
+        float g = __half2float(gate[idx]);
+        float u = __half2float(up[idx]);
+        float s = g / (1.0f + expf(-g));
+        gate[idx] = __float2half_rn(s * u);
+    }
+}
+
+/* Exact Mistral3PatchMerger F.unfold (C, 2, 2) reorder:
+ * src: [H_p * W_p, D] FP16 -> dst: [H_m * W_m, 4 * D] FP16
+ * For merged tile (my, mx) and channel c: dst[c*4 + {0,1,2,3}] = (2my+0,2mx+0), (2my+0,2mx+1), (2my+1,2mx+0), (2my+1,2mx+1) */
+__global__ void k_pixtral_patch_merge_unfold(
+    const __half * __restrict__ src,
+    __half       * __restrict__ dst,
+    int W_p, int W_m, int H_m, int D
+) {
+    int m_idx = blockIdx.x; /* 0 .. H_m * W_m - 1 */
+    if (m_idx >= H_m * W_m) return;
+    int my = m_idx / W_m;
+    int mx = m_idx - my * W_m;
+    int p00 = (2 * my + 0) * W_p + (2 * mx + 0);
+    int p01 = (2 * my + 0) * W_p + (2 * mx + 1);
+    int p10 = (2 * my + 1) * W_p + (2 * mx + 0);
+    int p11 = (2 * my + 1) * W_p + (2 * mx + 1);
+    __half *out_row = dst + (size_t)m_idx * (size_t)(4 * D);
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        out_row[c * 4 + 0] = src[(size_t)p00 * D + c];
+        out_row[c * 4 + 1] = src[(size_t)p01 * D + c];
+        out_row[c * 4 + 2] = src[(size_t)p10 * D + c];
+        out_row[c * 4 + 3] = src[(size_t)p11 * D + c];
+    }
+}
+
+/* Exact erf GELU in-place on FP16 buffer (no bias, matches Mistral3MultiModalProjector) */
+__global__ void k_mm_gelu_erf_f16(__half * __restrict__ x, size_t tot) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < tot) {
+        float v = __half2float(x[idx]);
+        float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+        x[idx] = __float2half_rn(g);
+    }
+}
+
+/* Convert FP16 -> FP32 (no bias) */
+__global__ void k_mm_f16_to_f32_nobias(const __half * __restrict__ src, float * __restrict__ dst, size_t tot) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < tot) dst[idx] = __half2float(src[idx]);
 }
 
 /* ── CUDA Kernels ────────────────────────────────────────────────────────── */
@@ -787,12 +1028,14 @@ static int mm_ensure_scratch(MmProjCtx *mm, int N_patches, size_t rgb_floats) {
         mm->cap_rgb = rgb_floats;
     }
     if (N_patches > mm->cap_patches) {
-        if (mm->d_x0)       cudaFree(mm->d_x0);
-        if (mm->d_x1)       cudaFree(mm->d_x1);
-        if (mm->d_big)      cudaFree(mm->d_big);
-        if (mm->d_mm_mid)   cudaFree(mm->d_mm_mid);
-        if (mm->d_mm_out_h) cudaFree(mm->d_mm_out_h);
-        if (mm->d_mm_out_f) cudaFree(mm->d_mm_out_f);
+        if (mm->d_x0)        cudaFree(mm->d_x0);
+        if (mm->d_x1)        cudaFree(mm->d_x1);
+        if (mm->d_big)       cudaFree(mm->d_big);
+        if (mm->d_ffn_gate)  cudaFree(mm->d_ffn_gate);
+        if (mm->d_mm_mid)    cudaFree(mm->d_mm_mid);
+        if (mm->d_mm_out_h)  cudaFree(mm->d_mm_out_h);
+        if (mm->d_mm_out_h2) cudaFree(mm->d_mm_out_h2);
+        if (mm->d_mm_out_f)  cudaFree(mm->d_mm_out_f);
 
         int D = mm->n_embd;
         int F = mm->n_ff;
@@ -802,12 +1045,16 @@ static int mm_ensure_scratch(MmProjCtx *mm, int N_patches, size_t rgb_floats) {
         int N_vis = N_patches / (mm->merge_size * mm->merge_size);
         int merged_d = D * mm->merge_size * mm->merge_size;
 
-        if (cudaMalloc(&mm->d_x0,       (size_t)N_patches * D        * sizeof(__half)) != cudaSuccess) return -2;
-        if (cudaMalloc(&mm->d_x1,       (size_t)N_patches * D        * sizeof(__half)) != cudaSuccess) return -3;
-        if (cudaMalloc(&mm->d_big,      (size_t)N_patches * big_cols * sizeof(__half)) != cudaSuccess) return -4;
-        if (cudaMalloc(&mm->d_mm_mid,   (size_t)N_vis     * merged_d * sizeof(__half)) != cudaSuccess) return -5;
-        if (cudaMalloc(&mm->d_mm_out_h, (size_t)N_vis     * mm->proj_dim * sizeof(__half)) != cudaSuccess) return -6;
-        if (cudaMalloc(&mm->d_mm_out_f, (size_t)N_vis     * mm->proj_dim * sizeof(float))  != cudaSuccess) return -7;
+        if (cudaMalloc(&mm->d_x0,        (size_t)N_patches * D        * sizeof(__half)) != cudaSuccess) return -2;
+        if (cudaMalloc(&mm->d_x1,        (size_t)N_patches * D        * sizeof(__half)) != cudaSuccess) return -3;
+        if (cudaMalloc(&mm->d_big,       (size_t)N_patches * big_cols * sizeof(__half)) != cudaSuccess) return -4;
+        if (mm->is_pixtral) {
+            if (cudaMalloc(&mm->d_ffn_gate,  (size_t)N_patches * F            * sizeof(__half)) != cudaSuccess) return -41;
+            if (cudaMalloc(&mm->d_mm_out_h2, (size_t)N_vis     * mm->proj_dim * sizeof(__half)) != cudaSuccess) return -42;
+        }
+        if (cudaMalloc(&mm->d_mm_mid,    (size_t)N_vis     * merged_d * sizeof(__half)) != cudaSuccess) return -5;
+        if (cudaMalloc(&mm->d_mm_out_h,  (size_t)N_vis     * mm->proj_dim * sizeof(__half)) != cudaSuccess) return -6;
+        if (cudaMalloc(&mm->d_mm_out_f,  (size_t)N_vis     * mm->proj_dim * sizeof(float))  != cudaSuccess) return -7;
         mm->cap_patches = N_patches;
     }
     return 0;
@@ -834,25 +1081,29 @@ extern "C" void awzeal_mmproj_free(void) {
             if (L->d_ln2_b)    cudaFree(L->d_ln2_b);
             if (L->qkv_w.d_ptr)    cudaFree(L->qkv_w.d_ptr);
             if (L->d_qkv_b)        cudaFree(L->d_qkv_b);
-            if (L->out_w.d_ptr)    cudaFree(L->out_w.d_ptr);
-            if (L->d_out_b)        cudaFree(L->d_out_b);
-            if (L->ffn_up_w.d_ptr) cudaFree(L->ffn_up_w.d_ptr);
-            if (L->d_ffn_up_b)     cudaFree(L->d_ffn_up_b);
-            if (L->ffn_dn_w.d_ptr) cudaFree(L->ffn_dn_w.d_ptr);
-            if (L->d_ffn_dn_b)     cudaFree(L->d_ffn_dn_b);
+            if (L->out_w.d_ptr)      cudaFree(L->out_w.d_ptr);
+            if (L->d_out_b)          cudaFree(L->d_out_b);
+            if (L->ffn_gate_w.d_ptr) cudaFree(L->ffn_gate_w.d_ptr);
+            if (L->ffn_up_w.d_ptr)   cudaFree(L->ffn_up_w.d_ptr);
+            if (L->d_ffn_up_b)       cudaFree(L->d_ffn_up_b);
+            if (L->ffn_dn_w.d_ptr)   cudaFree(L->ffn_dn_w.d_ptr);
+            if (L->d_ffn_dn_b)       cudaFree(L->d_ffn_dn_b);
         }
         free(mm->layers);
     }
     if (mm->mm0_w.d_ptr) cudaFree(mm->mm0_w.d_ptr);
     if (mm->d_mm0_b)     cudaFree(mm->d_mm0_b);
+    if (mm->mm1_w.d_ptr) cudaFree(mm->mm1_w.d_ptr);
     if (mm->mm2_w.d_ptr) cudaFree(mm->mm2_w.d_ptr);
     if (mm->d_mm2_b)     cudaFree(mm->d_mm2_b);
     if (mm->d_rgb)       cudaFree(mm->d_rgb);
     if (mm->d_x0)        cudaFree(mm->d_x0);
     if (mm->d_x1)        cudaFree(mm->d_x1);
     if (mm->d_big)       cudaFree(mm->d_big);
+    if (mm->d_ffn_gate)  cudaFree(mm->d_ffn_gate);
     if (mm->d_mm_mid)    cudaFree(mm->d_mm_mid);
     if (mm->d_mm_out_h)  cudaFree(mm->d_mm_out_h);
+    if (mm->d_mm_out_h2) cudaFree(mm->d_mm_out_h2);
     if (mm->d_mm_out_f)  cudaFree(mm->d_mm_out_f);
     if (mm->d_deq_w)     cudaFree(mm->d_deq_w);
     if (mm->own_cublas && mm->cublas) cublasDestroy(mm->cublas);
@@ -894,6 +1145,8 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
     mm->n_head     = 16;
     mm->proj_dim   = 5120;
     mm->eps        = 1e-6f;
+    mm->rope_theta = 10000.0f;
+    mm->is_pixtral = 0;
     mm->image_mean[0] = mm->image_mean[1] = mm->image_mean[2] = 0.5f;
     mm->image_std[0]  = mm->image_std[1]  = mm->image_std[2]  = 0.5f;
 
@@ -907,7 +1160,11 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
         if (mm_read_str(f, key, sizeof(key)) || mm_read_u32(f, &vtype)) {
             free(mm); fclose(f); return -5;
         }
-        if (strcmp(key, "general.alignment") == 0) {
+        if ((strcmp(key, "general.architecture") == 0 || strcmp(key, "clip.projector_type") == 0) && vtype == MM_GT_STRING) {
+            char sval[128];
+            if (mm_read_str(f, sval, sizeof(sval))) { free(mm); fclose(f); return -5; }
+            if (strstr(sval, "pixtral") != NULL) mm->is_pixtral = 1;
+        } else if (strcmp(key, "general.alignment") == 0) {
             int al = 32; if (mm_read_int_val(f, vtype, &al)) { free(mm); fclose(f); return -5; }
             alignment = (uint32_t)al;
         } else if (strcmp(key, "clip.vision.image_size") == 0) {
@@ -928,6 +1185,8 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
             mm_read_int_val(f, vtype, &mm->proj_dim);
         } else if (strcmp(key, "clip.vision.attention.layer_norm_epsilon") == 0 && vtype == MM_GT_FLOAT32) {
             mm_read_f32(f, &mm->eps);
+        } else if (strcmp(key, "clip.vision.rope_theta") == 0 && vtype == MM_GT_FLOAT32) {
+            mm_read_f32(f, &mm->rope_theta);
         } else if ((strcmp(key, "clip.vision.image_mean") == 0 || strcmp(key, "clip.vision.image_std") == 0) && vtype == MM_GT_ARRAY) {
             uint32_t et = 0; uint64_t cnt = 0;
             mm_read_u32(f, &et); mm_read_u64(f, &cnt);
@@ -979,28 +1238,36 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
         mm->own_cublas = 1;
     }
 
-    /* 1. Patch embeddings: pre-sum v.patch_embd.weight + v.patch_embd.weight.1 -> FP16 [D, 3*P*P] */
+    /* 1. Patch embeddings: F16 direct (Pixtral) or F32 pre-summed v.patch_embd.weight + .1 (Qwen3-VL) */
     const MmTensorInfo *tp0 = mm_find_tensor(tinfos, n_tensors, "v.patch_embd.weight");
     const MmTensorInfo *tp1 = mm_find_tensor(tinfos, n_tensors, "v.patch_embd.weight.1");
     if (!tp0) { free(tinfos); free(mm); fclose(f); return -10; }
     size_t patch_nelem = (size_t)mm->n_embd * 3u * (size_t)mm->patch_size * (size_t)mm->patch_size;
-    float *pw0 = (float *)malloc(patch_nelem * sizeof(float));
-    if (!pw0 || fseeko(f, (off_t)(data_base + tp0->offset), SEEK_SET) != 0 ||
-        mm_fread_exact(f, pw0, patch_nelem * sizeof(float)) != 0) {
-        free(pw0); free(tinfos); free(mm); fclose(f); return -11;
-    }
-    if (tp1) {
-        float *pw1 = (float *)malloc(patch_nelem * sizeof(float));
-        if (!pw1 || fseeko(f, (off_t)(data_base + tp1->offset), SEEK_SET) != 0 ||
-            mm_fread_exact(f, pw1, patch_nelem * sizeof(float)) != 0) {
-            free(pw1); free(pw0); free(tinfos); free(mm); fclose(f); return -12;
-        }
-        for (size_t i = 0; i < patch_nelem; i++) pw0[i] += pw1[i];
-        free(pw1);
-    }
     uint16_t *pw_f16 = (uint16_t *)malloc(patch_nelem * sizeof(uint16_t));
-    for (size_t i = 0; i < patch_nelem; i++) pw_f16[i] = mm_f32_to_f16_host(pw0[i]);
-    free(pw0);
+    if (!pw_f16) { free(tinfos); free(mm); fclose(f); return -11; }
+    if (tp0->type == MM_TYPE_F16 && !tp1) {
+        if (fseeko(f, (off_t)(data_base + tp0->offset), SEEK_SET) != 0 ||
+            mm_fread_exact(f, pw_f16, patch_nelem * sizeof(uint16_t)) != 0) {
+            free(pw_f16); free(tinfos); free(mm); fclose(f); return -11;
+        }
+    } else {
+        float *pw0 = (float *)malloc(patch_nelem * sizeof(float));
+        if (!pw0 || fseeko(f, (off_t)(data_base + tp0->offset), SEEK_SET) != 0 ||
+            mm_fread_exact(f, pw0, patch_nelem * sizeof(float)) != 0) {
+            free(pw0); free(pw_f16); free(tinfos); free(mm); fclose(f); return -11;
+        }
+        if (tp1) {
+            float *pw1 = (float *)malloc(patch_nelem * sizeof(float));
+            if (!pw1 || fseeko(f, (off_t)(data_base + tp1->offset), SEEK_SET) != 0 ||
+                mm_fread_exact(f, pw1, patch_nelem * sizeof(float)) != 0) {
+                free(pw1); free(pw0); free(pw_f16); free(tinfos); free(mm); fclose(f); return -12;
+            }
+            for (size_t i = 0; i < patch_nelem; i++) pw0[i] += pw1[i];
+            free(pw1);
+        }
+        for (size_t i = 0; i < patch_nelem; i++) pw_f16[i] = mm_f32_to_f16_host(pw0[i]);
+        free(pw0);
+    }
     if (cudaMalloc(&mm->d_patch_w, patch_nelem * sizeof(uint16_t)) != cudaSuccess) {
         free(pw_f16); free(tinfos); free(mm); fclose(f); return -13;
     }
@@ -1008,7 +1275,68 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
     free(pw_f16);
     mm->vram_weights_bytes += patch_nelem * sizeof(uint16_t);
 
-    /* 2. Patch bias & Position embeddings */
+    /* Branch: Pixtral ViT (Mistral-3) vs Qwen3-VL ViT */
+    if (mm->is_pixtral) {
+        if (mm_load_f32_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "v.pre_ln.weight"),
+                               &mm->d_pre_ln_w, &mm->vram_weights_bytes) != 0) {
+            free(tinfos); g_mmproj = mm; awzeal_mmproj_free(); fclose(f); return -14;
+        }
+        mm->layers = (MmLayer *)calloc((size_t)mm->n_layer, sizeof(MmLayer));
+        if (!mm->layers) { free(tinfos); g_mmproj = mm; awzeal_mmproj_free(); fclose(f); return -16; }
+
+        for (int l = 0; l < mm->n_layer; l++) {
+            MmLayer *L = &mm->layers[l];
+            char nm[128], nq[128], nk[128], nv[128];
+            int rc = 0;
+            snprintf(nm, sizeof(nm), "v.blk.%d.attn_norm.weight", l);
+            rc |= mm_load_f32_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), &L->d_ln1_w, &mm->vram_weights_bytes);
+            snprintf(nm, sizeof(nm), "v.blk.%d.ffn_norm.weight", l);
+            rc |= mm_load_f32_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), &L->d_ln2_w, &mm->vram_weights_bytes);
+
+            snprintf(nq, sizeof(nq), "v.blk.%d.attn_q.weight", l);
+            snprintf(nk, sizeof(nk), "v.blk.%d.attn_k.weight", l);
+            snprintf(nv, sizeof(nv), "v.blk.%d.attn_v.weight", l);
+            rc |= mm_load_qkv_concat_to_gpu(f, data_base,
+                mm_find_tensor(tinfos, n_tensors, nq),
+                mm_find_tensor(tinfos, n_tensors, nk),
+                mm_find_tensor(tinfos, n_tensors, nv),
+                mm->q8_resident, &L->qkv_w, &mm->vram_weights_bytes);
+
+            snprintf(nm, sizeof(nm), "v.blk.%d.attn_out.weight", l);
+            rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), mm->q8_resident, &L->out_w, &mm->vram_weights_bytes);
+            snprintf(nm, sizeof(nm), "v.blk.%d.ffn_gate.weight", l);
+            rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), mm->q8_resident, &L->ffn_gate_w, &mm->vram_weights_bytes);
+            snprintf(nm, sizeof(nm), "v.blk.%d.ffn_up.weight", l);
+            rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), mm->q8_resident, &L->ffn_up_w, &mm->vram_weights_bytes);
+            snprintf(nm, sizeof(nm), "v.blk.%d.ffn_down.weight", l);
+            rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, nm), mm->q8_resident, &L->ffn_dn_w, &mm->vram_weights_bytes);
+            if (rc != 0) {
+                fprintf(stderr, "[awzeal-mmproj] ERROR: failed loading Pixtral layer %d\n", l);
+                free(tinfos); g_mmproj = mm; awzeal_mmproj_free(); fclose(f); return -17;
+            }
+        }
+
+        int rc = 0;
+        rc |= mm_load_f32_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "mm.norm.weight"), &mm->d_post_ln_w, &mm->vram_weights_bytes);
+        rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "mm.patch_merger.weight"), mm->q8_resident, &mm->mm0_w, &mm->vram_weights_bytes);
+        rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "mm.linear_1.weight"), mm->q8_resident, &mm->mm1_w, &mm->vram_weights_bytes);
+        rc |= mm_load_weight_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "mm.linear_2.weight"), mm->q8_resident, &mm->mm2_w, &mm->vram_weights_bytes);
+        free(tinfos);
+        fclose(f);
+        if (rc != 0) { g_mmproj = mm; awzeal_mmproj_free(); return -18; }
+
+        mm->ready = 1;
+        g_mmproj  = mm;
+        fprintf(stderr,
+                "[awzeal-mmproj] loaded Pixtral %s: %dL ViT (D=%d, F=%d, H=%d, d_head=%d, patch=%d, merge=%d -> proj=%d) %.1f MiB VRAM (%s)\n",
+                gguf_path, mm->n_layer, mm->n_embd, mm->n_ff, mm->n_head, mm->d_head,
+                mm->patch_size, mm->merge_size, mm->proj_dim,
+                (double)mm->vram_weights_bytes / (1024.0 * 1024.0),
+                mm->q8_resident ? "Q8_0 resident" : "FP16 resident");
+        return 0;
+    }
+
+    /* 2. Patch bias & Position embeddings (Qwen3-VL) */
     if (mm_load_f32_to_gpu(f, data_base, mm_find_tensor(tinfos, n_tensors, "v.patch_embd.bias"),
                            &mm->d_patch_b, &mm->vram_weights_bytes) != 0) {
         free(tinfos); g_mmproj = mm; awzeal_mmproj_free(); fclose(f); return -14;
@@ -1096,6 +1424,10 @@ extern "C" int awzeal_mmproj_load(const char *gguf_path) {
     return 0;
 }
 
+extern "C" int awzeal_mmproj_is_pixtral(void) {
+    return (g_mmproj && g_mmproj->ready && g_mmproj->is_pixtral) ? 1 : 0;
+}
+
 extern "C" int awzeal_mmproj_dims(
     int *out_patch, int *out_merge, int *out_proj_dim, int *out_img_size,
     float *out_mean3, float *out_std3
@@ -1110,6 +1442,104 @@ extern "C" int awzeal_mmproj_dims(
     return 0;
 }
 
+static int awzeal_mmproj_encode_rgb_pixtral(
+    MmProjCtx *mm, const float *rgb_chw, int width, int height,
+    float *out_embd_f32, int *out_nx, int *out_ny
+) {
+    int W_p = width  / mm->patch_size;
+    int H_p = height / mm->patch_size;
+    int W_m = W_p / mm->merge_size;
+    int H_m = H_p / mm->merge_size;
+    int N   = W_p * H_p;
+    int N_vis = W_m * H_m;
+    int D   = mm->n_embd;
+    int F   = mm->n_ff;
+    int patch_k = 3 * mm->patch_size * mm->patch_size;
+
+    size_t rgb_floats = (size_t)3 * (size_t)width * (size_t)height;
+    if (mm_ensure_scratch(mm, N, rgb_floats) != 0) return -3;
+
+    cudaStream_t st = mm->stream;
+    cublasSetStream(mm->cublas, st);
+
+    /* 1. Upload normalized CHW RGB [3, H, W] and extract row-major patches -> d_big [N, 3*P*P] */
+    cudaMemcpyAsync(mm->d_rgb, rgb_chw, rgb_floats * sizeof(float), cudaMemcpyHostToDevice, st);
+    k_pixtral_patch_extract<<<N, 256, 0, st>>>(mm->d_rgb, mm->d_big, height, width, mm->patch_size, W_p);
+
+    /* 2. Patch conv GEMM -> d_x0 [N, D] + ln_pre RMSNorm -> d_x0 */
+    {
+        MmWeight pw = { mm->d_patch_w, (uint32_t)D, (uint32_t)patch_k, 0 };
+        if (mm_gemm_f16(mm, mm->d_big, N, patch_k, &pw, mm->d_x0) != 0) return -4;
+    }
+    k_mm_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_pre_ln_w, mm->d_x0, D, mm->eps);
+
+    /* 3. 24 Pixtral ViT blocks (RMSNorm + 2D Axial RoPE + FlashAttention + SwiGLU FFN) */
+    float kq_scale = 1.0f / sqrtf((float)mm->d_head);
+    size_t fa_shmem = (size_t)(2 * VIT_FA_BK * mm->d_head) * sizeof(__half);
+
+    if (mm->n_layer > 0) {
+        k_mm_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->layers[0].d_ln1_w, mm->d_x1, D, mm->eps);
+    }
+    for (int l = 0; l < mm->n_layer; l++) {
+        const MmLayer *L = &mm->layers[l];
+        if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->qkv_w, mm->d_big) != 0) return -5;
+        {
+            dim3 grid((unsigned int)N, (unsigned int)mm->n_head);
+            k_pixtral_rope_2d<<<grid, mm->d_head, 0, st>>>(
+                mm->d_big, N, D, mm->n_head, mm->d_head, W_p, mm->rope_theta);
+        }
+        {
+            dim3 grid((unsigned int)((N + VIT_FA_BQ - 1) / VIT_FA_BQ), (unsigned int)mm->n_head);
+            k_vit_flash_attn<<<grid, 128, fa_shmem, st>>>(
+                mm->d_big, mm->d_x1, N, D, mm->d_head, kq_scale);
+        }
+        if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->out_w, mm->d_big) != 0) return -6;
+        k_mm_residual_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_big, L->d_ln2_w, mm->d_x1, D, mm->eps);
+
+        /* SwiGLU FFN: gate -> d_ffn_gate, up -> d_big, gate = silu(gate) * up -> down -> d_x1 */
+        if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->ffn_gate_w, mm->d_ffn_gate) != 0) return -7;
+        if (mm_gemm_f16(mm, mm->d_x1, N, D, &L->ffn_up_w,   mm->d_big)      != 0) return -7;
+        {
+            size_t tot = (size_t)N * (size_t)F;
+            k_mm_swiglu_f16<<<(unsigned int)((tot + 255u) / 256u), 256, 0, st>>>(mm->d_ffn_gate, mm->d_big, tot);
+        }
+        if (mm_gemm_f16(mm, mm->d_ffn_gate, N, F, &L->ffn_dn_w, mm->d_x1) != 0) return -8;
+        if (l + 1 < mm->n_layer) {
+            k_mm_residual_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_x1, mm->layers[l + 1].d_ln1_w, mm->d_x1, D, mm->eps);
+        } else {
+            k_mm_residual_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_x1, mm->d_post_ln_w, mm->d_x1, D, mm->eps);
+        }
+    }
+    if (mm->n_layer == 0) {
+        k_mm_rmsnorm<<<N, 256, 0, st>>>(mm->d_x0, mm->d_post_ln_w, mm->d_x1, D, mm->eps);
+    }
+
+    /* 4. Mistral3PatchMerger (unfold C,2,2 -> d_mm_mid [N_vis, 4*D] -> mm0_w -> d_x0 [N_vis, D]) */
+    int merged_d = D * mm->merge_size * mm->merge_size;
+    k_pixtral_patch_merge_unfold<<<N_vis, 256, 0, st>>>(mm->d_x1, mm->d_mm_mid, W_p, W_m, H_m, D);
+    if (mm_gemm_f16(mm, mm->d_mm_mid, N_vis, merged_d, &mm->mm0_w, mm->d_x0) != 0) return -9;
+
+    /* 5. linear_1 -> exact erf GELU -> linear_2 -> FP32 host output */
+    if (mm_gemm_f16(mm, mm->d_x0, N_vis, D, &mm->mm1_w, mm->d_mm_out_h) != 0) return -10;
+    {
+        size_t tot = (size_t)N_vis * (size_t)mm->proj_dim;
+        k_mm_gelu_erf_f16<<<(unsigned int)((tot + 255u) / 256u), 256, 0, st>>>(mm->d_mm_out_h, tot);
+    }
+    if (mm_gemm_f16(mm, mm->d_mm_out_h, N_vis, mm->proj_dim, &mm->mm2_w, mm->d_mm_out_h2) != 0) return -10;
+    {
+        size_t tot = (size_t)N_vis * (size_t)mm->proj_dim;
+        k_mm_f16_to_f32_nobias<<<(unsigned int)((tot + 255u) / 256u), 256, 0, st>>>(mm->d_mm_out_h2, mm->d_mm_out_f, tot);
+    }
+
+    size_t out_bytes = (size_t)N_vis * (size_t)mm->proj_dim * sizeof(float);
+    if (cudaMemcpyAsync(out_embd_f32, mm->d_mm_out_f, out_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess) return -11;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return -12;
+
+    if (out_nx) *out_nx = W_m;
+    if (out_ny) *out_ny = H_m;
+    return N_vis;
+}
+
 extern "C" int awzeal_mmproj_encode_rgb(
     const float *rgb_chw, int width, int height,
     float *out_embd_f32, int *out_nx, int *out_ny
@@ -1117,10 +1547,13 @@ extern "C" int awzeal_mmproj_encode_rgb(
     if (!g_mmproj || !g_mmproj->ready || !rgb_chw || !out_embd_f32) return -1;
     MmProjCtx *mm = g_mmproj;
 
-    int factor = mm->patch_size * mm->merge_size; /* 32 */
+    int factor = mm->patch_size * mm->merge_size; /* 32 (Qwen3-VL) or 28 (Pixtral) */
     if (width <= 0 || height <= 0 || (width % factor) != 0 || (height % factor) != 0) {
         fprintf(stderr, "[awzeal-mmproj] ERROR: image %dx%d must be divisible by %d\n", width, height, factor);
         return -2;
+    }
+    if (mm->is_pixtral) {
+        return awzeal_mmproj_encode_rgb_pixtral(mm, rgb_chw, width, height, out_embd_f32, out_nx, out_ny);
     }
 
     int W_p = width  / mm->patch_size;

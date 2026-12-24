@@ -177,7 +177,13 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             "gguf": info.gguf_basename,
             "mmproj": info.mmproj_basename,
             "vision": info.vision_ready,
+            "vision_ready": info.vision_ready,
+            "mmproj_is_pixtral": info.mmproj_is_pixtral,
             "mmproj_vram_mib": ((info.mmproj_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+            "audioproj": info.audio_proj_basename,
+            "audio": info.audio_ready,
+            "audio_ready": info.audio_ready,
+            "audioproj_vram_mib": ((info.audio_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
             "exp_type": info.exp_type,
             "gpu_exp_layers": info.gpu_exp_layers,
             "gpu_weights_gib": round3(info.gpu_weights_bytes as f64 / gib),
@@ -423,8 +429,15 @@ fn handle_compute_status(state: &AppState) -> Response<RespBody> {
             },
             "mmproj": {
                 "ready": info.vision_ready,
+                "is_pixtral": info.mmproj_is_pixtral,
                 "filename": info.mmproj_basename,
                 "vram_bytes": info.mmproj_vram_bytes,
+            },
+            "audioproj": {
+                "ready": info.audio_ready,
+                "filename": info.audio_proj_basename,
+                "vram_bytes": info.audio_vram_bytes,
+                "dims": info.audio_dims,
             },
             "slots": {
                 "total": info.n_slots,
@@ -886,6 +899,24 @@ async fn handle_chat_completions(
         );
     }
 
+    let has_audio = messages.iter().any(crate::audio::message_contains_audio_input);
+    if has_audio && !state.scheduler.engine_info.audio_ready {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": {
+                    "code": "audio_unavailable",
+                    "type": "invalid_request_error",
+                    "message": format!(
+                        "Model '{}' on engine '{}' has no `--audio-proj` / `--whisper-gguf` audio projector loaded; refusing to silently strip `input_audio` input.",
+                        state.scheduler.model_id,
+                        state.scheduler.engine_info.engine_name,
+                    ),
+                }
+            }),
+        );
+    }
+
     let max_tokens = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
@@ -982,64 +1013,123 @@ async fn handle_chat_completions(
         .and_then(Value::as_f64)
         .map(|f| f as f32);
 
-    // Format and tokenize off the GPU thread (including native Qwen4-VL image preprocessing
+    // Format, tokenize, and decode image/audio inputs OFF the GPU scheduler thread
+    // (including native Qwen4-VL / Pixtral image preprocessing, Whisper log-mel spectrogram,
     // and Prefix-KV-safe ephemeral recall injection).
-    let (prompt_ids, vision_data, pkv_max_snap_pos, recall_summary) = if has_vision {
-        let mut vcfg = crate::vision::VisionConfig::default();
-        if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
-            vcfg.patch = dims.patch;
-            vcfg.merge = dims.merge;
-            vcfg.proj_dim = dims.proj_dim;
-            vcfg.mean = dims.mean;
-            vcfg.std = dims.std;
-        }
-        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MAX_PIXELS") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                if n >= 8192 {
-                    vcfg.max_pixels = n;
+    let (prompt_ids, vision_data, audio_data, pkv_max_snap_pos, recall_summary) =
+        if has_vision || has_audio {
+            let mut vcfg = crate::vision::VisionConfig::default();
+            if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
+                vcfg.patch = dims.patch;
+                vcfg.merge = dims.merge;
+                vcfg.proj_dim = dims.proj_dim;
+                vcfg.img_size = dims.img_size;
+                vcfg.mean = dims.mean;
+                vcfg.std = dims.std;
+            }
+            vcfg.is_pixtral = state.scheduler.engine_info.mmproj_is_pixtral;
+            if vcfg.is_pixtral {
+                let factor = (vcfg.patch * vcfg.merge).max(1) as usize;
+                vcfg.min_pixels = factor * factor;
+                if vcfg.img_size > 0 {
+                    vcfg.max_pixels = (vcfg.img_size as usize) * (vcfg.img_size as usize);
                 }
             }
-        }
-        if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MIN_PIXELS") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                if n >= 1024 {
-                    vcfg.min_pixels = n;
+            if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MAX_PIXELS") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    if n >= 8192 {
+                        vcfg.max_pixels = n;
+                    }
                 }
             }
-        }
-        match crate::vision::prepare_multimodal_request(
-            messages,
-            state.scheduler.tokenizer.as_ref(),
-            enable_thinking,
-            tools_opt.as_deref(),
-            state.scheduler.engine_info.max_ctx,
-            &vcfg,
-        ) {
-            Ok((ids, vd)) => (ids, Some(vd), None, EphemeralRecallSummary::default()),
-            Err(msg) => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
-                );
+            if let Ok(v) = std::env::var("AWZEAL_MMPROJ_MIN_PIXELS") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    if n >= 784 {
+                        vcfg.min_pixels = n;
+                    }
+                }
             }
-        }
-    } else {
-        match build_prompt_with_ephemeral_recall(
-            state.scheduler.tokenizer.as_ref(),
-            messages,
-            enable_thinking,
-            tools_opt.as_deref(),
-            &recall_items,
-        ) {
-            Ok((ids, cap, sum)) => (ids, None, cap, sum),
-            Err(msg) => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
-                );
+            let acfg = state.scheduler.engine_info.audio_dims.map(|d| {
+                crate::audio::AudioConfig {
+                    n_mels: d.n_mels.max(1) as usize,
+                    downsample: d.downsample.max(1) as usize,
+                    d_out: d.d_out.max(1) as usize,
+                }
+            });
+            let msgs_owned = messages.to_vec();
+            let tok_arc = Arc::clone(&state.scheduler.tokenizer);
+            let tools_owned = tools_opt.clone();
+            let max_ctx = state.scheduler.engine_info.max_ctx;
+            let prep_res = tokio::task::spawn_blocking(move || {
+                crate::vision::prepare_multimodal_request_with_audio(
+                    &msgs_owned,
+                    tok_arc.as_ref(),
+                    enable_thinking,
+                    tools_owned.as_deref(),
+                    max_ctx,
+                    &vcfg,
+                    acfg.as_ref(),
+                )
+            })
+            .await;
+            match prep_res {
+                Ok(Ok((ids, vd, ad))) => {
+                    (ids, Some(vd), ad, None, EphemeralRecallSummary::default())
+                }
+                Ok(Err(crate::vision::MultimodalError::InvalidAudioInput(msg))) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({
+                            "error": {
+                                "code": "invalid_audio_input",
+                                "type": "invalid_request_error",
+                                "message": msg
+                            }
+                        }),
+                    );
+                }
+                Ok(Err(crate::vision::MultimodalError::ContextLengthExceeded(msg))) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({
+                            "error": {
+                                "code": "context_length_exceeded",
+                                "type": "invalid_request_error",
+                                "message": msg
+                            }
+                        }),
+                    );
+                }
+                Ok(Err(crate::vision::MultimodalError::InvalidInput(msg))) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                    );
+                }
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": { "type": "internal_error", "message": e.to_string() } }),
+                    );
+                }
             }
-        }
-    };
+        } else {
+            match build_prompt_with_ephemeral_recall(
+                state.scheduler.tokenizer.as_ref(),
+                messages,
+                enable_thinking,
+                tools_opt.as_deref(),
+                &recall_items,
+            ) {
+                Ok((ids, cap, sum)) => (ids, None, None, cap, sum),
+                Err(msg) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": { "type": "invalid_request_error", "message": msg } }),
+                    );
+                }
+            }
+        };
     let surprisal_spans: Vec<SurprisalSpan> = if capture_surprisal {
         extract_surprisal_spans(
             state.scheduler.tokenizer.as_ref(),
@@ -1071,6 +1161,7 @@ async fn handle_chat_completions(
         stop_strs,
         priority,
         vision: vision_data,
+        audio: audio_data,
         lora_scales,
         moe_routing,
         enable_thinking,

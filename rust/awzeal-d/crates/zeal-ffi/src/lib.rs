@@ -15,13 +15,15 @@ pub mod stillness;
 pub mod tokenizer;
 pub mod worldmodel;
 
-pub use engine::{DFlash2Info, EngineConfig, KvQuant, MmProjInfo, MtpInfo, Qwen4Engine};
+pub use engine::{
+    AudioProjInfo, DFlash2Info, EngineConfig, KvQuant, MmProjInfo, MtpInfo, Qwen4Engine,
+};
 pub use error::{Result, ZealError};
 pub use ffi::{
-    AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheHandle, PleCacheLib,
-    PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta, SpecEngineStats,
-    DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH, Q4_N_LAYERS, Q4_PAGE_SIZE,
-    Q4_PLE_HEADS, Q4_TOPK_DEFAULT, Q4_TOPK_MAX, Q4_VOCAB_SIZE,
+    AudioProjDims, AwzealLib, BonsaiGpuLib, BonsaiLib, EngineFeatures, MmProjDims, PkvEngineStats,
+    PleCacheHandle, PleCacheLib, PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta,
+    SpecEngineStats, DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH,
+    Q4_N_LAYERS, Q4_PAGE_SIZE, Q4_PLE_HEADS, Q4_TOPK_DEFAULT, Q4_TOPK_MAX, Q4_VOCAB_SIZE,
 };
 pub use gguf::{
     ggml_block_size, GgufFile, GgufTensor, GgufValue, MmapRegion, SafeTensorEntry, SafeTensorsFile,
@@ -43,10 +45,10 @@ pub use sampling::{
     SamplingParams, SeedStream, SEED_STEP,
 };
 pub use tokenizer::{
-    extract_reasoning_and_tool_calls, format_qwen4_chat, format_qwen4_messages,
-    message_contains_vision_input, ChatMessage, ExtractedOutput, IncrementalUtf8Decoder,
-    ParsedToolCall, ParsedToolFunction, PreTokenIter, Qwen4Tokenizer, StreamDecoder, StreamEvent,
-    StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
+    extract_reasoning_and_tool_calls, format_mistral3_messages, format_qwen4_chat,
+    format_qwen4_messages, message_contains_vision_input, ChatMessage, ExtractedOutput,
+    IncrementalUtf8Decoder, ParsedToolCall, ParsedToolFunction, PreTokenIter, Qwen4Tokenizer,
+    StreamDecoder, StreamEvent, StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
 };
 
 pub use stillness::{

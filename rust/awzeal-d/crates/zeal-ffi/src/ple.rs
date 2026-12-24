@@ -118,8 +118,9 @@ pub fn ple_row_bytes_for_ggml_type(ggml_type: u32) -> Result<u32> {
         8 => Ok(136),  // Q8_0: 4 * 34
         20 => Ok(72),  // IQ4_NL: 4 * 18
         30 => Ok(256), // BF16: 128 * 2
+        145 => Ok(40), // PTQ2_A32: 4 * 10 (g=32 asymmetric 2-bit)
         other => Err(ZealError::InvalidGguf(format!(
-            "unsupported per_layer_token_embd.weight ggml_type={other}; supported: Q5_0(6), Q5_1(7), Q8_0(8), IQ4_NL(20), BF16(30), F16(1), F32(0)"
+            "unsupported per_layer_token_embd.weight ggml_type={other}; supported: Q5_0(6), Q5_1(7), Q8_0(8), IQ4_NL(20), BF16(30), F16(1), F32(0), PTQ2_A32(145)"
         ))),
     }
 }
@@ -134,6 +135,7 @@ pub fn ple_type_name(ggml_type: u32) -> &'static str {
         8 => "Q8_0",
         20 => "IQ4_NL",
         30 => "BF16",
+        145 => "PTQ2_A32",
         _ => "UNKNOWN",
     }
 }
@@ -321,6 +323,7 @@ pub fn resolve_ple_profile(
 pub struct PleConfig {
     pub eos_token_id: i32,
     pub image_token_id: i32,
+    pub audio_token_id: i32,
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
     pub layer_multipliers: Vec<u64>,
@@ -338,6 +341,15 @@ impl PleConfig {
         let image_token_id = gguf
             .get_i64("qwen4exp.ple.image_token_id")
             .unwrap_or(248_056) as i32;
+        let audio_token_id = gguf
+            .get_i64("qwen4exp.ple.audio_token_id")
+            .map(|v| v as i32)
+            .unwrap_or_else(|| {
+                gguf.get_string_slice("tokenizer.ggml.tokens")
+                    .and_then(|toks| toks.iter().position(|t| t == "<|audio_pad|>"))
+                    .map(|idx| idx as i32)
+                    .unwrap_or(-1)
+            });
         let ngram_size = gguf
             .get_u64("qwen4exp.ple.ngram_size")
             .ok_or_else(|| ZealError::MissingMetadata("qwen4exp.ple.ngram_size".into()))?
@@ -379,6 +391,7 @@ impl PleConfig {
         Ok(Self {
             eos_token_id,
             image_token_id,
+            audio_token_id,
             ngram_size,
             heads_per_ngram,
             layer_multipliers,
@@ -424,6 +437,7 @@ impl PleHasher {
             cfg: PleConfig {
                 eos_token_id: 1,
                 image_token_id: -1,
+                audio_token_id: -1,
                 ngram_size: 2,
                 heads_per_ngram: 0,
                 layer_multipliers: Vec::new(),
@@ -456,6 +470,21 @@ impl PleHasher {
     #[inline]
     pub fn image_token_id(&self) -> i32 {
         self.cfg.image_token_id
+    }
+
+    #[inline]
+    pub fn audio_token_id(&self) -> i32 {
+        self.cfg.audio_token_id
+    }
+
+    pub fn set_audio_token_id(&mut self, id: i32) {
+        self.cfg.audio_token_id = id;
+    }
+
+    #[inline]
+    fn is_multimodal_pad(&self, t: i32) -> bool {
+        (self.cfg.image_token_id >= 0 && t == self.cfg.image_token_id)
+            || (self.cfg.audio_token_id >= 0 && t == self.cfg.audio_token_id)
     }
 
     /// Compute the `n_heads` raw PLE row IDs for the final token in `hist`, writing into `out`.
@@ -492,15 +521,16 @@ impl PleHasher {
         };
 
         let hlen = hist.len();
-        ctx[0] = hist[hlen - 1];
-        let mut cut = false;
+        let raw0 = hist[hlen - 1];
+        let mut cut = self.is_multimodal_pad(raw0);
+        ctx[0] = if cut { eos } else { raw0 };
         for s in 1..ngram {
             let t = if cut || s >= hlen {
                 -1
             } else {
                 hist[hlen - 1 - s]
             };
-            cut = cut || (t < 0) || (t == eos);
+            cut = cut || (t < 0) || (t == eos) || self.is_multimodal_pad(t);
             ctx[s] = if cut { eos } else { t };
         }
 
@@ -570,15 +600,16 @@ impl PleHasher {
                 win.remove(0);
             }
             let wlen = win.len();
-            ctx[0] = win[wlen - 1];
-            let mut cut = false;
+            let raw0 = win[wlen - 1];
+            let mut cut = self.is_multimodal_pad(raw0);
+            ctx[0] = if cut { eos } else { raw0 };
             for s in 1..ngram {
                 let t = if cut || s >= wlen {
                     -1
                 } else {
                     win[wlen - 1 - s]
                 };
-                cut = cut || (t < 0) || (t == eos);
+                cut = cut || (t < 0) || (t == eos) || self.is_multimodal_pad(t);
                 ctx[s] = if cut { eos } else { t };
             }
             let m0 = (ctx[0] as i64 as u64).wrapping_mul(mults[0]);
@@ -1005,5 +1036,36 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_ptq2_a32_and_ple_audio_masking() {
+        assert_eq!(ple_row_bytes_for_ggml_type(145).unwrap(), 40);
+        assert_eq!(ple_type_name(145), "PTQ2_A32");
+
+        let cfg = PleConfig {
+            eos_token_id: 248_044,
+            image_token_id: 248_056,
+            audio_token_id: 248_060,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            layer_multipliers: vec![17, 31, 53],
+            head_offsets: vec![0, 100, 200, 300],
+            head_vocab_sizes: vec![97, 97, 97, 97],
+        };
+        let hasher = PleHasher::new(cfg);
+
+        let after_audio = hasher.ple_rows_for_step(&[100, 248_060, 248_060, 42]);
+        let after_eos = hasher.ple_rows_for_step(&[248_044, 42]);
+        assert_eq!(after_audio, after_eos);
+
+        let at_audio = hasher.ple_rows_for_step(&[100, 248_060]);
+        let at_eos = hasher.ple_rows_for_step(&[248_044]);
+        assert_eq!(at_audio, at_eos);
+
+        let slice_rows = hasher.ple_rows_for_slice(&[], &[100, 248_060, 42]);
+        assert_eq!(slice_rows.len(), 3 * 4);
+        assert_eq!(&slice_rows[4..8], at_audio.as_slice());
+        assert_eq!(&slice_rows[8..12], after_audio.as_slice());
     }
 }

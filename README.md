@@ -44,6 +44,15 @@ Forged from clean pure-BF16 Mistral 3 checkpoints (`$0.00` local forge) and serv
 | **`AitherCore-8B`** *(`Mixed Q8_0-Attn` / `PTQ2_A32`)* | `AitherCore-8B-Hadamard-Mixed.gguf` · `AitherCore-8B-Hadamard-PTQ2_A32.gguf` | **`3.98 GiB`** / **`2.99 GiB`** | **`4.62 GiB`** / **`3.63 GiB`** | **`764.5 tok/s`** | **`46.5`** / **`58.4 tok/s`** | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-8B-Hadamard-PTQ2_A32) |
 | **`AitherCore-14B`** *(`Mixed Q8_0-Attn` + 5-Expert MoLoRA)* | `AitherCore-14B-Hadamard-Mixed.gguf` · `AitherCore-14B-Hadamard-PTQ2_A32.gguf` | **`6.04 GiB`** / **`4.57 GiB`** | **`6.77 GiB`** / **`5.40 GiB`** | **`490.0 tok/s`** | **`30.6`** / **`27.6 tok/s`** *(5-exp)* | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-14B-Hadamard-PTQ2_A32) |
 
+### Native Whisper Audio + Pixtral Vision + Qwen3.5 DeltaNet Omni (`v1.6.0`)
+
+`awzeal-d` (`v1.6.0`) unifies native `input_audio` (Whisper CUDA + portable C encoder + `12.5 Hz` `stack_swiglu` `.audioproj.gguf`), native **Pixtral ViT** (`awzeal_mmproj.cu`, CUDA vs HF `transformers` parity `cos=0.999998`, `MAE=0.00005`), Mistral-3 Tekken multimodal token interleaving, and **Qwen3.5 DeltaNet Pre-Hadamard LoRA targets** (`attn_qkv`, `attn_gate`, `ssm_out`) in one resident context — live-verified on a 12 GB RTX 5070 Laptop GPU (`$0.00` cloud spend):
+
+- **[`AitherBits-4B-v3-Omni`](https://huggingface.co/Aitherium/AitherBits-4B-v3-Omni)** — `41.25 tok/s` `batch=1` decode (`1,189.5 tok/s` prefill, `6,321 MiB` free VRAM), `10/10` held-out GUI JSON/schema (`760–1,455 ms` grounder), verbatim 16 kHz speech in `616–884 ms`.
+- **[`AitherCore-3B / 8B / 14B Anima Omni`](https://huggingface.co/Aitherium/AitherCore-14B-Hadamard-PTQ2_A32)** — Pixtral Vision + Whisper Audio + GUI LoRA across `3B` (`~3.4 GiB` VRAM, `1,479 ms` grounder), `8B` (`4,232 MiB` free VRAM), and `14B Anima Spine v3` (all 40L GPU-resident, **`42.45 tok/s`** `batch=1`, `1,610 MiB` free VRAM, verbatim speech in `1.0–1.4s`).
+- **[`Aither-AudioProj-v3-WhisperSmall`](https://huggingface.co/Aitherium/Aither-AudioProj-v3-WhisperSmall)** — Stage-2 Whisper projectors & AudioVision LoRAs for `AitherZeal-35B-128E` and `AitherZeal-35B` flagship (`54.4–112.3 tok/s` `batch=1` on RTX 5090).
+- **Live Receipts & Mirrors:** [Omni Release Receipts (`omni.a30.run`)](https://omni.a30.run/) · [Receipts Directory](https://receipts.a30.run/directory) · [`Aitherium/aitherkvcache`](https://github.com/Aitherium/aitherkvcache)
+
 #### Try AitherCore in 1 Command with Docker (Zero PyTorch, Public GHCR)
 
 ```bash

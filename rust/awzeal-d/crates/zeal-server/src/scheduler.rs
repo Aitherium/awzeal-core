@@ -27,6 +27,7 @@ use crate::prefix_kv::{
     PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key, resolve_anchor_token_ids_from_env,
 };
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
+use crate::audio::AudioPrefillData;
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
 use crate::vision::VisionPrefillData;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -88,6 +89,7 @@ pub struct SubmitParams {
     pub stop_strs: Vec<String>,
     pub priority: PrioritySpec,
     pub vision: Option<VisionPrefillData>,
+    pub audio: Option<AudioPrefillData>,
     pub lora_scales: Vec<(usize, f32)>,
     pub moe_routing: MoeRoutingConfig,
     pub enable_thinking: bool,
@@ -206,6 +208,7 @@ struct GenRequest {
     drafter: Option<ReqDrafter>,
     utf8_dec: IncrementalUtf8Decoder,
     vision: Option<VisionPrefillData>,
+    audio: Option<AudioPrefillData>,
     lora_scales: Vec<(usize, f32)>,
     lora_key: u64,
     moe_routing: MoeRoutingConfig,
@@ -673,6 +676,7 @@ impl ContinuousBatchScheduler {
                 drafter: None,
                 utf8_dec: IncrementalUtf8Decoder::new(),
                 vision: params.vision,
+                audio: params.audio,
                 lora_key: pkv_key,
                 lora_scales: params.lora_scales,
                 moe_routing: params.moe_routing,
@@ -1241,7 +1245,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     seq_no: r.seq_no,
                     slot: r.slot,
                     is_interactive: r.is_interactive(),
-                    has_vision: r.vision.is_some(),
+                    has_multimodal: r.vision.is_some() || r.audio.is_some(),
                     lora_key: r.lora_key,
                     prefill_pos: r.prefill_pos,
                     prompt_ids: &r.prompt_ids,
@@ -1254,7 +1258,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 &mut self.backend,
                 req.seq_no,
                 slot,
-                req.vision.is_some(),
+                req.vision.is_some() || req.audio.is_some(),
                 req.lora_key,
                 &req.prompt_ids,
                 &mut req.prefill_pos,
@@ -1337,7 +1341,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 seq_no: r.seq_no,
                 slot: r.slot,
                 is_interactive: r.is_interactive(),
-                has_vision: r.vision.is_some(),
+                has_multimodal: r.vision.is_some() || r.audio.is_some(),
                 lora_key: r.lora_key,
                 prefill_pos: r.prefill_pos,
                 prompt_ids: &r.prompt_ids,
@@ -1471,6 +1475,36 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     vis.encoded = true;
                 }
             }
+            if encode_err.is_none() {
+                if let Some(aud) = req.audio.as_mut() {
+                    if !aud.encoded {
+                        let mut aud_combined: Vec<f32> = Vec::new();
+                        for clip in &aud.raw_clips {
+                            match self.backend.encode_mel(&clip.mel_f32, clip.n_mels, clip.n_frames) {
+                                Ok((embd, n_toks)) => {
+                                    if n_toks as usize != clip.n_toks_exp {
+                                        encode_err = Some(format!(
+                                            "audioproj encode_mel returned {n_toks} tokens, expected {}",
+                                            clip.n_toks_exp
+                                        ));
+                                        break;
+                                    }
+                                    aud_combined.extend_from_slice(&embd);
+                                }
+                                Err(e) => {
+                                    encode_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if encode_err.is_none() {
+                            vis.vis_embd.extend_from_slice(&aud_combined);
+                            aud.raw_clips.clear();
+                            aud.encoded = true;
+                        }
+                    }
+                }
+            }
             if let Some(e) = encode_err {
                 Err(e)
             } else {
@@ -1544,7 +1578,17 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 .map(|t| t.elapsed().as_secs_f64())
                 .unwrap_or(dt);
 
-            let first_tok = if req.sampling.needs_host_sampling() {
+            let gpu_penalties_ok = self.backend.gpu_penalties_supported();
+            let first_host_only = req.sampling.frequency_penalty.abs() > 1e-6
+                || !req.sampling.logit_biases.is_empty()
+                || (req.sampling.needs_host_sampling() && !gpu_penalties_ok);
+            let first_gpu_ex = !first_host_only
+                && gpu_penalties_ok
+                && (req.sampling.has_penalties()
+                    || req.sampling.top_k > 1
+                    || req.sampling.min_p > 0.0
+                    || req.sampling.seed.is_some());
+            let first_tok = if first_host_only {
                 let step_seed = match req.seed_state.as_mut() {
                     Some(st) => {
                         *st = st.wrapping_add(0x9E3779B97F4A7C15);
@@ -1559,6 +1603,25 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     &req.gen_ids,
                     step_seed,
                 )
+            } else if first_gpu_ex {
+                let step_seed = match req.seed_state.as_mut() {
+                    Some(st) => {
+                        *st = st.wrapping_add(0x9E3779B97F4A7C15);
+                        *st
+                    }
+                    None => self.next_seed(),
+                };
+                match self
+                    .backend
+                    .sample_last_gpu_ex(&req.sampling, &req.hist, step_seed)
+                {
+                    Ok(tok) => tok,
+                    Err(err) => {
+                        req.send_event(StreamEvent::Error(err));
+                        self.finish_req(req, Some("error"));
+                        return dt;
+                    }
+                }
             } else if req.sampling.effective_gpu_temperature() > 1e-5 {
                 let seed = self.next_seed();
                 self.backend.sample_last_gpu(
@@ -1572,7 +1635,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
 
             req.t_decode_start = Some(Instant::now());
             req.decode_steps += 1;
-            let has_vision = req.vision.is_some();
+            let has_multimodal = req.vision.is_some() || req.audio.is_some();
             let (finished, _) = self.emit_tokens_batch(&mut req, &[first_tok]);
             if finished {
                 if self.pkv.is_anchor_token(first_tok) {
@@ -1580,7 +1643,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     self.pkv.snapshot_anchor_now(
                         &mut self.backend,
                         slot,
-                        has_vision,
+                        has_multimodal,
                         req.lora_key,
                         &req.hist,
                         snap_pos,
@@ -1593,7 +1656,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 req.hist.push(first_tok);
                 let target_len = req.hist.len();
                 self.pkv
-                    .arm_decode_anchor(has_vision, first_tok, target_len, &mut req.pkv);
+                    .arm_decode_anchor(has_multimodal, first_tok, target_len, &mut req.pkv);
                 self.slot_info[slot].state = "decode".to_string();
                 self.decoding.push(req);
             }
@@ -1689,7 +1752,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
         self.slot_info[slot].pos = pos + n_u;
 
         let burst = &out_emit[..n_u];
-        let has_vision = req.vision.is_some();
+        let has_multimodal = req.vision.is_some() || req.audio.is_some();
         let (finished, n_kept) = self.emit_tokens_batch(req, burst);
         req.decode_steps += n_kept + usize::from(finished && n_kept < n_u);
         if !finished && n_kept > 0 {
@@ -1702,7 +1765,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 self.pkv.snapshot_anchor_now(
                     &mut self.backend,
                     slot,
-                    has_vision,
+                    has_multimodal,
                     req.lora_key,
                     &req.hist,
                     snap_pos,
@@ -1711,7 +1774,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             }
             let target_len = req.hist.len();
             self.pkv
-                .arm_decode_anchor(has_vision, req.next_tok, target_len, &mut req.pkv);
+                .arm_decode_anchor(has_multimodal, req.next_tok, target_len, &mut req.pkv);
         } else if finished && n_kept + 1 == n_u && self.pkv.is_anchor_token(burst[n_kept]) {
             // Bonus token was a stop anchor (e.g. <|im_end|>): slot state holds exact committed prefix.
             req.hist.extend_from_slice(&burst[..n_kept]);
@@ -1719,7 +1782,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
             self.pkv.snapshot_anchor_now(
                 &mut self.backend,
                 slot,
-                has_vision,
+                has_multimodal,
                 req.lora_key,
                 &req.hist,
                 snap_pos,
@@ -1930,12 +1993,22 @@ impl<B: InferenceBackend> SchedRunner<B> {
                         for r in batch.iter_mut() {
                             eff_sampling.push(r.loop_steer.next_escape_sampling(&r.sampling));
                         }
+                        let gpu_penalties_ok = self.backend.gpu_penalties_supported();
                         let use_host_sample = batch.iter().enumerate().any(|(bi, r)| {
-                            eff_sampling[bi]
-                                .as_ref()
-                                .unwrap_or(&r.sampling)
-                                .needs_host_sampling()
+                            let sp = eff_sampling[bi].as_ref().unwrap_or(&r.sampling);
+                            sp.frequency_penalty.abs() > 1e-6
+                                || !sp.logit_biases.is_empty()
+                                || (sp.needs_host_sampling() && !gpu_penalties_ok)
                         });
+                        let use_gpu_ex = !use_host_sample
+                            && gpu_penalties_ok
+                            && batch.iter().enumerate().any(|(bi, r)| {
+                                let sp = eff_sampling[bi].as_ref().unwrap_or(&r.sampling);
+                                sp.has_penalties()
+                                    || sp.top_k > 1
+                                    || sp.min_p > 0.0
+                                    || sp.seed.is_some()
+                            });
 
                         for (bi, r) in batch.iter_mut().enumerate() {
                             let sp = eff_sampling[bi].as_ref().unwrap_or(&r.sampling);
@@ -1972,6 +2045,25 @@ impl<B: InferenceBackend> SchedRunner<B> {
                                 &hists,
                                 &params,
                                 &gen_ids,
+                                &c_seeds[..g_len],
+                                &mut c_out[..g_len],
+                            )
+                        } else if use_gpu_ex {
+                            let hists: Vec<&[i32]> =
+                                batch.iter().map(|r| r.hist.as_slice()).collect();
+                            let params: Vec<&SamplingParams> = batch
+                                .iter()
+                                .enumerate()
+                                .map(|(bi, r)| eff_sampling[bi].as_ref().unwrap_or(&r.sampling))
+                                .collect();
+                            self.backend.batch_decode_sampled_ex(
+                                &c_slots[..g_len],
+                                &c_toks[..g_len],
+                                &c_pos[..g_len],
+                                &hists,
+                                &params,
+                                &c_temps[..g_len],
+                                &c_top_ps[..g_len],
                                 &c_seeds[..g_len],
                                 &mut c_out[..g_len],
                             )
@@ -2020,7 +2112,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
 
                             for (bi, mut r) in batch.into_iter().enumerate() {
                                 r.decode_steps += 1;
-                                let has_vision = r.vision.is_some();
+                                let has_multimodal = r.vision.is_some() || r.audio.is_some();
                                 if let Some(slot) = r.slot {
                                     self.slot_info[slot].pos = r.hist.len();
                                     // GPU slot now holds exact GDN/SWA state through `r.next_tok`
@@ -2029,7 +2121,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                                     self.pkv.flush_pending_anchor(
                                         &mut self.backend,
                                         slot,
-                                        has_vision,
+                                        has_multimodal,
                                         r.lora_key,
                                         &r.hist,
                                         &mut r.pkv,
@@ -2048,7 +2140,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                                             self.pkv.snapshot_anchor_now(
                                                 &mut self.backend,
                                                 slot,
-                                                has_vision,
+                                                has_multimodal,
                                                 r.lora_key,
                                                 &r.hist,
                                                 snap_pos,
@@ -2062,7 +2154,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                                     r.hist.push(tok_id);
                                     let target_len = r.hist.len();
                                     self.pkv.arm_decode_anchor(
-                                        has_vision,
+                                        has_multimodal,
                                         tok_id,
                                         target_len,
                                         &mut r.pkv,
@@ -2141,6 +2233,7 @@ mod tests {
             stop_strs: Vec::new(),
             priority: PrioritySpec::default(),
             vision: None,
+            audio: None,
             lora_scales: Vec::new(),
             moe_routing: MoeRoutingConfig::default(),
             enable_thinking: false,

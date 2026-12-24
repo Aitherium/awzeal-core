@@ -420,6 +420,7 @@ pub type FnQ4MmprojLoad =
     unsafe extern "C" fn(handle: *mut c_void, gguf_path: *const c_char) -> c_int;
 pub type FnQ4MmprojFree = unsafe extern "C" fn(handle: *mut c_void);
 pub type FnQ4MmprojReady = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4MmprojIsPixtral = unsafe extern "C" fn() -> c_int;
 pub type FnQ4MmprojVramBytes = unsafe extern "C" fn(handle: *mut c_void) -> usize;
 pub type FnQ4MmprojDims = unsafe extern "C" fn(
     handle: *mut c_void,
@@ -432,6 +433,216 @@ pub type FnQ4MmprojDims = unsafe extern "C" fn(
 ) -> c_int;
 pub type FnQ4MmprojEncodeRgb = unsafe extern "C" fn(
     handle: *mut c_void,
+    rgb_chw: *const c_float,
+    width: c_int,
+    height: c_int,
+    out_embd_f32: *mut c_float,
+    out_nx: *mut c_int,
+    out_ny: *mut c_int,
+) -> c_int;
+
+// Multimodal Audio Projector (`q4_audioproj_*`, `q4_whisper_load_encoder`)
+pub type FnQ4AudioprojLoad =
+    unsafe extern "C" fn(handle: *mut c_void, gguf_path: *const c_char) -> c_int;
+pub type FnQ4AudioprojFree = unsafe extern "C" fn(handle: *mut c_void);
+pub type FnQ4AudioprojReady = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+pub type FnQ4AudioprojVramBytes = unsafe extern "C" fn(handle: *mut c_void) -> usize;
+pub type FnQ4AudioprojDims = unsafe extern "C" fn(
+    handle: *mut c_void,
+    out_n_mels: *mut c_int,
+    out_downsample: *mut c_int,
+    out_d_in: *mut c_int,
+    out_d_hidden: *mut c_int,
+    out_d_out: *mut c_int,
+) -> c_int;
+pub type FnQ4AudioprojEncodeMel = unsafe extern "C" fn(
+    handle: *mut c_void,
+    mel_f32: *const c_float,
+    n_mels: c_int,
+    n_frames: c_int,
+    out_embd_f32: *mut c_float,
+    out_n_toks: *mut c_int,
+) -> c_int;
+pub type FnQ4WhisperLoadEncoder = unsafe extern "C" fn(
+    handle: *mut c_void,
+    gguf_path: *const c_char,
+    q8_resident: c_int,
+) -> c_int;
+
+// Bonsai (`libawzeal_bonsai.so` + `libawzeal_cuda.so` / `libawzeal_vulkan.so`, `bonsai.h`)
+pub type FnBzInit = unsafe extern "C" fn(
+    model: *const u8,
+    size: u64,
+    arena: *mut u8,
+    arena_size: u64,
+    ctx: i64,
+) -> i64;
+pub type FnBzSetGpuOnlyKv = unsafe extern "C" fn(on: c_int);
+pub type FnBzReset = unsafe extern "C" fn() -> i64;
+pub type FnBzStat = unsafe extern "C" fn(which: i64) -> i64;
+pub type FnBzThreads = unsafe extern "C" fn(n: i64) -> i64;
+pub type FnBzEval = unsafe extern "C" fn(
+    ids: *const i32,
+    n: i64,
+    pos: i64,
+    want_logits: i64,
+) -> *mut c_float;
+pub type FnBzEmbedIds =
+    unsafe extern "C" fn(ids: *const i32, n: i64, out_x: *mut c_float) -> i64;
+pub type FnBzEvalEmb = unsafe extern "C" fn(
+    x_in: *const c_float,
+    n: i64,
+    pos: i64,
+    want_logits: i64,
+) -> *mut c_float;
+pub type FnBzEvalMm = unsafe extern "C" fn(
+    ids: *const i32,
+    ext_emb: *const c_float,
+    ext_row_ids: *const i32,
+    n: i64,
+    pos: i64,
+    want_logits: i64,
+) -> *mut c_float;
+pub type FnBzSetRopeDelta = unsafe extern "C" fn(rope_delta: i64);
+pub type FnBzEvalMmEx = unsafe extern "C" fn(
+    ids: *const i32,
+    ext_emb: *const c_float,
+    ext_row_ids: *const i32,
+    pos_thw_flat: *const i32,
+    rope_delta: i64,
+    n: i64,
+    pos: i64,
+    want_logits: i64,
+) -> *mut c_float;
+pub type FnBzEmbedMmStep = unsafe extern "C" fn(
+    ids: *const i32,
+    ext_emb: *const c_float,
+    ext_row_ids: *const i32,
+    n: i64,
+    out_x: *mut c_float,
+) -> i64;
+pub type FnBzArgmax = unsafe extern "C" fn(logits: *const c_float) -> i64;
+pub type FnBzFillModelDesc = unsafe extern "C" fn(out: *mut BzModelDesc) -> c_int;
+pub type FnBzSetGpuHooks = unsafe extern "C" fn(hooks: *const BzGpuHooks);
+
+// Pre-Hadamard Bonsai/Mistral-3 LoRA ABI (`bonsai.h` & `awzeal_gpu_fwd.cu`)
+pub type FnBzLoraRegister =
+    unsafe extern "C" fn(adapter_id: c_int, alpha: c_float, rank: c_int) -> c_int;
+pub type FnBzLoraSetTensor = unsafe extern "C" fn(
+    adapter_id: c_int,
+    layer: c_int,
+    target: c_int,
+    a: *const c_float,
+    b: *const c_float,
+    in_dim: c_int,
+    out_dim: c_int,
+    rank: c_int,
+) -> c_int;
+pub type FnBzLoraSetScale = unsafe extern "C" fn(adapter_id: c_int, scale: c_float) -> c_int;
+pub type FnBzLoraClearAll = unsafe extern "C" fn();
+
+pub type FnAwzealCudaInit =
+    unsafe extern "C" fn(out_hooks: *mut BzGpuHooks, gpu_permille: u32) -> c_int;
+pub type FnAwzealCudaAttachModel =
+    unsafe extern "C" fn(desc: *const BzModelDesc, hooks: *mut BzGpuHooks) -> c_int;
+pub type FnAwzealVulkanInit =
+    unsafe extern "C" fn(out_hooks: *mut BzGpuHooks, gpu_permille: u32) -> c_int;
+pub type FnAwzealVulkanDeviceName = unsafe extern "C" fn() -> *const c_char;
+pub type FnAwzealCudaNumSlots = unsafe extern "C" fn() -> c_int;
+pub type FnAwzealCudaSlotReset = unsafe extern "C" fn(slot: u32) -> c_int;
+pub type FnAwzealCudaSlotSetRopeDelta = unsafe extern "C" fn(slot: u32, delta: i32) -> c_int;
+pub type FnAwzealCudaSlotPrefillEx = unsafe extern "C" fn(
+    slot: u32,
+    x_in: *const c_float,
+    pos_thw: *const i32,
+    t: u32,
+    pos: u32,
+    rope_delta: i32,
+    want_argmax: c_int,
+    out_argmax: *mut i32,
+) -> c_int;
+pub type FnAwzealCudaBatchStep = unsafe extern "C" fn(
+    x_in: *const c_float,
+    slot_ids: *const u32,
+    positions: *const u32,
+    b: u32,
+    out_argmax: *mut i32,
+) -> c_int;
+pub type FnAwzealCudaSampleLogits = unsafe extern "C" fn(
+    row_idx: u32,
+    temperature: c_float,
+    top_k: i32,
+    top_p: c_float,
+    min_p: c_float,
+    repeat_penalty: c_float,
+    presence_penalty: c_float,
+    recent_ids: *const i32,
+    n_recent: u32,
+    seed: u64,
+    out_token_id: *mut i32,
+) -> c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BatchSampleCtrl {
+    pub seed: [u64; 8],
+    pub temperature: [c_float; 8],
+    pub top_k: [i32; 8],
+    pub top_p: [c_float; 8],
+    pub min_p: [c_float; 8],
+    pub repeat_penalty: [c_float; 8],
+    pub presence_penalty: [c_float; 8],
+    pub n_recent: [u32; 8],
+    pub do_sample: [u32; 8],
+    pub recent_ids: [[i32; 256]; 8],
+}
+
+impl Default for BatchSampleCtrl {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+pub type FnAwzealCudaSetKvFp16 = unsafe extern "C" fn(kv_fp16: c_int);
+pub type FnAwzealCudaReadLogits = unsafe extern "C" fn(b: u32, out_logits: *mut c_float) -> c_int;
+pub type FnAwzealCudaBatchSample = unsafe extern "C" fn(
+    b: u32,
+    ctrl: *const BatchSampleCtrl,
+    out_token_ids: *mut i32,
+) -> c_int;
+pub type FnBzWhisperLoadEncoder = unsafe extern "C" fn(gguf_path: *const c_char) -> c_int;
+pub type FnBzAudioprojLoad = unsafe extern "C" fn(gguf_path: *const c_char) -> c_int;
+pub type FnBzAudioprojFree = unsafe extern "C" fn();
+pub type FnBzAudioprojReady = unsafe extern "C" fn() -> c_int;
+pub type FnBzAudioprojVramBytes = unsafe extern "C" fn() -> usize;
+pub type FnBzAudioprojDims = unsafe extern "C" fn(
+    out_n_mels: *mut c_int,
+    out_downsample: *mut c_int,
+    out_d_in: *mut c_int,
+    out_d_hidden: *mut c_int,
+    out_d_out: *mut c_int,
+) -> c_int;
+pub type FnBzAudioprojEncodeMel = unsafe extern "C" fn(
+    mel_f32: *const c_float,
+    n_mels: c_int,
+    n_frames: c_int,
+    out_embd_f32: *mut c_float,
+    out_n_toks: *mut c_int,
+) -> c_int;
+pub type FnBzMmprojLoad = unsafe extern "C" fn(gguf_path: *const c_char) -> c_int;
+pub type FnBzMmprojFree = unsafe extern "C" fn();
+pub type FnBzMmprojReady = unsafe extern "C" fn() -> c_int;
+pub type FnBzMmprojIsPixtral = unsafe extern "C" fn() -> c_int;
+pub type FnBzMmprojVramBytes = unsafe extern "C" fn() -> usize;
+pub type FnBzMmprojDims = unsafe extern "C" fn(
+    out_patch: *mut c_int,
+    out_merge: *mut c_int,
+    out_proj_dim: *mut c_int,
+    out_img_size: *mut c_int,
+    out_mean3: *mut c_float,
+    out_std3: *mut c_float,
+) -> c_int;
+pub type FnBzMmprojEncodeRgb = unsafe extern "C" fn(
     rgb_chw: *const c_float,
     width: c_int,
     height: c_int,
@@ -708,6 +919,179 @@ impl Default for MmProjDims {
     }
 }
 
+/// Dimensions returned by `q4_audioproj_dims` / `bz_audioproj_dims`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioProjDims {
+    pub n_mels: i32,
+    pub downsample: i32,
+    pub d_in: i32,
+    pub d_hidden: i32,
+    pub d_out: i32,
+}
+
+impl Default for AudioProjDims {
+    fn default() -> Self {
+        Self {
+            n_mels: 80,
+            downsample: 4,
+            d_in: 512,
+            d_hidden: 2048,
+            d_out: 2048,
+        }
+    }
+}
+
+/// C-ABI `bz_wt_desc_t` matching `src/portable/bonsai.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BzWtDesc {
+    pub data: *const u8,
+    pub ne0: i64,
+    pub ne1: i64,
+    pub r#type: u32,
+    pub folded: c_int,
+}
+
+/// C-ABI `bz_layer_desc_t` matching `src/portable/bonsai.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BzLayerDesc {
+    pub rec: c_int,
+    pub slot: c_int,
+    pub attn_norm: *const c_float,
+    pub post_norm: *const c_float,
+    pub wq: BzWtDesc,
+    pub wk: BzWtDesc,
+    pub wv: BzWtDesc,
+    pub wo: BzWtDesc,
+    pub q_norm: *const c_float,
+    pub k_norm: *const c_float,
+    pub wqkv: BzWtDesc,
+    pub wgate: BzWtDesc,
+    pub wout: BzWtDesc,
+    pub alpha: *const c_float,
+    pub beta: *const c_float,
+    pub conv: *const c_float,
+    pub dt: *const c_float,
+    pub ssm_a: *const c_float,
+    pub ssm_norm: *const c_float,
+    pub fgate: BzWtDesc,
+    pub fup: BzWtDesc,
+    pub fdown: BzWtDesc,
+}
+
+/// C-ABI `bz_model_desc_t` matching `src/portable/bonsai.h` (including Mistral-3 extensions).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BzModelDesc {
+    pub n_layer: i64,
+    pub n_embd: i64,
+    pub n_ff: i64,
+    pub n_head: i64,
+    pub n_head_kv: i64,
+    pub head_dim: i64,
+    pub n_rot: i64,
+    pub conv_k: i64,
+    pub d_state: i64,
+    pub n_group: i64,
+    pub dt_rank: i64,
+    pub d_inner: i64,
+    pub n_attn: i64,
+    pub n_rec: i64,
+    pub key_dim: i64,
+    pub conv_ch: i64,
+    pub v_dim: i64,
+    pub n_vocab: i64,
+    pub ctx: i64,
+    pub rope_base: c_float,
+    pub eps: c_float,
+    pub gdn_grouped: c_int,
+    pub dense: c_int,
+    pub yarn: c_int,
+    pub had_block: i64,
+    pub n_sign: i64,
+    pub sign: [*const c_float; 8],
+    pub sign_w: [i64; 8],
+    pub y_fs: c_float,
+    pub y_ext: c_float,
+    pub y_attn: c_float,
+    pub y_corr0: c_float,
+    pub y_corr1: c_float,
+    pub y_mscale: c_float,
+    pub output: BzWtDesc,
+    pub out_norm: *const c_float,
+    pub layers: [BzLayerDesc; 64],
+    pub rope_sections: [i32; 4],
+    pub mistral3: c_int,
+    pub llama4_beta: c_float,
+    pub llama4_orig_ctx: i64,
+}
+
+/// C-ABI `bz_gpu_hooks_t` matching `src/portable/bonsai.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BzGpuHooks {
+    pub ctx: *mut c_void,
+    pub split_rows: Option<unsafe extern "C" fn(ctx: *mut c_void, total_rows: u32) -> u32>,
+    pub matmul_submit: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            w_data: *const c_void,
+            w_type: u32,
+            m: u32,
+            k: u32,
+            r0: u32,
+            r1: u32,
+            act_d: *const u32,
+            act_qs: *const i8,
+            t: u32,
+            out: *mut c_float,
+            ostride: u32,
+        ) -> c_int,
+    >,
+    pub matmul_sync: Option<unsafe extern "C" fn(ctx: *mut c_void, out_gpu_us: *mut u64) -> c_int>,
+    pub report_timing: Option<unsafe extern "C" fn(ctx: *mut c_void, gpu_us: u64, cpu_us: u64)>,
+    pub gpu_permille: u32,
+    pub gpu_chunk: u32,
+    pub matmul_subset: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            w_data: *const c_void,
+            w_type: u32,
+            m: u32,
+            k: u32,
+            cand_ids: *const i32,
+            n_cand: u32,
+            act_d: *const u32,
+            act_qs: *const i8,
+            out_scores: *mut c_float,
+        ) -> c_int,
+    >,
+    pub gpu_forward: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            x_in: *const c_float,
+            t: i64,
+            pos: i64,
+            want_logits: c_int,
+            logits_out: *mut c_float,
+            cand_ids: *const i32,
+            n_cand: i64,
+            cand_scores: *mut c_float,
+        ) -> c_int,
+    >,
+    pub gpu_reset: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub gpu_forward_argmax: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, x_in: *const c_float, t: i64, pos: i64) -> i32,
+    >,
+}
+
+impl Default for BzGpuHooks {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 /// Statistics returned by `ple_cache_stats`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct PleCacheRawStats {
@@ -848,9 +1232,19 @@ pub struct AwzealLib {
     pub q4_mmproj_load: Option<FnQ4MmprojLoad>,
     pub q4_mmproj_free: Option<FnQ4MmprojFree>,
     pub q4_mmproj_ready: Option<FnQ4MmprojReady>,
+    pub q4_mmproj_is_pixtral: Option<FnQ4MmprojIsPixtral>,
     pub q4_mmproj_vram_bytes: Option<FnQ4MmprojVramBytes>,
     pub q4_mmproj_dims: Option<FnQ4MmprojDims>,
     pub q4_mmproj_encode_rgb: Option<FnQ4MmprojEncodeRgb>,
+
+    // Multimodal Audio (`q4_audioproj_*`, `q4_whisper_load_encoder`)
+    pub q4_audioproj_load: Option<FnQ4AudioprojLoad>,
+    pub q4_audioproj_free: Option<FnQ4AudioprojFree>,
+    pub q4_audioproj_ready: Option<FnQ4AudioprojReady>,
+    pub q4_audioproj_vram_bytes: Option<FnQ4AudioprojVramBytes>,
+    pub q4_audioproj_dims: Option<FnQ4AudioprojDims>,
+    pub q4_audioproj_encode_mel: Option<FnQ4AudioprojEncodeMel>,
+    pub q4_whisper_load_encoder: Option<FnQ4WhisperLoadEncoder>,
 
     // Per-Request Pre-Hadamard LoRA (`q4_lora_*`)
     pub q4_lora_register: Option<FnQ4LoraRegister>,
@@ -1036,12 +1430,35 @@ impl AwzealLib {
                 q4_mtp_forward_debug: load_opt(&lib, b"q4_mtp_forward_debug\0"),
                 q4_harvest_hidden_seq: load_opt(&lib, b"q4_harvest_hidden_seq\0"),
 
-                q4_mmproj_load: load_opt(&lib, b"q4_mmproj_load\0"),
-                q4_mmproj_free: load_opt(&lib, b"q4_mmproj_free\0"),
-                q4_mmproj_ready: load_opt(&lib, b"q4_mmproj_ready\0"),
-                q4_mmproj_vram_bytes: load_opt(&lib, b"q4_mmproj_vram_bytes\0"),
-                q4_mmproj_dims: load_opt(&lib, b"q4_mmproj_dims\0"),
-                q4_mmproj_encode_rgb: load_opt(&lib, b"q4_mmproj_encode_rgb\0"),
+                q4_mmproj_load: load_opt(&lib, b"q4_mmproj_load\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_load\0")),
+                q4_mmproj_free: load_opt(&lib, b"q4_mmproj_free\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_free\0")),
+                q4_mmproj_ready: load_opt(&lib, b"q4_mmproj_ready\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_ready\0")),
+                q4_mmproj_is_pixtral: load_opt(&lib, b"q4_mmproj_is_pixtral\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_is_pixtral\0")),
+                q4_mmproj_vram_bytes: load_opt(&lib, b"q4_mmproj_vram_bytes\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_vram_bytes\0")),
+                q4_mmproj_dims: load_opt(&lib, b"q4_mmproj_dims\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_dims\0")),
+                q4_mmproj_encode_rgb: load_opt(&lib, b"q4_mmproj_encode_rgb\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_mmproj_encode_rgb\0")),
+
+                q4_audioproj_load: load_opt(&lib, b"q4_audioproj_load\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_load\0")),
+                q4_audioproj_free: load_opt(&lib, b"q4_audioproj_free\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_free\0")),
+                q4_audioproj_ready: load_opt(&lib, b"q4_audioproj_ready\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_ready\0")),
+                q4_audioproj_vram_bytes: load_opt(&lib, b"q4_audioproj_vram_bytes\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_vram_bytes\0")),
+                q4_audioproj_dims: load_opt(&lib, b"q4_audioproj_dims\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_dims\0")),
+                q4_audioproj_encode_mel: load_opt(&lib, b"q4_audioproj_encode_mel\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_audioproj_encode_mel\0")),
+                q4_whisper_load_encoder: load_opt(&lib, b"q4_whisper_load_encoder\0")
+                    .or_else(|| load_opt(&lib, b"dsv4_whisper_load_encoder\0")),
 
                 q4_lora_register: load_opt(&lib, b"q4_lora_register\0"),
                 q4_lora_set_tensor: load_opt(&lib, b"q4_lora_set_tensor\0"),
@@ -1266,6 +1683,174 @@ impl Drop for SamDrafter {
             }
             self.ptr = std::ptr::null_mut();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic library wrappers for Bonsai (`libawzeal_bonsai.so` + CUDA/Vulkan hooks)
+// ---------------------------------------------------------------------------
+
+pub struct BonsaiLib {
+    path: PathBuf,
+    pub bz_init: FnBzInit,
+    pub bz_set_gpu_only_kv: Option<FnBzSetGpuOnlyKv>,
+    pub bz_reset: FnBzReset,
+    pub bz_stat: FnBzStat,
+    pub bz_threads: FnBzThreads,
+    pub bz_eval: FnBzEval,
+    pub bz_embed_ids: FnBzEmbedIds,
+    pub bz_eval_emb: Option<FnBzEvalEmb>,
+    pub bz_eval_mm: Option<FnBzEvalMm>,
+    pub bz_set_rope_delta: Option<FnBzSetRopeDelta>,
+    pub bz_eval_mm_ex: Option<FnBzEvalMmEx>,
+    pub bz_embed_mm_step: Option<FnBzEmbedMmStep>,
+    pub bz_argmax: FnBzArgmax,
+    pub bz_fill_model_desc: FnBzFillModelDesc,
+    pub bz_set_gpu_hooks: FnBzSetGpuHooks,
+    pub bz_lora_register: Option<FnBzLoraRegister>,
+    pub bz_lora_set_tensor: Option<FnBzLoraSetTensor>,
+    pub bz_lora_set_scale: Option<FnBzLoraSetScale>,
+    pub bz_lora_clear_all: Option<FnBzLoraClearAll>,
+    _lib: Library,
+}
+
+unsafe impl Send for BonsaiLib {}
+unsafe impl Sync for BonsaiLib {}
+
+impl BonsaiLib {
+    pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        let path_buf = path.as_ref().to_path_buf();
+        let lib = unsafe {
+            Library::new(&path_buf)
+                .map_err(|e| ZealError::Library(format!("dlopen({}) failed: {e}", path_buf.display())))?
+        };
+        unsafe {
+            let bz_set_gpu_hooks = load_opt(&lib, b"bz_set_gpu_hooks\0")
+                .or_else(|| load_opt(&lib, b"bonsai_set_gpu_hooks\0"))
+                .ok_or(ZealError::MissingSymbol("bz_set_gpu_hooks"))?;
+            Ok(Arc::new(Self {
+                path: path_buf,
+                bz_init: load_req(&lib, "bz_init", b"bz_init\0")?,
+                bz_set_gpu_only_kv: load_opt(&lib, b"bz_set_gpu_only_kv\0"),
+                bz_reset: load_req(&lib, "bz_reset", b"bz_reset\0")?,
+                bz_stat: load_req(&lib, "bz_stat", b"bz_stat\0")?,
+                bz_threads: load_req(&lib, "bz_threads", b"bz_threads\0")?,
+                bz_eval: load_req(&lib, "bz_eval", b"bz_eval\0")?,
+                bz_embed_ids: load_req(&lib, "bz_embed_ids", b"bz_embed_ids\0")?,
+                bz_eval_emb: load_opt(&lib, b"bz_eval_emb\0"),
+                bz_eval_mm: load_opt(&lib, b"bz_eval_mm\0"),
+                bz_set_rope_delta: load_opt(&lib, b"bz_set_rope_delta\0"),
+                bz_eval_mm_ex: load_opt(&lib, b"bz_eval_mm_ex\0"),
+                bz_embed_mm_step: load_opt(&lib, b"bz_embed_mm_step\0"),
+                bz_argmax: load_req(&lib, "bz_argmax", b"bz_argmax\0")?,
+                bz_fill_model_desc: load_req(&lib, "bz_fill_model_desc", b"bz_fill_model_desc\0")?,
+                bz_set_gpu_hooks,
+                bz_lora_register: load_opt(&lib, b"bz_lora_register\0"),
+                bz_lora_set_tensor: load_opt(&lib, b"bz_lora_set_tensor\0"),
+                bz_lora_set_scale: load_opt(&lib, b"bz_lora_set_scale\0"),
+                bz_lora_clear_all: load_opt(&lib, b"bz_lora_clear_all\0"),
+                _lib: lib,
+            }))
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub struct BonsaiGpuLib {
+    path: PathBuf,
+    pub awzeal_cuda_init: Option<FnAwzealCudaInit>,
+    pub awzeal_cuda_attach_model: Option<FnAwzealCudaAttachModel>,
+    pub awzeal_cuda_set_kv_fp16: Option<FnAwzealCudaSetKvFp16>,
+    pub awzeal_vulkan_init: Option<FnAwzealVulkanInit>,
+    pub awzeal_vulkan_device_name: Option<FnAwzealVulkanDeviceName>,
+    pub awzeal_cuda_num_slots: Option<FnAwzealCudaNumSlots>,
+    pub awzeal_cuda_slot_reset: Option<FnAwzealCudaSlotReset>,
+    pub awzeal_cuda_slot_set_rope_delta: Option<FnAwzealCudaSlotSetRopeDelta>,
+    pub awzeal_cuda_slot_prefill_ex: Option<FnAwzealCudaSlotPrefillEx>,
+    pub awzeal_cuda_batch_step: Option<FnAwzealCudaBatchStep>,
+    pub awzeal_cuda_read_logits: Option<FnAwzealCudaReadLogits>,
+    pub awzeal_cuda_batch_sample: Option<FnAwzealCudaBatchSample>,
+    pub awzeal_cuda_sample_logits: Option<FnAwzealCudaSampleLogits>,
+    pub awzeal_cuda_lora_register: Option<FnBzLoraRegister>,
+    pub awzeal_cuda_lora_set_tensor: Option<FnBzLoraSetTensor>,
+    pub awzeal_cuda_lora_set_scale: Option<FnBzLoraSetScale>,
+    pub awzeal_cuda_lora_clear: Option<FnBzLoraClearAll>,
+    pub bz_whisper_load_encoder: Option<FnBzWhisperLoadEncoder>,
+    pub bz_audioproj_load: Option<FnBzAudioprojLoad>,
+    pub bz_audioproj_free: Option<FnBzAudioprojFree>,
+    pub bz_audioproj_ready: Option<FnBzAudioprojReady>,
+    pub bz_audioproj_vram_bytes: Option<FnBzAudioprojVramBytes>,
+    pub bz_audioproj_dims: Option<FnBzAudioprojDims>,
+    pub bz_audioproj_encode_mel: Option<FnBzAudioprojEncodeMel>,
+    pub bz_mmproj_load: Option<FnBzMmprojLoad>,
+    pub bz_mmproj_free: Option<FnBzMmprojFree>,
+    pub bz_mmproj_ready: Option<FnBzMmprojReady>,
+    pub bz_mmproj_is_pixtral: Option<FnBzMmprojIsPixtral>,
+    pub bz_mmproj_vram_bytes: Option<FnBzMmprojVramBytes>,
+    pub bz_mmproj_dims: Option<FnBzMmprojDims>,
+    pub bz_mmproj_encode_rgb: Option<FnBzMmprojEncodeRgb>,
+    _lib: Library,
+}
+
+unsafe impl Send for BonsaiGpuLib {}
+unsafe impl Sync for BonsaiGpuLib {}
+
+impl BonsaiGpuLib {
+    pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        let path_buf = path.as_ref().to_path_buf();
+        let lib = unsafe {
+            Library::new(&path_buf)
+                .map_err(|e| ZealError::Library(format!("dlopen({}) failed: {e}", path_buf.display())))?
+        };
+        unsafe {
+            Ok(Arc::new(Self {
+                path: path_buf,
+                awzeal_cuda_init: load_opt(&lib, b"awzeal_cuda_init\0"),
+                awzeal_cuda_attach_model: load_opt(&lib, b"awzeal_cuda_attach_model\0"),
+                awzeal_cuda_set_kv_fp16: load_opt(&lib, b"awzeal_cuda_set_kv_fp16\0"),
+                awzeal_vulkan_init: load_opt(&lib, b"awzeal_vulkan_init\0"),
+                awzeal_vulkan_device_name: load_opt(&lib, b"awzeal_vulkan_device_name\0"),
+                awzeal_cuda_num_slots: load_opt(&lib, b"awzeal_cuda_num_slots\0"),
+                awzeal_cuda_slot_reset: load_opt(&lib, b"awzeal_cuda_slot_reset\0"),
+                awzeal_cuda_slot_set_rope_delta: load_opt(&lib, b"awzeal_cuda_slot_set_rope_delta\0"),
+                awzeal_cuda_slot_prefill_ex: load_opt(&lib, b"awzeal_cuda_slot_prefill_ex\0"),
+                awzeal_cuda_batch_step: load_opt(&lib, b"awzeal_cuda_batch_step\0"),
+                awzeal_cuda_read_logits: load_opt(&lib, b"awzeal_cuda_read_logits\0"),
+                awzeal_cuda_batch_sample: load_opt(&lib, b"awzeal_cuda_batch_sample\0"),
+                awzeal_cuda_sample_logits: load_opt(&lib, b"awzeal_cuda_sample_logits\0"),
+                awzeal_cuda_lora_register: load_opt(&lib, b"awzeal_cuda_lora_register\0"),
+                awzeal_cuda_lora_set_tensor: load_opt(&lib, b"awzeal_cuda_lora_set_tensor\0"),
+                awzeal_cuda_lora_set_scale: load_opt(&lib, b"awzeal_cuda_lora_set_scale\0"),
+                awzeal_cuda_lora_clear: load_opt(&lib, b"awzeal_cuda_lora_clear\0"),
+                bz_whisper_load_encoder: load_opt(&lib, b"bz_whisper_load_encoder\0"),
+                bz_audioproj_load: load_opt(&lib, b"bz_audioproj_load\0"),
+                bz_audioproj_free: load_opt(&lib, b"bz_audioproj_free\0"),
+                bz_audioproj_ready: load_opt(&lib, b"bz_audioproj_ready\0"),
+                bz_audioproj_vram_bytes: load_opt(&lib, b"bz_audioproj_vram_bytes\0"),
+                bz_audioproj_dims: load_opt(&lib, b"bz_audioproj_dims\0"),
+                bz_audioproj_encode_mel: load_opt(&lib, b"bz_audioproj_encode_mel\0"),
+                bz_mmproj_load: load_opt(&lib, b"bz_mmproj_load\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_load\0")),
+                bz_mmproj_free: load_opt(&lib, b"bz_mmproj_free\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_free\0")),
+                bz_mmproj_ready: load_opt(&lib, b"bz_mmproj_ready\0"),
+                bz_mmproj_is_pixtral: load_opt(&lib, b"bz_mmproj_is_pixtral\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_is_pixtral\0")),
+                bz_mmproj_vram_bytes: load_opt(&lib, b"bz_mmproj_vram_bytes\0"),
+                bz_mmproj_dims: load_opt(&lib, b"bz_mmproj_dims\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_dims\0")),
+                bz_mmproj_encode_rgb: load_opt(&lib, b"bz_mmproj_encode_rgb\0")
+                    .or_else(|| load_opt(&lib, b"awzeal_mmproj_encode_rgb\0")),
+                _lib: lib,
+            }))
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -1586,4 +2171,17 @@ impl Drop for PleMmapHandle {
 /// Convert a Rust `&str` to `CString` cleanly.
 pub(crate) fn to_cstring(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| ZealError::InvalidArgument(format!("interior NUL in string: {s:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bonsai_abi_structs_match_c_header_layout() {
+        assert_eq!(std::mem::size_of::<BzWtDesc>(), 32);
+        assert_eq!(std::mem::size_of::<BzLayerDesc>(), 408);
+        assert_eq!(std::mem::size_of::<BzModelDesc>(), 26528);
+        assert_eq!(std::mem::size_of::<BzGpuHooks>(), 80);
+    }
 }

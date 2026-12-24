@@ -100,7 +100,15 @@ pub struct Cli {
     #[arg(long, env = "AWZEAL_MMPROJ", default_value = "")]
     pub mmproj: String,
 
-    /// Optional GGUF LoRA adapter path(s) loaded onto GPU at startup (repeatable; default scale 0.0)
+    /// Optional GGUF audio projector path (`*.audioproj.gguf`)
+    #[arg(long = "audio-proj", env = "AWZEAL_AUDIO_PROJ", default_value = "")]
+    pub audio_proj: String,
+
+    /// Optional Whisper encoder GGUF path (`--whisper-gguf`)
+    #[arg(long = "whisper-gguf", env = "AWZEAL_WHISPER_GGUF", default_value = "")]
+    pub whisper_gguf: String,
+
+    /// Optional GGUF LoRA adapter path(s) loaded onto GPU at startup (repeatable; default scale 1.0)
     #[arg(long = "lora")]
     pub lora: Vec<String>,
 
@@ -361,6 +369,10 @@ impl PkvConfig {
 impl Cli {
     pub fn resolved_kv_quant(&self) -> KvQuant {
         self.kv_quant.unwrap_or_else(KvQuant::from_env_default)
+    }
+
+    pub fn kv_quant_explicit(&self) -> bool {
+        self.kv_quant.is_some() || env::var_os("AWZEAL_KV_BITS").is_some()
     }
 
     pub fn parsed_extra_aliases(&self) -> Vec<String> {

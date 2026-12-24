@@ -2635,15 +2635,13 @@ static void ffn(i64 il, const layer_t *L, i64 T) {
     bz_lora_apply_cpu((int)il, BZ_LORA_FFN_DOWN, b_g, F, T, b_att, E);
 }
 
-static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
+static i64 g_rope_delta = 0;
+
+static void forward_chunk_x(i64 T, i64 pos, int want_logits) {
     const i64 E = M.n_embd;
     if (!M.tok_embd.data || !M.out_norm || !M.output.data) {
         g_eval_err = E_PARTS;
         return;
-    }
-    for (i64 t = 0; t < T; t++) {
-        embed(ids[t], b_x + t * E);
-        if (g_eval_err) return;
     }
     if (g_gpu_hooks.gpu_forward && !g_has_nonresident) {
         int rc = g_gpu_hooks.gpu_forward(g_gpu_hooks.ctx, b_x, T, pos, want_logits,
@@ -2739,6 +2737,81 @@ static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
         matmul(&M.output, 1, g_logits, M.n_vocab);
         if (g_eval_err) return;
     }
+}
+
+static void forward_chunk(const i32 *ids, i64 T, i64 pos, int want_logits) {
+    const i64 E = M.n_embd;
+    if (!M.tok_embd.data || !M.out_norm || !M.output.data) {
+        g_eval_err = E_PARTS;
+        return;
+    }
+    for (i64 t = 0; t < T; t++) {
+        embed(ids[t], b_x + t * E);
+        if (g_eval_err) return;
+    }
+    forward_chunk_x(T, pos, want_logits);
+}
+
+i64 bz_embed_mm_step(const i32 *ids, const float *ext_emb, const i32 *ext_row_ids, i64 n, float *out_x) {
+    if (!g_init_ok || !out_x || n <= 0) return -1;
+    const i64 E = M.n_embd;
+    g_eval_err = 0;
+    for (i64 t = 0; t < n; t++) {
+        i32 erow = ext_row_ids ? ext_row_ids[t] : -1;
+        if (erow >= 0 && ext_emb) {
+            bz_memcpy(out_x + t * E, ext_emb + (i64)erow * E, (u64)E * sizeof(float));
+        } else {
+            if (!ids || ids[t] < 0 || (i64)ids[t] >= M.n_vocab) return -2;
+            embed(ids[t], out_x + t * E);
+            if (g_eval_err) return -3;
+        }
+    }
+    return E;
+}
+
+float *bz_eval_emb(const float *x_in, i64 n, i64 pos, i64 want_logits) {
+    if (!g_init_ok || !x_in || n <= 0 || pos < 0 || !g_kcache || !g_logits || M.n_vocab <= 0 || pos > g_ctx - n) return 0;
+    if (g_has_nonresident && !g_tier_hooks.acquire_layer) return 0;
+    const i64 E = M.n_embd;
+    g_eval_err = 0;
+    const i64 step = (g_gpu_hooks.gpu_forward && !g_has_nonresident) ? BZ_GPU_TMAX : BZ_TMAX;
+    for (i64 i = 0; i < n; i += step) {
+        i64 T = n - i < step ? n - i : step;
+        bz_memcpy(b_x, x_in + i * E, (u64)(T * E) * sizeof(float));
+        forward_chunk_x(T, pos + i, want_logits && i + T == n);
+        if (g_eval_err) return 0;
+    }
+    return g_eval_err ? 0 : g_logits;
+}
+
+void bz_set_rope_delta(i64 rope_delta) {
+    g_rope_delta = rope_delta;
+}
+
+float *bz_eval_mm(const i32 *ids, const float *ext_emb, const i32 *ext_row_ids,
+                  i64 n, i64 pos, i64 want_logits) {
+    if (!g_init_ok || n <= 0 || pos < 0 || !g_kcache || !g_logits || M.n_vocab <= 0 || pos > g_ctx - n) return 0;
+    if (g_has_nonresident && !g_tier_hooks.acquire_layer) return 0;
+    if (!ids && !ext_row_ids) return 0;
+    g_eval_err = 0;
+    const i64 step = (g_gpu_hooks.gpu_forward && !g_has_nonresident) ? BZ_GPU_TMAX : BZ_TMAX;
+    for (i64 i = 0; i < n; i += step) {
+        i64 T = n - i < step ? n - i : step;
+        if (bz_embed_mm_step(ids ? ids + i : 0, ext_emb, ext_row_ids ? ext_row_ids + i : 0, T, b_x) < 0) {
+            return 0;
+        }
+        forward_chunk_x(T, pos + i, want_logits && i + T == n);
+        if (g_eval_err) return 0;
+    }
+    return g_eval_err ? 0 : g_logits;
+}
+
+float *bz_eval_mm_ex(const i32 *ids, const float *ext_emb, const i32 *ext_row_ids,
+                     const i32 *pos_thw_flat, i64 rope_delta,
+                     i64 n, i64 pos, i64 want_logits) {
+    (void)pos_thw_flat;
+    if (rope_delta != 0 || pos == 0) g_rope_delta = rope_delta;
+    return bz_eval_mm(ids, ext_emb, ext_row_ids, n, pos, want_logits);
 }
 
 float *bz_eval(const i32 *ids, i64 n, i64 pos, i64 want_logits) {

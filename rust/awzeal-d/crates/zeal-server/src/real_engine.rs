@@ -14,7 +14,8 @@ use std::sync::Arc;
 use zeal_ffi::{
     ChatMessage, EngineConfig, IncrementalUtf8Decoder, Q4_MAX_BATCH, Qwen4Engine,
     Qwen4Tokenizer, SamDrafter as FfiSamDrafter, SamplerScratch,
-    SamplingParams as FfiSamplingParams, format_qwen4_messages, sample_logits_f32_with_scratch,
+    SamplingParams as FfiSamplingParams, format_mistral3_messages, format_qwen4_messages,
+    sample_logits_f32_with_scratch,
 };
 
 fn to_ffi_kv(kv: KvQuant) -> zeal_ffi::KvQuant {
@@ -169,6 +170,9 @@ impl PromptTokenizer for RealTokenizer {
                 .map_err(|e| format!("invalid chat message object: {e}"))?;
             parsed.push(cm);
         }
+        if self.inner.is_mistral3() {
+            return format_mistral3_messages(&parsed, tools, false).map_err(|e| e.to_string());
+        }
         if self.is_deepseek4 {
             return Ok(format_deepseek_v4_messages(&parsed, enable_thinking, tools));
         }
@@ -189,6 +193,10 @@ impl PromptTokenizer for RealTokenizer {
 
     fn stop_ids(&self) -> &[i32] {
         self.inner.stop_ids()
+    }
+
+    fn token_to_id(&self, tok: &str) -> Option<i32> {
+        self.inner.token_to_id(tok)
     }
 }
 
@@ -222,6 +230,7 @@ impl RealQwen4Backend {
         cfg.n_slots = cli.n_slots;
         cfg.max_pages = cli.max_pages;
         cfg.kv_quant = to_ffi_kv(cli.resolved_kv_quant());
+        cfg.kv_quant_explicit = cli.kv_quant_explicit();
         cfg.vram_headroom_gib = cli.vram_headroom_gib;
         cfg.ple_mode = to_ffi_ple(cli.ple_mode, cli.no_ple_ram);
         cfg.ple_cache_mb = cli.ple_cache_mb;
@@ -235,6 +244,10 @@ impl RealQwen4Backend {
             (!cli.mtp_gguf.trim().is_empty()).then(|| PathBuf::from(cli.mtp_gguf.trim()));
         cfg.mmproj_path =
             (!cli.mmproj.trim().is_empty()).then(|| PathBuf::from(cli.mmproj.trim()));
+        cfg.audio_proj_path =
+            (!cli.audio_proj.trim().is_empty()).then(|| PathBuf::from(cli.audio_proj.trim()));
+        cfg.whisper_gguf_path =
+            (!cli.whisper_gguf.trim().is_empty()).then(|| PathBuf::from(cli.whisper_gguf.trim()));
         cfg.lora_paths = cli
             .lora
             .iter()
@@ -265,6 +278,7 @@ impl RealQwen4Backend {
             .to_string();
         let gguf_bytes = Some(engine.gguf().file_size());
         let mmproj_info = engine.mmproj_info().cloned();
+        let audio_proj_info = engine.audio_proj_info().cloned();
         let df2_info = engine.dflash2_info().cloned();
         let mtp_info = engine.mtp_info().cloned();
         let ple_stats = engine.ple_stats();
@@ -285,7 +299,9 @@ impl RealQwen4Backend {
             .get_str("general.architecture")
             .unwrap_or("qwen4exp");
         let is_deepseek4 = arch_str.starts_with("deepseek4");
-        let engine_label = if is_deepseek4 {
+        let engine_label = if engine.is_bonsai() {
+            "awzeal-bonsai"
+        } else if is_deepseek4 {
             "awzeal-deepseek-v4"
         } else {
             "awzeal-qwen4-v2"
@@ -308,8 +324,18 @@ impl RealQwen4Backend {
                     .map(str::to_string)
             }),
             vision_ready: engine.mmproj_ready(),
+            mmproj_is_pixtral: engine.mmproj_is_pixtral(),
             mmproj_vram_bytes: mmproj_info.as_ref().map(|m| m.vram_bytes).unwrap_or(0),
             mmproj_dims: mmproj_info.as_ref().map(|m| m.dims),
+            audio_proj_basename: audio_proj_info.as_ref().and_then(|a| {
+                a.path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            }),
+            audio_ready: engine.audio_ready(),
+            audio_vram_bytes: audio_proj_info.as_ref().map(|a| a.vram_bytes).unwrap_or(0),
+            audio_dims: audio_proj_info.as_ref().map(|a| a.dims),
             lora_supported: engine.lora_supported(),
             pkv_lora_keyed: engine.pkv_lora_keyed_supported(),
             lora_adapters: engine
@@ -322,7 +348,7 @@ impl RealQwen4Backend {
                     alpha: a.alpha,
                     rank: a.rank as usize,
                     n_tensors: a.n_tensors,
-                    scale: 0.0,
+                    scale: 1.0,
                 })
                 .collect(),
             exp_type: engine.exp_type() as i32,
@@ -434,7 +460,9 @@ impl PrefixKvOps for RealQwen4Backend {
 
 impl SpecBackendOps for RealQwen4Backend {
     fn spec_available(&self) -> bool {
-        self.engine.lib().q4_spec_step.is_some()
+        self.engine
+            .lib()
+            .is_some_and(|l| l.q4_spec_step.is_some())
     }
 
     fn df2_ready(&self) -> bool {
@@ -442,7 +470,9 @@ impl SpecBackendOps for RealQwen4Backend {
     }
 
     fn sam_available(&self) -> bool {
-        self.engine.lib().q4_sam_create.is_some()
+        self.engine
+            .lib()
+            .is_some_and(|l| l.q4_sam_create.is_some())
     }
 
     fn df2_propose(
@@ -570,6 +600,17 @@ impl InferenceBackend for RealQwen4Backend {
             .map_err(|e| e.to_string())
     }
 
+    fn encode_mel(
+        &mut self,
+        mel_f32: &[f32],
+        n_mels: i32,
+        n_frames: i32,
+    ) -> Result<(Vec<f32>, i32), String> {
+        self.engine
+            .encode_mel(mel_f32, n_mels, n_frames)
+            .map_err(|e| e.to_string())
+    }
+
     fn prefill_mm_chunk(
         &mut self,
         slot: usize,
@@ -612,16 +653,8 @@ impl InferenceBackend for RealQwen4Backend {
         if !self.engine.lora_supported() {
             return;
         }
-        if let Err(e) = self.engine.lora_clear_slot(slot as i32) {
-            tracing::warn!(slot, error = %e, "q4_lora_clear_slot failed");
-            return;
-        }
-        for &(aid, scale) in scales {
-            if scale.abs() > 1e-8 {
-                if let Err(e) = self.engine.lora_set_slot_scale(slot as i32, aid as i32, scale) {
-                    tracing::warn!(slot, adapter_id = aid, scale, error = %e, "q4_lora_set_slot_scale failed");
-                }
-            }
+        if let Err(e) = self.engine.lora_apply_slot(slot as i32, scales) {
+            tracing::warn!(slot, error = %e, "lora_apply_slot failed");
         }
     }
 
@@ -651,6 +684,60 @@ impl InferenceBackend for RealQwen4Backend {
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32 {
         self.engine.sample_last_gpu(temperature, top_p, seed)
+    }
+
+    fn gpu_penalties_supported(&self) -> bool {
+        self.engine.gpu_penalties_supported()
+    }
+
+    fn sample_last_gpu_ex(
+        &mut self,
+        params: &SamplingParams,
+        recent_ids: &[i32],
+        seed: u64,
+    ) -> Result<i32, String> {
+        let ffi_p = to_ffi_sampling(params);
+        Ok(self.engine.sample_last_gpu_ex(&ffi_p, recent_ids, seed))
+    }
+
+    fn batch_decode_sampled_ex(
+        &mut self,
+        slots: &[i32],
+        toks: &[i32],
+        positions: &[i32],
+        hists: &[&[i32]],
+        params: &[&SamplingParams],
+        _temps: &[f32],
+        _top_ps: &[f32],
+        seeds: &[u64],
+        out_ids: &mut [i32],
+    ) -> Result<(), String> {
+        let b = slots.len();
+        let nh = self.ple_n_heads;
+        if self.ple_batch_buf.len() < b * nh {
+            self.ple_batch_buf.resize(b * nh, 0);
+        }
+        for (bi, h) in hists.iter().enumerate() {
+            let slice = &mut self.ple_batch_buf[bi * nh..(bi + 1) * nh];
+            self.engine
+                .ple_rows_for_step_into(h, slice)
+                .map_err(|e| e.to_string())?;
+        }
+        let ffi_owned: Vec<zeal_ffi::sampling::SamplingParams> =
+            params.iter().map(|p| to_ffi_sampling(p)).collect();
+        let ffi_refs: Vec<&zeal_ffi::sampling::SamplingParams> = ffi_owned.iter().collect();
+        self.engine
+            .batch_decode_sampled_ex(
+                slots,
+                toks,
+                positions,
+                &self.ple_batch_buf[..b * nh],
+                &ffi_refs,
+                hists,
+                seeds,
+                out_ids,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn sample_last_host(

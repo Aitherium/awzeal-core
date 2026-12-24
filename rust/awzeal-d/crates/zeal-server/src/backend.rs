@@ -131,6 +131,11 @@ pub trait PromptTokenizer: Send + Sync {
     fn eos_id(&self) -> i32;
 
     fn stop_ids(&self) -> &[i32];
+
+    fn token_to_id(&self, tok: &str) -> Option<i32> {
+        let ids = self.encode(tok);
+        (ids.len() == 1).then_some(ids[0])
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -152,8 +157,13 @@ pub struct EngineInfo {
     pub gguf_bytes: Option<u64>,
     pub mmproj_basename: Option<String>,
     pub vision_ready: bool,
+    pub mmproj_is_pixtral: bool,
     pub mmproj_vram_bytes: usize,
     pub mmproj_dims: Option<zeal_ffi::MmProjDims>,
+    pub audio_proj_basename: Option<String>,
+    pub audio_ready: bool,
+    pub audio_vram_bytes: usize,
+    pub audio_dims: Option<zeal_ffi::ffi::AudioProjDims>,
     pub lora_supported: bool,
     pub pkv_lora_keyed: bool,
     pub lora_adapters: Vec<LoraAdapterEntry>,
@@ -210,6 +220,15 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
         Err("vision mmproj not supported on this backend".into())
     }
 
+    fn encode_mel(
+        &mut self,
+        _mel_f32: &[f32],
+        _n_mels: i32,
+        _n_frames: i32,
+    ) -> Result<(Vec<f32>, i32), String> {
+        Err("audio audioproj not supported on this backend".into())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prefill_mm_chunk(
         &mut self,
@@ -234,6 +253,36 @@ pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
     }
 
     fn sample_last_gpu(&mut self, temperature: f32, top_p: f32, seed: u64) -> i32;
+
+    fn gpu_penalties_supported(&self) -> bool {
+        false
+    }
+
+    fn sample_last_gpu_ex(
+        &mut self,
+        params: &SamplingParams,
+        _recent_ids: &[i32],
+        seed: u64,
+    ) -> Result<i32, String> {
+        Ok(self.sample_last_gpu(params.effective_gpu_temperature(), params.top_p, seed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_decode_sampled_ex(
+        &mut self,
+        slots: &[i32],
+        toks: &[i32],
+        positions: &[i32],
+        hists: &[&[i32]],
+        params: &[&SamplingParams],
+        temps: &[f32],
+        top_ps: &[f32],
+        seeds: &[u64],
+        out_ids: &mut [i32],
+    ) -> Result<(), String> {
+        let _ = params;
+        self.batch_decode_sampled(slots, toks, positions, hists, temps, top_ps, seeds, out_ids)
+    }
 
     fn sample_last_host(
         &mut self,
@@ -643,8 +692,13 @@ impl MockBackend {
             gguf_bytes: Some(0),
             mmproj_basename: None,
             vision_ready: false,
+            mmproj_is_pixtral: false,
             mmproj_vram_bytes: 0,
             mmproj_dims: None,
+            audio_proj_basename: None,
+            audio_ready: false,
+            audio_vram_bytes: 0,
+            audio_dims: None,
             lora_supported: true,
             pkv_lora_keyed: pkv_enabled,
             lora_adapters: Vec::new(),
@@ -718,6 +772,23 @@ impl MockBackend {
         log: Arc<Mutex<Vec<(&'static str, Vec<usize>, MoeRoutingConfig)>>>,
     ) -> Self {
         self.moe_routing_log = Some(log);
+        self
+    }
+
+    pub fn with_audio(mut self, dims: zeal_ffi::ffi::AudioProjDims) -> Self {
+        self.info.audio_proj_basename = Some("mock-audioproj.gguf".to_string());
+        self.info.audio_ready = true;
+        self.info.audio_vram_bytes = 64 * 1024 * 1024;
+        self.info.audio_dims = Some(dims);
+        self
+    }
+
+    pub fn with_vision(mut self, dims: zeal_ffi::MmProjDims, is_pixtral: bool) -> Self {
+        self.info.mmproj_basename = Some("mock-mmproj.gguf".to_string());
+        self.info.vision_ready = true;
+        self.info.mmproj_is_pixtral = is_pixtral;
+        self.info.mmproj_vram_bytes = 256 * 1024 * 1024;
+        self.info.mmproj_dims = Some(dims);
         self
     }
 
@@ -942,6 +1013,58 @@ impl InferenceBackend for MockBackend {
         } else {
             Ok(0)
         }
+    }
+
+    fn encode_image_rgb(
+        &mut self,
+        _rgb_chw: &[f32],
+        width: i32,
+        height: i32,
+    ) -> Result<(Vec<f32>, i32, i32), String> {
+        let Some(dims) = self.info.mmproj_dims else {
+            return Err("vision mmproj not loaded".into());
+        };
+        let factor = (dims.patch * dims.merge).max(1);
+        let nx = width / factor;
+        let ny = height / factor;
+        Ok((
+            vec![0.01f32; (nx * ny) as usize * (dims.proj_dim as usize)],
+            nx,
+            ny,
+        ))
+    }
+
+    fn encode_mel(
+        &mut self,
+        _mel_f32: &[f32],
+        n_mels: i32,
+        n_frames: i32,
+    ) -> Result<(Vec<f32>, i32), String> {
+        let Some(dims) = self.info.audio_dims else {
+            return Err("audio audioproj not loaded".into());
+        };
+        if n_mels != dims.n_mels {
+            return Err(format!("mel n_mels={n_mels} != {}", dims.n_mels));
+        }
+        let n_toks = crate::audio::expected_audio_tokens(
+            n_frames as usize,
+            dims.downsample.max(1) as usize,
+        );
+        Ok((vec![0.01f32; n_toks * (dims.d_out as usize)], n_toks as i32))
+    }
+
+    fn prefill_mm_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        hist_prefix: &[i32],
+        _vis_embd: &[f32],
+        _ext_row_ids: &[i32],
+        _pos_thw_flat: &[i32],
+        start_pos: usize,
+        is_last: bool,
+    ) -> Result<i32, String> {
+        self.prefill_chunk(slot, tokens, hist_prefix, start_pos, is_last)
     }
 
     fn sample_last_gpu(&mut self, _temperature: f32, _top_p: f32, _seed: u64) -> i32 {

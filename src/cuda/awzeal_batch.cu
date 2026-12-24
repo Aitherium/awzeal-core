@@ -1419,8 +1419,10 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, T, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_QKV, gm->d_xn, E, CH, T, gm->d_big);
             if (L->wgate_f != L->wqkv_f) gpu_prep_q8(gm, gm->d_xn, E, T, L->wgate_f);
             gpu_matmul(gm, L->wgate, L->wgate_t, VD, E, T, gm->d_z);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_GATE, gm->d_xn, E, VD, T, gm->d_z);
             dim3 g_ab(HV, T, 1u);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->alpha, gm->d_xn, gm->d_al, E, HV);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->beta,  gm->d_xn, gm->d_be, E, HV);
@@ -1434,6 +1436,7 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
             );
             gpu_prep_q8(gm, gm->d_o, VD, T, L->wout_f);
             gpu_matmul(gm, L->wout, L->wout_t, E, VD, T, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_SSM_OUT, gm->d_o, VD, E, T, gm->d_att);
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, T, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, T, gm->d_big);
@@ -1584,8 +1587,10 @@ static int _awzeal_batch_step_enqueue(
         if (L->rec) {
             gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wqkv_f);
             gpu_matmul(gm, L->wqkv, L->wqkv_t, CH, E, Bp, gm->d_big);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_QKV, gm->d_xn, E, CH, Bp, gm->d_big);
             if (L->wgate_f != L->wqkv_f) gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wgate_f);
             gpu_matmul(gm, L->wgate, L->wgate_t, VD, E, Bp, gm->d_z);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_ATTN_GATE, gm->d_xn, E, VD, Bp, gm->d_z);
             dim3 g_ab(HV, Bp, 1u);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->alpha, gm->d_xn, gm->d_al, E, HV);
             k_mm_f32<<<g_ab, 32, 0, gm->stream>>>(L->beta,  gm->d_xn, gm->d_be, E, HV);
@@ -1602,6 +1607,7 @@ static int _awzeal_batch_step_enqueue(
             );
             gpu_prep_q8(gm, gm->d_o, VD, Bp, L->wout_f);
             gpu_matmul(gm, L->wout, L->wout_t, E, VD, Bp, gm->d_att);
+            gpu_lora_apply(gm, (int)il, BZ_LORA_SSM_OUT, gm->d_o, VD, E, Bp, gm->d_att);
         } else {
             gpu_prep_q8(gm, gm->d_xn, E, Bp, L->wq_f);
             gpu_matmul(gm, L->wq, L->wq_t, QW, E, Bp, gm->d_big);

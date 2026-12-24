@@ -15,7 +15,12 @@
  */
 #ifndef BONSAI_H
 #define BONSAI_H
+#include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define BZ_TMAX 32               /* tokens per CPU batched forward pass (stack buffers) */
 #define BZ_GPU_TMAX 256          /* tokens per GPU-resident prefill chunk (matches AWZEAL_PREFILL_TMAX) */
@@ -38,6 +43,15 @@ int64_t bz_chat_ids(const uint8_t *prompt, int64_t think, int32_t *out, int64_t 
 float  *bz_eval(const int32_t *ids, int64_t n, int64_t pos, int64_t want_logits);   /* logits of the last id */
 int64_t bz_eval_batch_argmax(const int32_t *ids, int64_t n, int64_t pos, int32_t *out_ids); /* speculative verify: argmax per token */
 int64_t bz_embed_ids(const int32_t *ids, int64_t n, float *out_x); /* embed n token IDs into out_x[n * n_embd], returns n_embd */
+int64_t bz_embed_mm_step(const int32_t *ids, const float *ext_emb, const int32_t *ext_row_ids,
+                         int64_t n, float *out_x);
+float  *bz_eval_emb(const float *x_in, int64_t n, int64_t pos, int64_t want_logits);
+float  *bz_eval_mm(const int32_t *ids, const float *ext_emb, const int32_t *ext_row_ids,
+                   int64_t n, int64_t pos, int64_t want_logits);
+void    bz_set_rope_delta(int64_t rope_delta);
+float  *bz_eval_mm_ex(const int32_t *ids, const float *ext_emb, const int32_t *ext_row_ids,
+                      const int32_t *pos_thw_flat, int64_t rope_delta,
+                      int64_t n, int64_t pos, int64_t want_logits);
 int64_t bz_eval_subset(const int32_t *ids, int64_t n, int64_t pos,
                        const int32_t *cand_ids, int64_t n_cand, float *out_scores); /* score N candidate tokens only */
 int64_t bz_argmax(const float *logits);
@@ -96,10 +110,13 @@ enum bz_lora_target {
     BZ_LORA_ATTN_K      = 1,
     BZ_LORA_ATTN_V      = 2,
     BZ_LORA_ATTN_OUTPUT = 3,
+    BZ_LORA_SSM_OUT     = 5,
     BZ_LORA_FFN_GATE    = 6,
     BZ_LORA_FFN_UP      = 7,
     BZ_LORA_FFN_DOWN    = 8,
-    BZ_LORA_N_TARGETS   = 9
+    BZ_LORA_ATTN_QKV    = 9,
+    BZ_LORA_ATTN_GATE   = 10,
+    BZ_LORA_N_TARGETS   = 11
 };
 int  bz_lora_register(int adapter_id, float alpha, int rank);
 int  bz_lora_set_tensor(int adapter_id, int layer, int target,
@@ -147,5 +164,29 @@ typedef struct {
 } bz_tier_hooks_t;
 
 void bonsai_set_tier_hooks(const bz_tier_hooks_t *hooks);
+
+/* Audio & vision multimodal projector ABI (implemented by CUDA / Vulkan / Portable backends) */
+int     bz_whisper_load_encoder(const char *gguf_path);
+int     bz_audioproj_load(const char *gguf_path);
+void    bz_audioproj_free(void);
+int     bz_audioproj_ready(void);
+size_t  bz_audioproj_vram_bytes(void);
+int     bz_audioproj_dims(int *out_n_mels, int *out_downsample, int *out_d_in, int *out_d_hidden, int *out_d_out);
+int     bz_audioproj_encode_mel(const float *mel_f32, int n_mels, int n_frames,
+                                float *out_embd_f32, int *out_n_toks);
+
+int     bz_mmproj_load(const char *gguf_path);
+void    bz_mmproj_free(void);
+int     bz_mmproj_ready(void);
+int     bz_mmproj_is_pixtral(void);
+size_t  bz_mmproj_vram_bytes(void);
+int     bz_mmproj_dims(int *out_patch, int *out_merge, int *out_proj_dim, int *out_img_size,
+                       float *out_mean3, float *out_std3);
+int     bz_mmproj_encode_rgb(const float *rgb_chw, int width, int height,
+                             float *out_embd_f32, int *out_nx, int *out_ny);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

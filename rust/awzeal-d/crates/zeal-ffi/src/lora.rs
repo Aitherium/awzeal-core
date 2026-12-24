@@ -1,16 +1,16 @@
-//! Pure-Rust GGUF v2/v3 LoRA adapter reader matching `python/awzeal_lora_gguf.py`
-//! and `src/cuda/awzeal_lora.cuh` (`enum Q4LoraTarget`).
+//! Pure-Rust GGUF v2/v3 LoRA adapter reader matching `python/awzeal_lora_gguf.py`,
+//! `src/cuda/awzeal_lora.cuh` (`enum Q4LoraTarget`), and `src/portable/bonsai.h` (`enum bz_lora_target`).
 //!
-//! Supported Qwen4-35B-A3B pre-Hadamard targets:
+//! Supported pre-Hadamard targets:
 //!   0: attn_q
 //!   1: attn_k
 //!   2: attn_v
 //!   3: attn_output
 //!   4: ssm_qkv_gate (alias attn_qkv_gate)
 //!   5: ssm_out
-//!   6: ffn_gate_shexp
-//!   7: ffn_up_shexp
-//!   8: ffn_down_shexp
+//!   6: ffn_gate_shexp / ffn_gate (dense Bonsai & Mistral-3)
+//!   7: ffn_up_shexp / ffn_up (dense Bonsai & Mistral-3)
+//!   8: ffn_down_shexp / ffn_down (dense Bonsai & Mistral-3)
 //!
 //! Routed PTQ1_0 MoE experts (`blk.<N>.ffn_{gate,up,down}_exps.*`) are explicitly rejected.
 
@@ -25,7 +25,7 @@ pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_BF16: u32 = 30;
 pub const Q4_LORA_MAX_ADAPTERS: usize = 16;
 
-/// Map canonical GGUF target name to `enum Q4LoraTarget` ID.
+/// Map canonical GGUF target name to `enum Q4LoraTarget` / `enum bz_lora_target` ID.
 pub fn lora_target_id(name: &str) -> Option<i32> {
     match name {
         "attn_q" => Some(0),
@@ -34,9 +34,11 @@ pub fn lora_target_id(name: &str) -> Option<i32> {
         "attn_output" => Some(3),
         "ssm_qkv_gate" | "attn_qkv_gate" => Some(4),
         "ssm_out" => Some(5),
-        "ffn_gate_shexp" => Some(6),
-        "ffn_up_shexp" => Some(7),
-        "ffn_down_shexp" => Some(8),
+        "ffn_gate_shexp" | "ffn_gate" => Some(6),
+        "ffn_up_shexp" | "ffn_up" => Some(7),
+        "ffn_down_shexp" | "ffn_down" => Some(8),
+        "attn_qkv" => Some(9),
+        "attn_gate" => Some(10),
         _ => None,
     }
 }
@@ -356,6 +358,15 @@ mod tests {
         alpha: f32,
         tensors: &[(&str, [u64; 2], u32, Vec<u8>)],
     ) -> PathBuf {
+        write_test_gguf_arch(meta_type, "qwen4exp", alpha, tensors)
+    }
+
+    fn write_test_gguf_arch(
+        meta_type: &str,
+        arch: &str,
+        alpha: f32,
+        tensors: &[(&str, [u64; 2], u32, Vec<u8>)],
+    ) -> PathBuf {
         let mut buf: Vec<u8> = Vec::new();
         let push_str = |out: &mut Vec<u8>, s: &str| {
             out.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -374,7 +385,7 @@ mod tests {
         // general.architecture
         push_str(&mut buf, "general.architecture");
         buf.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut buf, "qwen4exp");
+        push_str(&mut buf, arch);
         // adapter.lora.alpha
         push_str(&mut buf, "adapter.lora.alpha");
         buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
@@ -466,5 +477,56 @@ mod tests {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xc000), -2.0);
         assert!((f16_to_f32(0x3800) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mistral3_and_bonsai_dense_lora_targets_match_bz_lora_target_enum() {
+        assert_eq!(lora_target_id("attn_q"), Some(0));
+        assert_eq!(lora_target_id("attn_k"), Some(1));
+        assert_eq!(lora_target_id("attn_v"), Some(2));
+        assert_eq!(lora_target_id("attn_output"), Some(3));
+        assert_eq!(lora_target_id("ffn_gate"), Some(6));
+        assert_eq!(lora_target_id("ffn_up"), Some(7));
+        assert_eq!(lora_target_id("ffn_down"), Some(8));
+
+        let a_vals: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
+        let b_vals: Vec<f32> = vec![0.25, -0.25, 0.5, -0.5, 0.1, 0.2];
+        let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = write_test_gguf_arch(
+            "adapter",
+            "mistral3",
+            32.0,
+            &[
+                ("blk.0.attn_q.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.0.attn_q.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.0.attn_k.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.0.attn_k.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.0.attn_v.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.0.attn_v.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.0.attn_output.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.0.attn_output.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.1.ffn_gate.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.1.ffn_gate.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.1.ffn_up.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes.clone()),
+                ("blk.1.ffn_up.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes.clone()),
+                ("blk.1.ffn_down.weight.lora_a", [2, 2], GGML_TYPE_F32, a_bytes),
+                ("blk.1.ffn_down.weight.lora_b", [2, 3], GGML_TYPE_F32, b_bytes),
+            ],
+        );
+        let ad = load_lora_gguf(&p).expect("load_lora_gguf should load mistral3 targets");
+        let _ = fs::remove_file(&p);
+        assert_eq!(ad.architecture, "mistral3");
+        assert!((ad.alpha - 32.0).abs() < 1e-6);
+        assert_eq!(ad.rank, 2);
+        assert_eq!(ad.pairs.len(), 7);
+        let ids: Vec<i32> = ad.pairs.iter().map(|p| p.target_id).collect();
+        assert!(ids.contains(&0));
+        assert!(ids.contains(&1));
+        assert!(ids.contains(&2));
+        assert!(ids.contains(&3));
+        assert!(ids.contains(&6));
+        assert!(ids.contains(&7));
+        assert!(ids.contains(&8));
     }
 }

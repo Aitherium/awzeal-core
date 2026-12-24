@@ -138,7 +138,13 @@ pub fn ggml_block_size(ggml_type: u32) -> Result<(usize, usize)> {
         28 => (1, 8),     // F64
         29 => (256, 56),  // IQ1_M
         30 => (1, 2),     // BF16
+        39 => (32, 17),   // MXFP4
+        41 => (128, 18),  // Q1_0
+        42 => (128, 34),  // Q2_0
+        142 => (128, 34), // PQ2_0
         143 => (128, 28), // PTQ1_0 (AitherZeal 1.75 bpw Hadamard ternary)
+        144 => (128, 34), // PTQ2_0 (AitherZeal 2.125 bpw Hadamard symmetric)
+        145 => (128, 40), // PTQ2_A32 (AitherCore / v3 2.50 bpw Hadamard asymmetric)
         150 => (1, 1),    // TYPE_LB2_BIN
         other => {
             return Err(ZealError::InvalidGguf(format!(

@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZealError};
 use crate::ffi::{
-    to_cstring, AwzealLib, EngineFeatures, MmProjDims, PkvEngineStats, PleCacheLib, SamDrafter,
-    SpecEngineStats, DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH,
-    Q4_TOPK_DEFAULT, Q4_TOPK_MAX,
+    to_cstring, AudioProjDims, AwzealLib, BonsaiGpuLib, BonsaiLib, BzGpuHooks, BzModelDesc,
+    EngineFeatures, MmProjDims, PkvEngineStats, PleCacheLib, SamDrafter, SpecEngineStats,
+    DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH, Q4_TOPK_DEFAULT,
+    Q4_TOPK_MAX,
 };
-use crate::gguf::{GgufFile, SafeTensorsFile};
+use crate::gguf::{GgufFile, MmapRegion, SafeTensorsFile};
 use crate::ple::{
     ple_row_bytes_for_ggml_type, ple_type_name, resolve_ple_dontneed_every, resolve_ple_profile,
     PleHasher, PleMode, PleTable, PleTableStats, GGML_TYPE_Q5_0,
@@ -88,6 +89,8 @@ pub struct EngineConfig {
     pub n_slots: usize,
     pub max_pages: usize,
     pub kv_quant: KvQuant,
+    /// True when `--kv-quant` or `AWZEAL_KV_BITS` was explicitly specified by the caller.
+    pub kv_quant_explicit: bool,
     pub vram_headroom_gib: f64,
     pub ple_mode: PleMode,
     pub ple_cache_mb: usize,
@@ -98,7 +101,11 @@ pub struct EngineConfig {
     pub dflash2_quant: i32,
     pub mtp_gguf_path: Option<PathBuf>,
     pub mmproj_path: Option<PathBuf>,
-    /// Optional GGUF LoRA adapter paths to load onto GPU at startup (default scale 0.0).
+    /// Optional `.audioproj.gguf` audio projector sidecar path (`--audio-proj`).
+    pub audio_proj_path: Option<PathBuf>,
+    /// Optional Whisper encoder GGUF path (`--whisper-gguf`).
+    pub whisper_gguf_path: Option<PathBuf>,
+    /// Optional GGUF LoRA adapter paths to load onto GPU at startup (default scale 1.0).
     pub lora_paths: Vec<PathBuf>,
     /// Reserve VRAM for PKV snapshot entries (default from `AWZEAL_PKV_MAX_ENTRIES` or 4).
     pub pkv_reserve_entries: usize,
@@ -116,6 +123,7 @@ impl EngineConfig {
             n_slots: 4,
             max_pages: 0,
             kv_quant: KvQuant::Tq2,
+            kv_quant_explicit: false,
             vram_headroom_gib: 0.45,
             ple_mode: PleMode::Auto,
             ple_cache_mb: 384,
@@ -125,6 +133,8 @@ impl EngineConfig {
             dflash2_quant: 0,
             mtp_gguf_path: None,
             mmproj_path: None,
+            audio_proj_path: None,
+            whisper_gguf_path: None,
             lora_paths: Vec::new(),
             pkv_reserve_entries: 4,
             spec_reserve_k: 7,
@@ -163,6 +173,73 @@ pub struct MmProjInfo {
     pub path: PathBuf,
     pub vram_bytes: usize,
     pub dims: MmProjDims,
+    #[serde(default)]
+    pub mmproj_is_pixtral: bool,
+}
+
+/// Metadata summary for a loaded `.audioproj.gguf` + Whisper acoustic encoder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioProjInfo {
+    pub path: PathBuf,
+    pub whisper_path: Option<PathBuf>,
+    pub vram_bytes: usize,
+    pub dims: AudioProjDims,
+}
+
+struct AnonArena {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl AnonArena {
+    fn new(len: usize) -> Result<Self> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(ZealError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+}
+
+impl Drop for AnonArena {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+struct BonsaiRuntime {
+    bonsai: Arc<BonsaiLib>,
+    gpu_lib: Option<Arc<BonsaiGpuLib>>,
+    _model_mmap: MmapRegion,
+    _arena: AnonArena,
+    has_cuda_resident: bool,
+    has_vulkan: bool,
+    n_embd: usize,
+    vocab_size: usize,
+    last_argmax: std::cell::Cell<i32>,
+    last_logits_ptr: std::cell::Cell<*const c_float>,
+    slot_rope_delta: [std::cell::Cell<i32>; 33],
+    active_lora_scales: Vec<f32>,
+    _loaded_loras: Vec<crate::lora::LoraAdapterGguf>,
+    whisper_lib: Option<Arc<libloading::Library>>,
 }
 
 /// High-level Plane 1 GPU inference engine owning a live `Q4Engine` handle.
@@ -170,7 +247,8 @@ pub struct MmProjInfo {
 /// Designed to be owned exclusively by a dedicated OS scheduler thread (`Send`, lock-free CUDA launch),
 /// while exposing `Arc<Qwen4Tokenizer>` for concurrent HTTP-thread tokenization.
 pub struct Qwen4Engine {
-    lib: Arc<AwzealLib>,
+    lib: Option<Arc<AwzealLib>>,
+    bonsai: Option<BonsaiRuntime>,
     handle: *mut c_void,
     gguf: GgufFile,
     tokenizer: Arc<Qwen4Tokenizer>,
@@ -185,6 +263,7 @@ pub struct Qwen4Engine {
     kv_quant: KvQuant,
     kv_bytes_per_page: usize,
     n_layers: usize,
+    n_embd: usize,
     n_experts: i32,
     exp_type: u32,
     gpu_weight_bytes: usize,
@@ -193,7 +272,10 @@ pub struct Qwen4Engine {
     dflash2_info: Option<DFlash2Info>,
     mtp_info: Option<MtpInfo>,
     mmproj_info: Option<MmProjInfo>,
+    audio_proj_info: Option<AudioProjInfo>,
     lora_adapters: Vec<crate::lora::LoraAdapterInfo>,
+    is_bonsai: bool,
+    arch: String,
 }
 
 // SAFETY: `Qwen4Engine` is moved onto the dedicated GPU scheduler OS thread and never accessed concurrently.
@@ -207,17 +289,56 @@ impl Qwen4Engine {
         let gguf = GgufFile::open(&cfg.gguf_path)?;
         let arch = gguf.get_str("general.architecture").unwrap_or("").to_string();
         let is_dsv4 = arch == "deepseek4" || arch == "deepseek41";
-        if arch != "qwen4exp" && !is_dsv4 {
+        let is_bonsai =
+            arch == "qwen35" || arch == "qwen35_dense" || arch == "qwen3" || arch == "mistral3";
+        if arch != "qwen4exp" && !is_dsv4 && !is_bonsai {
             return Err(ZealError::InvalidGguf(format!(
-                "unsupported general.architecture {arch:?}; expected \"qwen4exp\", \"deepseek4\", or \"deepseek41\""
+                "unsupported general.architecture {arch:?}; expected \"qwen4exp\", \"deepseek4\", \"deepseek41\", \"qwen35\", \"qwen35_dense\", \"qwen3\", or \"mistral3\""
             )));
         }
 
         let tokenizer = Arc::new(Qwen4Tokenizer::from_gguf(&gguf)?);
+        let n_embd = gguf
+            .get_u64(&format!("{arch}.embedding_length"))
+            .unwrap_or(if is_dsv4 {
+                7168
+            } else if arch == "mistral3" {
+                5120
+            } else if is_bonsai {
+                2560
+            } else {
+                2048
+            }) as usize;
+
+        if is_bonsai {
+            let mut engine = Self::load_bonsai(cfg.clone(), gguf, arch, tokenizer, n_embd, t0)?;
+            if let Some(mm_path) = &cfg.mmproj_path {
+                engine.attach_mmproj(mm_path)?;
+            }
+            if let Some(ap_path) = &cfg.audio_proj_path {
+                engine.attach_audioproj(ap_path, cfg.whisper_gguf_path.as_deref())?;
+            } else if cfg.whisper_gguf_path.is_some() {
+                return Err(ZealError::InvalidArgument(
+                    "--whisper-gguf requires --audio-proj to be specified".into(),
+                ));
+            }
+            for lora_path in &cfg.lora_paths {
+                engine.load_lora_adapter(lora_path)?;
+            }
+            engine.load_seconds = t0.elapsed().as_secs_f64();
+            return Ok(engine);
+        }
+
         let ple_hasher = if is_dsv4 {
             PleHasher::empty()
         } else {
-            PleHasher::from_gguf(&gguf)?
+            let mut ph = PleHasher::from_gguf(&gguf)?;
+            if ph.audio_token_id() < 0 {
+                if let Some(aid) = tokenizer.token_to_id("<|audio_pad|>") {
+                    ph.set_audio_token_id(aid);
+                }
+            }
+            ph
         };
 
         // Auto-select libawzeal_deepseek_v4*.so when loading deepseek4/41 with the default qwen4 lib path.
@@ -717,7 +838,8 @@ impl Qwen4Engine {
         drop(scratch_buf);
 
         let mut engine = Self {
-            lib,
+            lib: Some(lib),
+            bonsai: None,
             handle,
             gguf,
             tokenizer,
@@ -732,6 +854,7 @@ impl Qwen4Engine {
             kv_quant,
             kv_bytes_per_page: bytes_per_page,
             n_layers,
+            n_embd,
             n_experts,
             exp_type,
             gpu_weight_bytes,
@@ -740,7 +863,10 @@ impl Qwen4Engine {
             dflash2_info: None,
             mtp_info: None,
             mmproj_info: None,
+            audio_proj_info: None,
             lora_adapters: Vec::new(),
+            is_bonsai: false,
+            arch,
         };
 
         // Load DFlash2 BEFORE CUDA graph capture so decode graphs include target hidden-state capture.
@@ -749,7 +875,8 @@ impl Qwen4Engine {
             engine.gpu_weight_bytes += info.weight_bytes;
         }
 
-        let rc_graph = unsafe { (engine.lib.q4_capture_graph)(engine.handle) };
+        let awz_lib = engine.awz_lib()?.clone();
+        let rc_graph = unsafe { (awz_lib.q4_capture_graph)(engine.handle) };
         engine.graph_captured = rc_graph == 0;
 
         if let Some(mtp_path) = &cfg.mtp_gguf_path {
@@ -759,6 +886,13 @@ impl Qwen4Engine {
         if let Some(mm_path) = &cfg.mmproj_path {
             engine.attach_mmproj(mm_path)?;
         }
+        if let Some(ap_path) = &cfg.audio_proj_path {
+            engine.attach_audioproj(ap_path, cfg.whisper_gguf_path.as_deref())?;
+        } else if cfg.whisper_gguf_path.is_some() {
+            return Err(ZealError::InvalidArgument(
+                "--whisper-gguf requires --audio-proj to be specified".into(),
+            ));
+        }
         for lora_path in &cfg.lora_paths {
             engine.load_lora_adapter(lora_path)?;
         }
@@ -767,10 +901,275 @@ impl Qwen4Engine {
         Ok(engine)
     }
 
+    fn load_bonsai(
+        cfg: EngineConfig,
+        primary_gguf: GgufFile,
+        arch: String,
+        tokenizer: Arc<Qwen4Tokenizer>,
+        n_embd: usize,
+        _t0: Instant,
+    ) -> Result<Self> {
+        let n_layers = primary_gguf
+            .get_u64(&format!("{arch}.block_count"))
+            .unwrap_or(32) as usize;
+        let effective_max_ctx = cfg.max_ctx.max(256);
+
+        let dir = cfg
+            .lib_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/opt/awzeal/out-bonsai"));
+        let lib_fname = cfg
+            .lib_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let bonsai_path = if lib_fname.contains("bonsai") && cfg.lib_path.is_file() {
+            cfg.lib_path.clone()
+        } else {
+            [
+                dir.join("libawzeal_bonsai.so"),
+                PathBuf::from("/opt/awzeal/out-bonsai/libawzeal_bonsai.so"),
+                PathBuf::from("build/libawzeal_bonsai.so"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                ZealError::Library(format!(
+                    "could not find libawzeal_bonsai.so for {arch}"
+                ))
+            })?
+        };
+        let bonsai = BonsaiLib::load(&bonsai_path)?;
+
+        let want_cpu_only = lib_fname.contains("bonsai");
+        let want_vulkan = lib_fname.contains("vulkan");
+        let gpu_lib = if want_cpu_only {
+            None
+        } else if want_vulkan {
+            Some(BonsaiGpuLib::load(&cfg.lib_path)?)
+        } else {
+            let cuda_cand = if lib_fname.contains("cuda") && cfg.lib_path.is_file() {
+                Some(cfg.lib_path.clone())
+            } else {
+                [
+                    dir.join("libawzeal_cuda.so"),
+                    PathBuf::from("/opt/awzeal/out-bonsai/libawzeal_cuda.so"),
+                    PathBuf::from("build/libawzeal_cuda.so"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            };
+            if let Some(cp) = cuda_cand {
+                Some(BonsaiGpuLib::load(&cp)?)
+            } else {
+                let vk_cand = [
+                    dir.join("libawzeal_vulkan.so"),
+                    PathBuf::from("/opt/awzeal/out-bonsai/libawzeal_vulkan.so"),
+                    PathBuf::from("build/libawzeal_vulkan.so"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file());
+                match vk_cand {
+                    Some(vp) => Some(BonsaiGpuLib::load(&vp)?),
+                    None => None,
+                }
+            }
+        };
+
+        let use_cuda_resident = gpu_lib
+            .as_ref()
+            .is_some_and(|g| g.awzeal_cuda_init.is_some() && g.awzeal_cuda_attach_model.is_some());
+        if use_cuda_resident {
+            if let Some(f_gpu_kv) = bonsai.bz_set_gpu_only_kv {
+                unsafe { f_gpu_kv(1) };
+            }
+        }
+
+        let arena_bytes: usize = if use_cuda_resident {
+            256 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024 * 1024
+        };
+        let mut arena = AnonArena::new(arena_bytes)?;
+        let f_model = std::fs::File::open(primary_gguf.path())?;
+        let model_mmap = MmapRegion::map_file(&f_model, false)?;
+
+        let mut rc_init = unsafe {
+            (bonsai.bz_init)(
+                model_mmap.as_ptr(),
+                model_mmap.len() as u64,
+                arena.ptr,
+                arena.len as u64,
+                effective_max_ctx as i64,
+            )
+        };
+        if rc_init < 0 {
+            let needed = unsafe { (bonsai.bz_stat)(6) };
+            if needed > arena.len as i64 && needed <= 16 * 1024 * 1024 * 1024 {
+                let grown = (needed as usize).saturating_add(64 * 1024 * 1024);
+                arena = AnonArena::new(grown)?;
+                rc_init = unsafe {
+                    (bonsai.bz_init)(
+                        model_mmap.as_ptr(),
+                        model_mmap.len() as u64,
+                        arena.ptr,
+                        arena.len as u64,
+                        effective_max_ctx as i64,
+                    )
+                };
+            }
+            if rc_init < 0 {
+                return Err(ZealError::InvalidGguf(format!(
+                    "bz_init failed with rc={rc_init} (arena_needed={needed} bytes)"
+                )));
+            }
+        }
+
+        let mut has_cuda_resident = false;
+        let mut has_vulkan = false;
+        let mut n_slots = 1usize;
+        if let Some(glib) = &gpu_lib {
+            let mut hooks = BzGpuHooks::default();
+            if use_cuda_resident {
+                if let Some(f_kv) = glib.awzeal_cuda_set_kv_fp16 {
+                    let want_fp16 = if cfg.kv_quant_explicit && cfg.kv_quant == KvQuant::Tq2 {
+                        0
+                    } else {
+                        1
+                    };
+                    unsafe { f_kv(want_fp16) };
+                }
+                let f_cinit = glib.awzeal_cuda_init.expect("checked");
+                let f_attach = glib.awzeal_cuda_attach_model.expect("checked");
+                if unsafe { f_cinit(&mut hooks, 1000) } != 0 {
+                    return Err(ZealError::Library("awzeal_cuda_init failed".into()));
+                }
+                let mut desc: Box<BzModelDesc> =
+                    unsafe { Box::new(std::mem::zeroed::<BzModelDesc>()) };
+                if unsafe { (bonsai.bz_fill_model_desc)(desc.as_mut()) } != 0 {
+                    return Err(ZealError::Library("bz_fill_model_desc failed".into()));
+                }
+                let arc = unsafe { f_attach(desc.as_ref(), &mut hooks) };
+                if arc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_cuda_attach_model",
+                        rc: arc as i64,
+                    });
+                }
+                unsafe { (bonsai.bz_set_gpu_hooks)(&hooks) };
+                has_cuda_resident = true;
+                if let Some(f_ns) = glib.awzeal_cuda_num_slots {
+                    let ns = unsafe { f_ns() };
+                    if ns > 0 {
+                        n_slots = ns as usize;
+                    }
+                }
+            } else if let Some(f_vinit) = glib.awzeal_vulkan_init {
+                let vrc = unsafe { f_vinit(&mut hooks, 1000) };
+                if vrc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_vulkan_init",
+                        rc: vrc as i64,
+                    });
+                }
+                unsafe { (bonsai.bz_set_gpu_hooks)(&hooks) };
+                has_vulkan = true;
+            }
+        }
+
+        let vocab_size = tokenizer.vocab_size();
+        let gpu_weight_bytes = if has_cuda_resident || has_vulkan {
+            primary_gguf.file_size() as usize
+        } else {
+            0
+        };
+        let eff_kv_quant =
+            if has_cuda_resident && (!cfg.kv_quant_explicit || cfg.kv_quant != KvQuant::Tq2) {
+                KvQuant::Fp16
+            } else {
+                cfg.kv_quant
+            };
+        let rt = BonsaiRuntime {
+            bonsai,
+            gpu_lib,
+            _model_mmap: model_mmap,
+            _arena: arena,
+            has_cuda_resident,
+            has_vulkan,
+            n_embd,
+            vocab_size,
+            last_argmax: std::cell::Cell::new(0),
+            last_logits_ptr: std::cell::Cell::new(std::ptr::null()),
+            slot_rope_delta: std::array::from_fn(|_| std::cell::Cell::new(0)),
+            active_lora_scales: Vec::new(),
+            _loaded_loras: Vec::new(),
+            whisper_lib: None,
+        };
+
+        Ok(Self {
+            lib: None,
+            bonsai: Some(rt),
+            handle: std::ptr::null_mut(),
+            gguf: primary_gguf,
+            tokenizer,
+            ple_hasher: PleHasher::empty(),
+            ple_table: PleTable::Empty,
+            ple_ggml_type: 0,
+            ple_file_path: None,
+            ple_tensor_bytes: 0,
+            max_ctx: effective_max_ctx,
+            n_slots,
+            max_pages: effective_max_ctx / 64,
+            kv_quant: eff_kv_quant,
+            kv_bytes_per_page: 0,
+            n_layers,
+            n_embd,
+            n_experts: 0,
+            exp_type: 0,
+            gpu_weight_bytes,
+            graph_captured: has_cuda_resident,
+            load_seconds: 0.0,
+            dflash2_info: None,
+            mtp_info: None,
+            mmproj_info: None,
+            audio_proj_info: None,
+            lora_adapters: Vec::new(),
+            is_bonsai: true,
+            arch,
+        })
+    }
+
     // ------------------------------------------------------------------ Introspection
 
-    pub fn lib(&self) -> &Arc<AwzealLib> {
-        &self.lib
+    fn awz_lib(&self) -> Result<&Arc<AwzealLib>> {
+        self.lib
+            .as_ref()
+            .ok_or(ZealError::Library("operation requires Qwen4/DeepSeek4 AwzealLib".into()))
+    }
+
+    pub fn lib(&self) -> Option<&Arc<AwzealLib>> {
+        self.lib.as_ref()
+    }
+
+    pub fn is_bonsai(&self) -> bool {
+        self.is_bonsai
+    }
+
+    pub fn is_mistral3(&self) -> bool {
+        self.arch == "mistral3"
+    }
+
+    pub fn architecture(&self) -> &str {
+        &self.arch
+    }
+
+    pub fn is_vulkan(&self) -> bool {
+        self.bonsai.as_ref().is_some_and(|r| r.has_vulkan)
+    }
+
+    pub fn n_embd(&self) -> usize {
+        self.n_embd
     }
 
     pub fn raw_handle(&self) -> *mut c_void {
@@ -881,19 +1280,44 @@ impl Qwen4Engine {
         self.mmproj_info.as_ref()
     }
 
+    pub fn mmproj_is_pixtral(&self) -> bool {
+        self.mmproj_info.as_ref().is_some_and(|m| m.mmproj_is_pixtral)
+    }
+
+    pub fn audio_proj_info(&self) -> Option<&AudioProjInfo> {
+        self.audio_proj_info.as_ref()
+    }
+
     pub fn features(&self) -> EngineFeatures {
-        unsafe { self.lib.features_for_handle(self.handle, self.n_experts) }
+        if self.is_bonsai {
+            let mut bits = 0i32;
+            if self.mmproj_ready() {
+                bits |= 4096 | 8192;
+            }
+            return EngineFeatures::from_bits(bits, 0);
+        }
+        let Some(lib) = self.lib.as_ref() else {
+            return EngineFeatures::default();
+        };
+        unsafe { lib.features_for_handle(self.handle, self.n_experts) }
     }
 
     pub fn vram_info(&self) -> (usize, usize) {
-        self.lib.vram_info()
+        self.lib.as_ref().map(|l| l.vram_info()).unwrap_or((0, 0))
     }
 
     pub fn kv_stats(&self) -> (i32, i32) {
+        if let Some(rt) = &self.bonsai {
+            let pos = unsafe { (rt.bonsai.bz_stat)(0) } as i32;
+            return ((pos.max(0) + 63) / 64, self.max_pages as i32);
+        }
+        let Some(lib) = self.lib.as_ref() else {
+            return (0, self.max_pages as i32);
+        };
         let mut used: c_int = 0;
         let mut total: c_int = 0;
         unsafe {
-            (self.lib.q4_get_kv_stats)(self.handle, &mut used, &mut total);
+            (lib.q4_get_kv_stats)(self.handle, &mut used, &mut total);
         }
         (used, total)
     }
@@ -939,13 +1363,48 @@ impl Qwen4Engine {
     // ------------------------------------------------------------------ Core slot / prefill / decode
 
     pub fn slot_reset(&self, slot: i32) {
-        unsafe {
-            (self.lib.q4_slot_reset)(self.handle, slot as c_int);
+        if let Some(rt) = &self.bonsai {
+            if let Some(c) = rt.slot_rope_delta.get(slot as usize) {
+                c.set(0);
+            }
+            if rt.has_cuda_resident {
+                if let Some(f) = rt.gpu_lib.as_ref().and_then(|g| g.awzeal_cuda_slot_reset) {
+                    unsafe { f(slot as u32) };
+                }
+            } else {
+                if let Some(f) = rt.bonsai.bz_set_rope_delta {
+                    unsafe { f(0) };
+                }
+                unsafe { (rt.bonsai.bz_reset)() };
+            }
+            return;
+        }
+        if let Some(lib) = self.lib.as_ref() {
+            unsafe {
+                (lib.q4_slot_reset)(self.handle, slot as c_int);
+            }
         }
     }
 
     pub fn set_slot_rope_delta(&self, slot: i32, rope_delta: i32) {
-        if let Some(f) = self.lib.q4_set_slot_rope_delta {
+        if let Some(rt) = &self.bonsai {
+            if let Some(c) = rt.slot_rope_delta.get(slot as usize) {
+                c.set(rope_delta);
+            }
+            if rt.has_cuda_resident {
+                if let Some(f) = rt
+                    .gpu_lib
+                    .as_ref()
+                    .and_then(|g| g.awzeal_cuda_slot_set_rope_delta)
+                {
+                    unsafe { f(slot as u32, rope_delta) };
+                }
+            } else if let Some(f) = rt.bonsai.bz_set_rope_delta {
+                unsafe { f(rope_delta as i64) };
+            }
+            return;
+        }
+        if let Some(f) = self.lib.as_ref().and_then(|l| l.q4_set_slot_rope_delta) {
             unsafe { f(self.handle, slot as c_int, rope_delta) };
         }
     }
@@ -964,6 +1423,19 @@ impl Qwen4Engine {
         if n_toks == 0 {
             return Err(ZealError::InvalidArgument("empty prefill_chunk".into()));
         }
+        if let Some(rt) = &self.bonsai {
+            return self.bonsai_prefill_internal(
+                rt,
+                slot,
+                tok_ids,
+                None,
+                None,
+                None,
+                start_pos,
+                compute_last_logits,
+            );
+        }
+        let lib = self.awz_lib()?;
         let expected_ple = n_toks * self.ple_hasher.n_heads();
         if ple_rows_flat.len() < expected_ple {
             return Err(ZealError::InvalidArgument(format!(
@@ -972,7 +1444,7 @@ impl Qwen4Engine {
             )));
         }
         let rc = unsafe {
-            (self.lib.q4_prefill_chunk)(
+            (lib.q4_prefill_chunk)(
                 self.handle,
                 slot as c_int,
                 tok_ids.as_ptr(),
@@ -983,13 +1455,171 @@ impl Qwen4Engine {
                 if compute_last_logits { 1 } else { 0 },
             )
         };
+        if rc <= -200 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_prefill_chunk",
+                rc: rc as i64,
+            });
+        }
         if rc < -50 {
             return Err(ZealError::KvPoolExhausted(rc));
         }
         Ok(rc)
     }
 
-    /// Run one multimodal prefill chunk with optional external ViT+merger embeddings and 3D M-RoPE positions.
+    #[allow(clippy::too_many_arguments)]
+    fn bonsai_prefill_internal(
+        &self,
+        rt: &BonsaiRuntime,
+        slot: i32,
+        tok_ids: &[i32],
+        ext_emb_base: Option<&[f32]>,
+        ext_row_ids: Option<&[i32]>,
+        pos_thw_flat: Option<&[i32]>,
+        start_pos: i32,
+        compute_last_logits: bool,
+    ) -> Result<i32> {
+        let n_toks = tok_ids.len();
+        if rt.has_cuda_resident {
+            let f_pref = rt
+                .gpu_lib
+                .as_ref()
+                .and_then(|g| g.awzeal_cuda_slot_prefill_ex)
+                .ok_or(ZealError::MissingSymbol("awzeal_cuda_slot_prefill_ex"))?;
+            let max_chunk = 128usize;
+            let mut x_buf = vec![0.0f32; max_chunk.min(n_toks) * rt.n_embd];
+            let mut done = 0usize;
+            let mut last_argmax = -1i32;
+            while done < n_toks {
+                let take = (n_toks - done).min(max_chunk);
+                let sub_ids = &tok_ids[done..done + take];
+                let is_tail = done + take == n_toks;
+                let want = if is_tail && compute_last_logits { 1 } else { 0 };
+                let emb_rc = match (ext_emb_base, ext_row_ids, rt.bonsai.bz_embed_mm_step) {
+                    (Some(emb), Some(rows), Some(f_mm)) => unsafe {
+                        f_mm(
+                            sub_ids.as_ptr(),
+                            emb.as_ptr(),
+                            rows[done..done + take].as_ptr(),
+                            take as i64,
+                            x_buf.as_mut_ptr(),
+                        )
+                    },
+                    _ => unsafe {
+                        (rt.bonsai.bz_embed_ids)(sub_ids.as_ptr(), take as i64, x_buf.as_mut_ptr())
+                    },
+                };
+                if emb_rc <= 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "bz_embed_ids",
+                        rc: emb_rc as i64,
+                    });
+                }
+                let thw_ptr = pos_thw_flat
+                    .map(|p| unsafe { p.as_ptr().add(3 * done) })
+                    .unwrap_or(std::ptr::null());
+                let rope_delta = rt
+                    .slot_rope_delta
+                    .get(slot as usize)
+                    .map(|c| c.get())
+                    .unwrap_or(0);
+                let mut argmax: i32 = -1;
+                let rc = unsafe {
+                    f_pref(
+                        slot as u32,
+                        x_buf.as_ptr(),
+                        thw_ptr,
+                        take as u32,
+                        (start_pos + done as i32) as u32,
+                        rope_delta,
+                        want,
+                        &mut argmax,
+                    )
+                };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_cuda_slot_prefill_ex",
+                        rc: rc as i64,
+                    });
+                }
+                if want != 0 {
+                    last_argmax = argmax;
+                    rt.last_argmax.set(argmax);
+                }
+                done += take;
+            }
+            return Ok(last_argmax);
+        }
+
+        // CPU or Vulkan hooks path via bonsai.c (BZ_TMAX = 32)
+        let cpu_rope_delta = rt
+            .slot_rope_delta
+            .get(slot as usize)
+            .map(|c| c.get() as i64)
+            .unwrap_or(0);
+        let mut done = 0usize;
+        let mut last_argmax = -1i32;
+        while done < n_toks {
+            let take = (n_toks - done).min(32);
+            let sub_ids = &tok_ids[done..done + take];
+            let is_tail = done + take == n_toks;
+            let want = if is_tail && compute_last_logits { 1 } else { 0 };
+            let logits = match (
+                ext_emb_base,
+                ext_row_ids,
+                rt.bonsai.bz_eval_mm_ex,
+                rt.bonsai.bz_eval_mm,
+            ) {
+                (Some(emb), Some(rows), Some(f_mm_ex), _) => {
+                    let thw_ptr = pos_thw_flat
+                        .map(|p| unsafe { p.as_ptr().add(3 * done) })
+                        .unwrap_or(std::ptr::null());
+                    unsafe {
+                        f_mm_ex(
+                            sub_ids.as_ptr(),
+                            emb.as_ptr(),
+                            rows[done..done + take].as_ptr(),
+                            thw_ptr,
+                            cpu_rope_delta,
+                            take as i64,
+                            (start_pos + done as i32) as i64,
+                            want,
+                        )
+                    }
+                }
+                (Some(emb), Some(rows), None, Some(f_mm)) => unsafe {
+                    f_mm(
+                        sub_ids.as_ptr(),
+                        emb.as_ptr(),
+                        rows[done..done + take].as_ptr(),
+                        take as i64,
+                        (start_pos + done as i32) as i64,
+                        want,
+                    )
+                },
+                _ => unsafe {
+                    (rt.bonsai.bz_eval)(
+                        sub_ids.as_ptr(),
+                        take as i64,
+                        (start_pos + done as i32) as i64,
+                        want,
+                    )
+                },
+            };
+            if want != 0 {
+                if logits.is_null() {
+                    return Err(ZealError::NullHandle { func: "bz_eval" });
+                }
+                rt.last_logits_ptr.set(logits as *const c_float);
+                last_argmax = unsafe { (rt.bonsai.bz_argmax)(logits) } as i32;
+                rt.last_argmax.set(last_argmax);
+            }
+            done += take;
+        }
+        Ok(last_argmax)
+    }
+
+    /// Run one multimodal prefill chunk with optional external ViT+merger/audio embeddings and 3D M-RoPE positions.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_mm_chunk(
         &self,
@@ -1002,10 +1632,6 @@ impl Qwen4Engine {
         ple_rows_flat: &[i32],
         compute_last_logits: bool,
     ) -> Result<i32> {
-        let f = self
-            .lib
-            .q4_prefill_mm_chunk
-            .ok_or(ZealError::MissingSymbol("q4_prefill_mm_chunk"))?;
         let n_toks = tok_ids.len();
         if n_toks == 0
             || ext_row_ids.len() < n_toks
@@ -1016,6 +1642,22 @@ impl Qwen4Engine {
                 "invalid buffer sizes for prefill_mm_chunk".into(),
             ));
         }
+        if let Some(rt) = &self.bonsai {
+            return self.bonsai_prefill_internal(
+                rt,
+                slot,
+                tok_ids,
+                vis_embd_base,
+                Some(ext_row_ids),
+                Some(pos_thw_flat),
+                start_pos,
+                compute_last_logits,
+            );
+        }
+        let lib = self.awz_lib()?;
+        let f = lib
+            .q4_prefill_mm_chunk
+            .ok_or(ZealError::MissingSymbol("q4_prefill_mm_chunk"))?;
         let vis_ptr = vis_embd_base
             .map(|s| s.as_ptr())
             .unwrap_or(std::ptr::null());
@@ -1034,13 +1676,19 @@ impl Qwen4Engine {
                 if compute_last_logits { 1 } else { 0 },
             )
         };
+        if rc <= -200 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_prefill_mm_chunk",
+                rc: rc as i64,
+            });
+        }
         if rc < -50 {
             return Err(ZealError::KvPoolExhausted(rc));
         }
         Ok(rc)
     }
 
-    /// Multi-slot continuous-batch decode returning greedy IDs and optional host logits `[B * 248320]`.
+    /// Multi-slot continuous-batch decode returning greedy IDs and optional host logits `[B * vocab_size]`.
     pub fn batch_decode(
         &self,
         slots: &[i32],
@@ -1048,7 +1696,7 @@ impl Qwen4Engine {
         positions: &[i32],
         ple_rows_flat: &[i32],
         out_greedy: &mut [i32],
-        out_logits_opt: Option<&mut [f32]>,
+        mut out_logits_opt: Option<&mut [f32]>,
     ) -> Result<()> {
         let b = slots.len();
         if b == 0 || b > Q4_MAX_BATCH {
@@ -1063,6 +1711,88 @@ impl Qwen4Engine {
                 "buffer too small for batch_decode".into(),
             ));
         }
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                let f_step = rt
+                    .gpu_lib
+                    .as_ref()
+                    .and_then(|g| g.awzeal_cuda_batch_step)
+                    .ok_or(ZealError::MissingSymbol("awzeal_cuda_batch_step"))?;
+                if b > 8 {
+                    return Err(ZealError::InvalidArgument(format!(
+                        "Bonsai CUDA batch_step max B=8, got B={b}"
+                    )));
+                }
+                let mut x_buf = vec![0.0f32; b * rt.n_embd];
+                let mut slots_u32 = [0u32; 8];
+                let mut pos_u32 = [0u32; 8];
+                for bi in 0..b {
+                    let emb_rc = unsafe {
+                        (rt.bonsai.bz_embed_ids)(
+                            &tok_ids[bi],
+                            1,
+                            x_buf[bi * rt.n_embd..].as_mut_ptr(),
+                        )
+                    };
+                    if emb_rc <= 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "bz_embed_ids",
+                            rc: emb_rc as i64,
+                        });
+                    }
+                    slots_u32[bi] = slots[bi] as u32;
+                    pos_u32[bi] = positions[bi] as u32;
+                }
+                let rc = unsafe {
+                    f_step(
+                        x_buf.as_ptr(),
+                        slots_u32.as_ptr(),
+                        pos_u32.as_ptr(),
+                        b as u32,
+                        out_greedy.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_cuda_batch_step",
+                        rc: rc as i64,
+                    });
+                }
+                rt.last_argmax.set(out_greedy[0]);
+                if let Some(buf) = out_logits_opt.as_deref_mut() {
+                    let f_read = rt
+                        .gpu_lib
+                        .as_ref()
+                        .and_then(|g| g.awzeal_cuda_read_logits)
+                        .ok_or(ZealError::MissingSymbol("awzeal_cuda_read_logits"))?;
+                    let rc_r = unsafe { f_read(b as u32, buf.as_mut_ptr()) };
+                    if rc_r != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_cuda_read_logits",
+                            rc: rc_r as i64,
+                        });
+                    }
+                }
+                return Ok(());
+            }
+            for bi in 0..b {
+                let logits =
+                    unsafe { (rt.bonsai.bz_eval)(&tok_ids[bi], 1, positions[bi] as i64, 1) };
+                if logits.is_null() {
+                    return Err(ZealError::NullHandle { func: "bz_eval" });
+                }
+                rt.last_logits_ptr.set(logits as *const c_float);
+                let g = unsafe { (rt.bonsai.bz_argmax)(logits) } as i32;
+                out_greedy[bi] = g;
+                rt.last_argmax.set(g);
+                if let Some(buf) = out_logits_opt.as_deref_mut() {
+                    let row = unsafe { std::slice::from_raw_parts(logits, rt.vocab_size) };
+                    buf[bi * rt.vocab_size..(bi + 1) * rt.vocab_size].copy_from_slice(row);
+                }
+            }
+            return Ok(());
+        }
+        let lib = self.awz_lib()?;
         let vsz = self.vocab_size();
         let logits_ptr = match out_logits_opt {
             Some(buf) => {
@@ -1078,7 +1808,7 @@ impl Qwen4Engine {
             None => std::ptr::null_mut(),
         };
         let rc = unsafe {
-            (self.lib.q4_batch_decode)(
+            (lib.q4_batch_decode)(
                 self.handle,
                 b as c_int,
                 slots.as_ptr(),
@@ -1128,8 +1858,69 @@ impl Qwen4Engine {
                 "buffer too small for batch_decode_sampled".into(),
             ));
         }
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                self.batch_decode(slots, tok_ids, positions, ple_rows_flat, out_toks, None)?;
+                if let Some(f_samp) = rt.gpu_lib.as_ref().and_then(|g| g.awzeal_cuda_sample_logits)
+                {
+                    for bi in 0..b {
+                        if temps[bi] > 1e-5 {
+                            let mut sampled = out_toks[bi];
+                            let rc = unsafe {
+                                f_samp(
+                                    bi as u32,
+                                    temps[bi],
+                                    0,
+                                    top_ps[bi],
+                                    0.0,
+                                    1.0,
+                                    0.0,
+                                    std::ptr::null(),
+                                    0,
+                                    seeds[bi],
+                                    &mut sampled,
+                                )
+                            };
+                            if rc == 0 {
+                                out_toks[bi] = sampled;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let vsz = self.vocab_size();
+            let mut logits_buf = vec![0.0f32; b * vsz];
+            self.batch_decode(
+                slots,
+                tok_ids,
+                positions,
+                ple_rows_flat,
+                out_toks,
+                Some(&mut logits_buf),
+            )?;
+            for bi in 0..b {
+                if temps[bi] > 1e-5 {
+                    let sp = crate::sampling::SamplingParams {
+                        temperature: temps[bi],
+                        top_p: top_ps[bi],
+                        ..Default::default()
+                    };
+                    out_toks[bi] = crate::sampling::sample_logits_f32(
+                        &logits_buf[bi * vsz..(bi + 1) * vsz],
+                        out_toks[bi],
+                        &sp,
+                        &[],
+                        &[],
+                        seeds[bi],
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let lib = self.awz_lib()?;
         let rc = unsafe {
-            (self.lib.q4_batch_decode_sampled)(
+            (lib.q4_batch_decode_sampled)(
                 self.handle,
                 b as c_int,
                 slots.as_ptr(),
@@ -1152,9 +1943,182 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    /// True when GPU sampling natively supports repetition/presence penalties + top_k/min_p/top_p.
+    pub fn gpu_penalties_supported(&self) -> bool {
+        self.bonsai.as_ref().is_some_and(|rt| {
+            rt.has_cuda_resident
+                && rt.gpu_lib.as_ref().is_some_and(|g| {
+                    g.awzeal_cuda_sample_logits.is_some() && g.awzeal_cuda_batch_sample.is_some()
+                })
+        })
+    }
+
+    /// On-GPU sampling with full `SamplingParams` (including repeat/presence penalties + recent_ids).
+    pub fn sample_last_gpu_ex(
+        &self,
+        params: &crate::sampling::SamplingParams,
+        recent_ids: &[i32],
+        seed: u64,
+    ) -> i32 {
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                if let Some(f_samp) = rt.gpu_lib.as_ref().and_then(|g| g.awzeal_cuda_sample_logits)
+                {
+                    let mut tok = rt.last_argmax.get();
+                    let n_rec = recent_ids.len().min(256) as u32;
+                    let rec_ptr = if n_rec > 0 {
+                        recent_ids[recent_ids.len() - n_rec as usize..].as_ptr()
+                    } else {
+                        std::ptr::null()
+                    };
+                    let rc = unsafe {
+                        f_samp(
+                            0,
+                            params.temperature,
+                            params.top_k,
+                            params.top_p,
+                            params.min_p,
+                            params.repetition_penalty,
+                            params.presence_penalty,
+                            rec_ptr,
+                            n_rec,
+                            seed,
+                            &mut tok,
+                        )
+                    };
+                    if rc == 0 {
+                        return tok;
+                    }
+                }
+                return rt.last_argmax.get();
+            }
+        }
+        self.sample_last_gpu(params.effective_gpu_temperature(), params.top_p, seed)
+    }
+
+    /// Multi-slot continuous-batch decode with full GPU penalty/top_k/min_p/top_p sampling on Bonsai CUDA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_decode_sampled_ex(
+        &self,
+        slots: &[i32],
+        tok_ids: &[i32],
+        positions: &[i32],
+        ple_rows_flat: &[i32],
+        params: &[&crate::sampling::SamplingParams],
+        recent_hists: &[&[i32]],
+        seeds: &[u64],
+        out_toks: &mut [i32],
+    ) -> Result<()> {
+        let b = slots.len();
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident && b > 0 && b <= 8 {
+                if let Some(f_bsamp) = rt.gpu_lib.as_ref().and_then(|g| g.awzeal_cuda_batch_sample)
+                {
+                    self.batch_decode(slots, tok_ids, positions, ple_rows_flat, out_toks, None)?;
+                    let mut ctrl = crate::ffi::BatchSampleCtrl::default();
+                    for bi in 0..b {
+                        let p = params[bi];
+                        ctrl.seed[bi] = seeds[bi];
+                        ctrl.temperature[bi] = p.temperature;
+                        ctrl.top_k[bi] = p.top_k;
+                        ctrl.top_p[bi] = p.top_p;
+                        ctrl.min_p[bi] = p.min_p;
+                        ctrl.repeat_penalty[bi] = p.repetition_penalty;
+                        ctrl.presence_penalty[bi] = p.presence_penalty;
+                        let needs_gpu_samp = p.has_penalties()
+                            || p.temperature > 1e-5
+                            || p.top_k > 1
+                            || p.min_p > 0.0;
+                        ctrl.do_sample[bi] = if needs_gpu_samp { 1 } else { 0 };
+                        let hist = recent_hists.get(bi).copied().unwrap_or(&[]);
+                        let take = hist.len().min(256);
+                        if take > 0 {
+                            ctrl.n_recent[bi] = take as u32;
+                            ctrl.recent_ids[bi][..take]
+                                .copy_from_slice(&hist[hist.len() - take..]);
+                        }
+                    }
+                    let rc = unsafe { f_bsamp(b as u32, &ctrl, out_toks.as_mut_ptr()) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_cuda_batch_sample",
+                            rc: rc as i64,
+                        });
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let temps: Vec<f32> = params.iter().map(|p| p.effective_gpu_temperature()).collect();
+        let top_ps: Vec<f32> = params.iter().map(|p| p.top_p).collect();
+        self.batch_decode_sampled(
+            slots,
+            tok_ids,
+            positions,
+            ple_rows_flat,
+            &temps,
+            &top_ps,
+            seeds,
+            out_toks,
+        )
+    }
+
     /// On-GPU temperature + top-p sampling of the last prefill token's logits.
     pub fn sample_last_gpu(&self, temp: f32, top_p: f32, seed: u64) -> i32 {
-        unsafe { (self.lib.q4_sample_last_gpu)(self.handle, temp, top_p, seed) }
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                if temp > 1e-5 {
+                    if let Some(f_samp) =
+                        rt.gpu_lib.as_ref().and_then(|g| g.awzeal_cuda_sample_logits)
+                    {
+                        let mut tok = rt.last_argmax.get();
+                        let rc = unsafe {
+                            f_samp(
+                                0,
+                                temp,
+                                0,
+                                top_p,
+                                0.0,
+                                1.0,
+                                0.0,
+                                std::ptr::null(),
+                                0,
+                                seed,
+                                &mut tok,
+                            )
+                        };
+                        if rc == 0 {
+                            return tok;
+                        }
+                    }
+                }
+                return rt.last_argmax.get();
+            }
+            if temp > 1e-5 {
+                let ptr = rt.last_logits_ptr.get();
+                if !ptr.is_null() {
+                    let row = unsafe { std::slice::from_raw_parts(ptr, rt.vocab_size) };
+                    let sp = crate::sampling::SamplingParams {
+                        temperature: temp,
+                        top_p,
+                        ..Default::default()
+                    };
+                    return crate::sampling::sample_logits_f32(
+                        row,
+                        rt.last_argmax.get(),
+                        &sp,
+                        &[],
+                        &[],
+                        seed,
+                    );
+                }
+            }
+            return rt.last_argmax.get();
+        }
+        let Some(lib) = self.lib.as_ref() else {
+            return self.tokenizer.eos_id();
+        };
+        unsafe { (lib.q4_sample_last_gpu)(self.handle, temp, top_p, seed) }
     }
 
     /// Copy `[vocab_size]` float32 logits of the last prefill/step row from GPU to host.
@@ -1166,8 +2130,35 @@ impl Qwen4Engine {
                 out_logits.len()
             )));
         }
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                let f_read = rt
+                    .gpu_lib
+                    .as_ref()
+                    .and_then(|g| g.awzeal_cuda_read_logits)
+                    .ok_or(ZealError::MissingSymbol("awzeal_cuda_read_logits"))?;
+                let rc = unsafe { f_read(1, out_logits[..vsz].as_mut_ptr()) };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_cuda_read_logits",
+                        rc: rc as i64,
+                    });
+                }
+                return Ok(());
+            }
+            let ptr = rt.last_logits_ptr.get();
+            if ptr.is_null() {
+                return Err(ZealError::Library(
+                    "host logits unavailable before Bonsai eval".into(),
+                ));
+            }
+            let row = unsafe { std::slice::from_raw_parts(ptr, vsz) };
+            out_logits[..vsz].copy_from_slice(row);
+            return Ok(());
+        }
+        let lib = self.awz_lib()?;
         unsafe {
-            (self.lib.q4_get_logits)(self.handle, out_logits.as_mut_ptr());
+            (lib.q4_get_logits)(self.handle, out_logits.as_mut_ptr());
         }
         Ok(())
     }
@@ -1175,8 +2166,12 @@ impl Qwen4Engine {
     // ------------------------------------------------------------------ Prefix KV (`q4_pkv_*`)
 
     pub fn pkv_enabled(&self) -> bool {
+        if self.is_bonsai {
+            return false;
+        }
         self.lib
-            .q4_pkv_enabled
+            .as_ref()
+            .and_then(|l| l.q4_pkv_enabled)
             .map(|f| unsafe { f(self.handle) != 0 })
             .unwrap_or(false)
     }
@@ -1184,14 +2179,20 @@ impl Qwen4Engine {
     /// True if the loaded `.so` supports LoRA-keyed Prefix-KV entries (`q4_pkv_{lookup,insert}_keyed`).
     pub fn pkv_lora_keyed_supported(&self) -> bool {
         self.pkv_enabled()
-            && self.lib.q4_pkv_lookup_keyed.is_some()
-            && self.lib.q4_pkv_insert_keyed.is_some()
+            && self
+                .lib
+                .as_ref()
+                .is_some_and(|l| l.q4_pkv_lookup_keyed.is_some() && l.q4_pkv_insert_keyed.is_some())
     }
 
     /// Bitmask of lazily captured LoRA CUDA Graph buckets (`1 << bi` for B in `{1,2,4,8,16}`).
     pub fn lora_graph_ready_mask(&self) -> i32 {
+        if self.is_bonsai {
+            return 0;
+        }
         self.lib
-            .q4_lora_graph_ready
+            .as_ref()
+            .and_then(|l| l.q4_lora_graph_ready)
             .map(|f| unsafe { f(self.handle) })
             .unwrap_or(0)
     }
@@ -1203,12 +2204,13 @@ impl Qwen4Engine {
 
     /// Lookup longest cached page-aligned prefix `<= max_p` matching `lora_key` (`0` = base).
     pub fn pkv_lookup_keyed(&self, toks: &[i32], max_p: i32, lora_key: u64) -> Option<(i32, i32)> {
+        let lib = self.lib.as_ref()?;
         let n = (toks.len() as i32).min(max_p);
         if n <= 0 {
             return None;
         }
         let mut entry: c_int = -1;
-        let p = if let Some(f_keyed) = self.lib.q4_pkv_lookup_keyed {
+        let p = if let Some(f_keyed) = lib.q4_pkv_lookup_keyed {
             unsafe {
                 f_keyed(
                     self.handle,
@@ -1220,7 +2222,7 @@ impl Qwen4Engine {
                 )
             }
         } else if lora_key == 0 {
-            let f = self.lib.q4_pkv_lookup?;
+            let f = lib.q4_pkv_lookup?;
             unsafe { f(self.handle, toks.as_ptr(), n as c_int, max_p as c_int, &mut entry) }
         } else {
             return None;
@@ -1234,7 +2236,7 @@ impl Qwen4Engine {
 
     pub fn pkv_restore(&self, entry: i32, dst_slot: i32) -> Result<i32> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_pkv_restore
             .ok_or(ZealError::MissingSymbol("q4_pkv_restore"))?;
         let rc = unsafe { f(self.handle, entry as c_int, dst_slot as c_int) };
@@ -1252,17 +2254,17 @@ impl Qwen4Engine {
     }
 
     pub fn pkv_insert_keyed(&self, slot: i32, toks: &[i32], p: i32, lora_key: u64) -> Result<i32> {
+        let lib = self.awz_lib()?;
         if p <= 0 || (p as usize) > toks.len() {
             return Err(ZealError::InvalidArgument(format!(
                 "invalid pkv_insert p={p} for toks.len()={}",
                 toks.len()
             )));
         }
-        let rc = if let Some(f_keyed) = self.lib.q4_pkv_insert_keyed {
+        let rc = if let Some(f_keyed) = lib.q4_pkv_insert_keyed {
             unsafe { f_keyed(self.handle, slot as c_int, toks.as_ptr(), p as c_int, lora_key) }
         } else if lora_key == 0 {
-            let f = self
-                .lib
+            let f = lib
                 .q4_pkv_insert
                 .ok_or(ZealError::MissingSymbol("q4_pkv_insert"))?;
             unsafe { f(self.handle, slot as c_int, toks.as_ptr(), p as c_int) }
@@ -1280,7 +2282,7 @@ impl Qwen4Engine {
 
     pub fn pkv_fork(&self, src_slot: i32, dst_slot: i32, p: i32) -> Result<i32> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_pkv_fork
             .ok_or(ZealError::MissingSymbol("q4_pkv_fork"))?;
         let rc = unsafe { f(self.handle, src_slot as c_int, dst_slot as c_int, p as c_int) };
@@ -1295,7 +2297,7 @@ impl Qwen4Engine {
 
     pub fn pkv_evict(&self, entry: i32) -> Result<()> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_pkv_evict
             .ok_or(ZealError::MissingSymbol("q4_pkv_evict"))?;
         let rc = unsafe { f(self.handle, entry as c_int) };
@@ -1309,18 +2311,19 @@ impl Qwen4Engine {
     }
 
     pub fn pkv_l2_export_supported(&self) -> bool {
-        self.lib.q4_pkv_export_entry_size.is_some()
-            && self.lib.q4_pkv_export_entry.is_some()
-            && self.lib.q4_pkv_import_entry.is_some()
+        self.lib.as_ref().is_some_and(|l| {
+            l.q4_pkv_export_entry_size.is_some()
+                && l.q4_pkv_export_entry.is_some()
+                && l.q4_pkv_import_entry.is_some()
+        })
     }
 
     pub fn pkv_export_entry(&self, entry: i32) -> Result<Vec<u8>> {
-        let f_sz = self
-            .lib
+        let lib = self.awz_lib()?;
+        let f_sz = lib
             .q4_pkv_export_entry_size
             .ok_or(ZealError::MissingSymbol("q4_pkv_export_entry_size"))?;
-        let f_exp = self
-            .lib
+        let f_exp = lib
             .q4_pkv_export_entry
             .ok_or(ZealError::MissingSymbol("q4_pkv_export_entry"))?;
         let sz = unsafe { f_sz(self.handle, entry as c_int) };
@@ -1350,7 +2353,7 @@ impl Qwen4Engine {
 
     pub fn pkv_import_entry(&self, blob: &[u8]) -> Result<i32> {
         let f_imp = self
-            .lib
+            .awz_lib()?
             .q4_pkv_import_entry
             .ok_or(ZealError::MissingSymbol("q4_pkv_import_entry"))?;
         let rc = unsafe { f_imp(self.handle, blob.as_ptr() as *const c_void, blob.len()) };
@@ -1364,7 +2367,10 @@ impl Qwen4Engine {
     }
 
     pub fn pkv_stats(&self) -> PkvEngineStats {
-        if let Some(f) = self.lib.q4_pkv_stats {
+        if self.is_bonsai {
+            return PkvEngineStats::default();
+        }
+        if let Some(f) = self.lib.as_ref().and_then(|l| l.q4_pkv_stats) {
             let mut buf = [0 as c_longlong; 16];
             unsafe { f(self.handle, buf.as_mut_ptr()) };
             PkvEngineStats::from_raw(&buf)
@@ -1377,7 +2383,7 @@ impl Qwen4Engine {
 
     pub fn spec_init(&self, max_k: i32) -> Result<()> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_spec_init
             .ok_or(ZealError::MissingSymbol("q4_spec_init"))?;
         let rc = unsafe { f(self.handle, max_k as c_int) };
@@ -1391,7 +2397,7 @@ impl Qwen4Engine {
     }
 
     pub fn spec_free(&self) {
-        if let Some(f) = self.lib.q4_spec_free {
+        if let Some(f) = self.lib.as_ref().and_then(|l| l.q4_spec_free) {
             unsafe { f(self.handle) };
         }
     }
@@ -1410,7 +2416,7 @@ impl Qwen4Engine {
         out_emit: &mut [i32],
     ) -> Result<usize> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_spec_step
             .ok_or(ZealError::MissingSymbol("q4_spec_step"))?;
         let k = toks.len();
@@ -1445,7 +2451,7 @@ impl Qwen4Engine {
 
     pub fn spec_commit(&self, slot: i32, n_keep: i32, k: i32) -> Result<()> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_spec_commit
             .ok_or(ZealError::MissingSymbol("q4_spec_commit"))?;
         let rc = unsafe { f(self.handle, slot as c_int, n_keep as c_int, k as c_int) };
@@ -1459,7 +2465,7 @@ impl Qwen4Engine {
     }
 
     pub fn spec_stats(&self) -> SpecEngineStats {
-        if let Some(f) = self.lib.q4_spec_stats {
+        if let Some(f) = self.lib.as_ref().and_then(|l| l.q4_spec_stats) {
             let mut out4 = [0 as c_ulonglong; 4];
             unsafe { f(self.handle, out4.as_mut_ptr()) };
             SpecEngineStats {
@@ -1474,7 +2480,7 @@ impl Qwen4Engine {
     }
 
     pub fn create_sam(&self, max_ctx_hint: i32) -> Result<SamDrafter> {
-        self.lib.create_sam(max_ctx_hint)
+        self.awz_lib()?.create_sam(max_ctx_hint)
     }
 
     // ------------------------------------------------------------------ DFlash2 (`q4_df2_*`)
@@ -1487,16 +2493,14 @@ impl Qwen4Engine {
         quant_mode: i32,
         cap_layers: Option<[i32; 5]>,
     ) -> Result<DFlash2Info> {
-        let f_init = self
-            .lib
+        let lib = self.awz_lib()?.clone();
+        let f_init = lib
             .q4_df2_init
             .ok_or(ZealError::MissingSymbol("q4_df2_init"))?;
-        let f_load = self
-            .lib
+        let f_load = lib
             .q4_df2_load_tensor
             .ok_or(ZealError::MissingSymbol("q4_df2_load_tensor"))?;
-        let f_fin = self
-            .lib
+        let f_fin = lib
             .q4_df2_finalize
             .ok_or(ZealError::MissingSymbol("q4_df2_finalize"))?;
 
@@ -1517,7 +2521,7 @@ impl Qwen4Engine {
         }
 
         if let Some(layers) = cap_layers {
-            if let Some(f_cap) = self.lib.q4_df2_set_cap_layers {
+            if let Some(f_cap) = lib.q4_df2_set_cap_layers {
                 let rc = unsafe { f_cap(self.handle, layers.as_ptr()) };
                 if rc != 0 {
                     return Err(ZealError::FfiCallFailed {
@@ -1558,8 +2562,7 @@ impl Qwen4Engine {
             });
         }
 
-        let weight_bytes = self
-            .lib
+        let weight_bytes = lib
             .q4_df2_weight_bytes
             .map(|f| unsafe { f(self.handle) })
             .unwrap_or(0);
@@ -1581,8 +2584,12 @@ impl Qwen4Engine {
     }
 
     pub fn df2_is_ready(&self) -> bool {
+        if self.is_bonsai {
+            return false;
+        }
         self.lib
-            .q4_df2_is_ready
+            .as_ref()
+            .and_then(|l| l.q4_df2_is_ready)
             .map(|f| unsafe { f(self.handle) == 1 })
             .unwrap_or(false)
     }
@@ -1599,7 +2606,7 @@ impl Qwen4Engine {
         out_confs: &mut [f32],
     ) -> Result<usize> {
         let f = self
-            .lib
+            .awz_lib()?
             .q4_df2_propose
             .ok_or(ZealError::MissingSymbol("q4_df2_propose"))?;
         if block_size < 2 || out_toks.len() < block_size as usize || out_confs.len() < (block_size - 1) as usize {
@@ -1630,16 +2637,14 @@ impl Qwen4Engine {
     // ------------------------------------------------------------------ MTP (`q4_mtp_*`)
 
     pub fn load_mtp(&mut self, mtp_gguf_path: impl AsRef<Path>, kv_win: i32) -> Result<MtpInfo> {
-        let f_init = self
-            .lib
+        let lib = self.awz_lib()?.clone();
+        let f_init = lib
             .q4_mtp_init
             .ok_or(ZealError::MissingSymbol("q4_mtp_init"))?;
-        let f_load = self
-            .lib
+        let f_load = lib
             .q4_mtp_load_tensor
             .ok_or(ZealError::MissingSymbol("q4_mtp_load_tensor"))?;
-        let f_ready = self
-            .lib
+        let f_ready = lib
             .q4_mtp_is_ready
             .ok_or(ZealError::MissingSymbol("q4_mtp_is_ready"))?;
 
@@ -1680,8 +2685,7 @@ impl Qwen4Engine {
                 "MTP draft head incomplete after loading {loaded} tensors"
             )));
         }
-        let weight_bytes = self
-            .lib
+        let weight_bytes = lib
             .q4_mtp_weight_bytes
             .map(|f| unsafe { f(self.handle) })
             .unwrap_or(0);
@@ -1699,25 +2703,90 @@ impl Qwen4Engine {
     }
 
     pub fn mtp_is_ready(&self) -> bool {
+        if self.is_bonsai {
+            return false;
+        }
         self.lib
-            .q4_mtp_is_ready
+            .as_ref()
+            .and_then(|l| l.q4_mtp_is_ready)
             .map(|f| unsafe { f(self.handle) == 1 })
             .unwrap_or(false)
     }
 
-    // ------------------------------------------------------------------ Vision (`q4_mmproj_*`)
+    // ------------------------------------------------------------------ Vision (`q4_mmproj_*` / `bz_mmproj_*`)
 
     pub fn attach_mmproj(&mut self, mmproj_path: impl AsRef<Path>) -> Result<MmProjInfo> {
-        let f_load = self
-            .lib
-            .q4_mmproj_load
-            .ok_or(ZealError::MissingSymbol("q4_mmproj_load"))?;
         let cpath = to_cstring(
             mmproj_path
                 .as_ref()
                 .to_str()
                 .ok_or_else(|| ZealError::InvalidArgument("non-UTF-8 mmproj path".into()))?,
         )?;
+        if let Some(rt) = &self.bonsai {
+            let glib = rt.gpu_lib.as_ref().ok_or_else(|| {
+                ZealError::VisionUnavailable("mmproj requires CUDA or Vulkan backend".into())
+            })?;
+            let f_load = glib
+                .bz_mmproj_load
+                .ok_or(ZealError::MissingSymbol("bz_mmproj_load"))?;
+            let rc = unsafe { f_load(cpath.as_ptr()) };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "bz_mmproj_load",
+                    rc: rc as i64,
+                });
+            }
+            let mut dims = MmProjDims::default();
+            if let Some(f_dims) = glib.bz_mmproj_dims {
+                let mut p = dims.patch as c_int;
+                let mut m = dims.merge as c_int;
+                let mut d = dims.proj_dim as c_int;
+                let mut sz = dims.img_size as c_int;
+                let mut mean = dims.mean;
+                let mut std = dims.std;
+                if unsafe {
+                    f_dims(
+                        &mut p,
+                        &mut m,
+                        &mut d,
+                        &mut sz,
+                        mean.as_mut_ptr(),
+                        std.as_mut_ptr(),
+                    )
+                } == 0
+                {
+                    dims = MmProjDims {
+                        patch: p,
+                        merge: m,
+                        proj_dim: d,
+                        img_size: sz,
+                        mean,
+                        std,
+                    };
+                }
+            }
+            let vram_bytes = glib
+                .bz_mmproj_vram_bytes
+                .map(|f| unsafe { f() })
+                .unwrap_or(0);
+            let mmproj_is_pixtral = glib
+                .bz_mmproj_is_pixtral
+                .map(|f| unsafe { f() != 0 })
+                .unwrap_or(false);
+            let info = MmProjInfo {
+                path: mmproj_path.as_ref().to_path_buf(),
+                vram_bytes,
+                dims,
+                mmproj_is_pixtral,
+            };
+            self.mmproj_info = Some(info.clone());
+            return Ok(info);
+        }
+
+        let lib = self.awz_lib()?.clone();
+        let f_load = lib
+            .q4_mmproj_load
+            .ok_or(ZealError::MissingSymbol("q4_mmproj_load"))?;
         let rc = unsafe { f_load(self.handle, cpath.as_ptr()) };
         if rc != 0 {
             return Err(ZealError::FfiCallFailed {
@@ -1726,7 +2795,7 @@ impl Qwen4Engine {
             });
         }
         let mut dims = MmProjDims::default();
-        if let Some(f_dims) = self.lib.q4_mmproj_dims {
+        if let Some(f_dims) = lib.q4_mmproj_dims {
             let mut p = dims.patch as c_int;
             let mut m = dims.merge as c_int;
             let mut d = dims.proj_dim as c_int;
@@ -1755,23 +2824,37 @@ impl Qwen4Engine {
                 };
             }
         }
-        let vram_bytes = self
-            .lib
+        let vram_bytes = lib
             .q4_mmproj_vram_bytes
             .map(|f| unsafe { f(self.handle) })
             .unwrap_or(0);
+        let mmproj_is_pixtral = lib
+            .q4_mmproj_is_pixtral
+            .map(|f| unsafe { f() != 0 })
+            .unwrap_or(false);
         let info = MmProjInfo {
             path: mmproj_path.as_ref().to_path_buf(),
             vram_bytes,
             dims,
+            mmproj_is_pixtral,
         };
         self.mmproj_info = Some(info.clone());
         Ok(info)
     }
 
     pub fn mmproj_ready(&self) -> bool {
+        if let Some(rt) = &self.bonsai {
+            return rt
+                .gpu_lib
+                .as_ref()
+                .and_then(|g| g.bz_mmproj_ready)
+                .map(|f| unsafe { f() != 0 })
+                .unwrap_or(false)
+                || self.mmproj_info.is_some();
+        }
         self.lib
-            .q4_mmproj_ready
+            .as_ref()
+            .and_then(|l| l.q4_mmproj_ready)
             .map(|f| unsafe { f(self.handle) != 0 })
             .unwrap_or(false)
     }
@@ -1787,10 +2870,6 @@ impl Qwen4Engine {
             .mmproj_info
             .as_ref()
             .ok_or_else(|| ZealError::VisionUnavailable("no mmproj loaded".into()))?;
-        let f_enc = self
-            .lib
-            .q4_mmproj_encode_rgb
-            .ok_or(ZealError::MissingSymbol("q4_mmproj_encode_rgb"))?;
         let factor = info.dims.patch * info.dims.merge;
         if factor <= 0 || width <= 0 || height <= 0 || width % factor != 0 || height % factor != 0 {
             return Err(ZealError::InvalidArgument(format!(
@@ -1808,16 +2887,38 @@ impl Qwen4Engine {
         let mut out_embd = vec![0.0f32; n_vis_exp * (info.dims.proj_dim as usize)];
         let mut nx: c_int = 0;
         let mut ny: c_int = 0;
-        let n_vis = unsafe {
-            f_enc(
-                self.handle,
-                rgb_chw.as_ptr(),
-                width as c_int,
-                height as c_int,
-                out_embd.as_mut_ptr(),
-                &mut nx,
-                &mut ny,
-            )
+        let n_vis = if let Some(rt) = &self.bonsai {
+            let f_enc = rt
+                .gpu_lib
+                .as_ref()
+                .and_then(|g| g.bz_mmproj_encode_rgb)
+                .ok_or(ZealError::MissingSymbol("bz_mmproj_encode_rgb"))?;
+            unsafe {
+                f_enc(
+                    rgb_chw.as_ptr(),
+                    width as c_int,
+                    height as c_int,
+                    out_embd.as_mut_ptr(),
+                    &mut nx,
+                    &mut ny,
+                )
+            }
+        } else {
+            let f_enc = self
+                .awz_lib()?
+                .q4_mmproj_encode_rgb
+                .ok_or(ZealError::MissingSymbol("q4_mmproj_encode_rgb"))?;
+            unsafe {
+                f_enc(
+                    self.handle,
+                    rgb_chw.as_ptr(),
+                    width as c_int,
+                    height as c_int,
+                    out_embd.as_mut_ptr(),
+                    &mut nx,
+                    &mut ny,
+                )
+            }
         };
         if n_vis as usize != n_vis_exp {
             return Err(ZealError::FfiCallFailed {
@@ -1828,40 +2929,527 @@ impl Qwen4Engine {
         Ok((out_embd, nx, ny))
     }
 
-    // ------------------------------------------------------------------ Per-Request LoRA
+    // ------------------------------------------------------------------ Audio (`q4_audioproj_*` / `bz_audioproj_*`)
+
+    pub fn attach_audioproj(
+        &mut self,
+        audioproj_path: impl AsRef<Path>,
+        whisper_path: Option<&Path>,
+    ) -> Result<AudioProjInfo> {
+        let ap_path = audioproj_path.as_ref();
+        let ap_gguf = GgufFile::open(ap_path)?;
+        let ap_arch = ap_gguf.get_str("general.architecture").unwrap_or("");
+        if ap_arch != "awzeal_audioproj" {
+            return Err(ZealError::InvalidGguf(format!(
+                "invalid audio projector architecture {ap_arch:?} in {} (expected \"awzeal_audioproj\")",
+                ap_path.display()
+            )));
+        }
+        let ap_d_out_meta = ap_gguf
+            .get_u64("audio.d_out")
+            .ok_or_else(|| ZealError::MissingMetadata("audio.d_out".into()))?
+            as usize;
+        if ap_d_out_meta != self.n_embd {
+            return Err(ZealError::InvalidArgument(format!(
+                "audio projector d_out={ap_d_out_meta} mismatches LLM n_embd={}",
+                self.n_embd
+            )));
+        }
+        let ap_n_mels_meta = ap_gguf.get_u64("audio.n_mels").unwrap_or(80) as i32;
+        let ap_d_in_meta = ap_gguf.get_u64("audio.d_in").unwrap_or(0) as i32;
+        drop(ap_gguf);
+
+        let c_ap = to_cstring(
+            ap_path
+                .to_str()
+                .ok_or_else(|| ZealError::InvalidArgument("non-UTF-8 audio-proj path".into()))?,
+        )?;
+
+        if let Some(wp) = whisper_path {
+            if !wp.is_file() {
+                return Err(ZealError::InvalidArgument(format!(
+                    "whisper GGUF not found: {}",
+                    wp.display()
+                )));
+            }
+            let wh_gguf = GgufFile::open(wp)?;
+            if let Some(wh_mels) = wh_gguf
+                .get_u64("whisper.n_mels")
+                .or_else(|| wh_gguf.get_u64("audio.n_mels"))
+            {
+                if wh_mels as i32 != ap_n_mels_meta {
+                    return Err(ZealError::InvalidArgument(format!(
+                        "whisper n_mels={wh_mels} mismatches audio-proj audio.n_mels={ap_n_mels_meta}"
+                    )));
+                }
+            }
+            if let Some(wh_d_model) = wh_gguf
+                .get_u64("whisper.embedding_length")
+                .or_else(|| wh_gguf.get_u64("audio.d_model"))
+            {
+                if ap_d_in_meta > 0 && wh_d_model as i32 != ap_d_in_meta {
+                    return Err(ZealError::InvalidArgument(format!(
+                        "whisper d_model={wh_d_model} mismatches audio-proj audio.d_in={ap_d_in_meta}"
+                    )));
+                }
+            }
+            drop(wh_gguf);
+            let c_wp = to_cstring(
+                wp.to_str()
+                    .ok_or_else(|| ZealError::InvalidArgument("non-UTF-8 whisper path".into()))?,
+            )?;
+            if let Some(rt) = self.bonsai.as_mut() {
+                let direct_bz_wh = rt.gpu_lib.as_ref().and_then(|g| g.bz_whisper_load_encoder);
+                let wh_lib_opt = if let Some(existing) = &rt.whisper_lib {
+                    Some(Arc::clone(existing))
+                } else {
+                    let base_dir = rt
+                        .gpu_lib
+                        .as_ref()
+                        .and_then(|g| g.path().parent())
+                        .unwrap_or_else(|| Path::new("/opt/awzeal/out-bonsai"));
+                    [
+                        base_dir.join("libawzeal_whisper.so"),
+                        PathBuf::from("/opt/awzeal/out-bonsai/libawzeal_whisper.so"),
+                        PathBuf::from("build/libawzeal_whisper.so"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .map(|wh_path| {
+                        let canon = std::fs::canonicalize(&wh_path).unwrap_or(wh_path);
+                        let lib = unsafe { libloading::Library::new(&canon) }.map_err(|e| {
+                            ZealError::Library(format!("dlopen({}) failed: {e}", canon.display()))
+                        })?;
+                        let arc = Arc::new(lib);
+                        rt.whisper_lib = Some(Arc::clone(&arc));
+                        Ok::<_, ZealError>(arc)
+                    })
+                    .transpose()?
+                };
+                if let Some(wh_lib) = wh_lib_opt {
+                    let f_wh: libloading::Symbol<
+                        unsafe extern "C" fn(*const std::ffi::c_char, c_int) -> c_int,
+                    > = unsafe { wh_lib.get(b"awzeal_whisper_load_encoder\0") }
+                        .map_err(|_| ZealError::MissingSymbol("awzeal_whisper_load_encoder"))?;
+                    let rc = unsafe { f_wh(c_wp.as_ptr(), 1) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_whisper_load_encoder",
+                            rc: rc as i64,
+                        });
+                    }
+                    if let Ok(f_dims) = unsafe {
+                        wh_lib.get::<unsafe extern "C" fn(
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                            *mut c_int,
+                        ) -> c_int>(b"awzeal_whisper_dims\0")
+                    } {
+                        let (mut nm, mut dm, mut ne, mut nd, mut nh, mut nv, mut nac, mut ntc) =
+                            (0, 0, 0, 0, 0, 0, 0, 0);
+                        if unsafe {
+                            f_dims(
+                                &mut nm, &mut dm, &mut ne, &mut nd, &mut nh, &mut nv, &mut nac,
+                                &mut ntc,
+                            )
+                        } == 0
+                        {
+                            if nm != ap_n_mels_meta {
+                                return Err(ZealError::InvalidArgument(format!(
+                                    "whisper n_mels={nm} mismatches audio-proj audio.n_mels={ap_n_mels_meta}"
+                                )));
+                            }
+                            if ap_d_in_meta > 0 && dm != ap_d_in_meta {
+                                return Err(ZealError::InvalidArgument(format!(
+                                    "whisper d_model={dm} mismatches audio-proj audio.d_in={ap_d_in_meta}"
+                                )));
+                            }
+                        }
+                    }
+                } else if let Some(f_bz_wh) = direct_bz_wh {
+                    let rc = unsafe { f_bz_wh(c_wp.as_ptr()) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "bz_whisper_load_encoder",
+                            rc: rc as i64,
+                        });
+                    }
+                } else {
+                    return Err(ZealError::Library(
+                        "could not locate libawzeal_whisper.so or bz_whisper_load_encoder".into(),
+                    ));
+                }
+            } else {
+                let f_wh = self
+                    .awz_lib()?
+                    .q4_whisper_load_encoder
+                    .ok_or(ZealError::MissingSymbol("q4_whisper_load_encoder"))?;
+                let rc = unsafe { f_wh(self.handle, c_wp.as_ptr(), 1) };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "q4_whisper_load_encoder",
+                        rc: rc as i64,
+                    });
+                }
+            }
+        }
+
+        let (dims, vram_bytes) = if let Some(rt) = &self.bonsai {
+            let glib = rt.gpu_lib.as_ref().ok_or_else(|| {
+                ZealError::Library("audioproj requires CUDA or Vulkan backend".into())
+            })?;
+            let f_load = glib
+                .bz_audioproj_load
+                .ok_or(ZealError::MissingSymbol("bz_audioproj_load"))?;
+            let rc = unsafe { f_load(c_ap.as_ptr()) };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "bz_audioproj_load",
+                    rc: rc as i64,
+                });
+            }
+            let mut dims = AudioProjDims::default();
+            if let Some(f_dims) = glib.bz_audioproj_dims {
+                let (mut nm, mut ds, mut di, mut dh, mut dout) = (0, 0, 0, 0, 0);
+                if unsafe { f_dims(&mut nm, &mut ds, &mut di, &mut dh, &mut dout) } == 0 {
+                    dims = AudioProjDims {
+                        n_mels: nm,
+                        downsample: ds,
+                        d_in: di,
+                        d_hidden: dh,
+                        d_out: dout,
+                    };
+                }
+            }
+            let vram = glib
+                .bz_audioproj_vram_bytes
+                .map(|f| unsafe { f() })
+                .unwrap_or(0);
+            (dims, vram)
+        } else {
+            let lib = self.awz_lib()?.clone();
+            let f_load = lib
+                .q4_audioproj_load
+                .ok_or(ZealError::MissingSymbol("q4_audioproj_load"))?;
+            let rc = unsafe { f_load(self.handle, c_ap.as_ptr()) };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "q4_audioproj_load",
+                    rc: rc as i64,
+                });
+            }
+            let mut dims = AudioProjDims::default();
+            if let Some(f_dims) = lib.q4_audioproj_dims {
+                let (mut nm, mut ds, mut di, mut dh, mut dout) = (0, 0, 0, 0, 0);
+                if unsafe { f_dims(self.handle, &mut nm, &mut ds, &mut di, &mut dh, &mut dout) }
+                    == 0
+                {
+                    dims = AudioProjDims {
+                        n_mels: nm,
+                        downsample: ds,
+                        d_in: di,
+                        d_hidden: dh,
+                        d_out: dout,
+                    };
+                }
+            }
+            let vram = lib
+                .q4_audioproj_vram_bytes
+                .map(|f| unsafe { f(self.handle) })
+                .unwrap_or(0);
+            (dims, vram)
+        };
+
+        if dims.d_out as usize != self.n_embd {
+            return Err(ZealError::InvalidArgument(format!(
+                "loaded audio projector d_out={} mismatches LLM n_embd={}",
+                dims.d_out, self.n_embd
+            )));
+        }
+
+        let info = AudioProjInfo {
+            path: ap_path.to_path_buf(),
+            whisper_path: whisper_path.map(Path::to_path_buf),
+            vram_bytes,
+            dims,
+        };
+        self.audio_proj_info = Some(info.clone());
+        Ok(info)
+    }
+
+    pub fn audio_ready(&self) -> bool {
+        if let Some(rt) = &self.bonsai {
+            return rt
+                .gpu_lib
+                .as_ref()
+                .and_then(|g| g.bz_audioproj_ready)
+                .map(|f| unsafe { f() != 0 })
+                .unwrap_or(false)
+                && self.audio_proj_info.is_some();
+        }
+        self.lib
+            .as_ref()
+            .and_then(|l| l.q4_audioproj_ready)
+            .map(|f| unsafe { f(self.handle) != 0 })
+            .unwrap_or(false)
+    }
+
+    /// Encode a Whisper log-mel spectrogram (`[n_mels, n_frames]` row-major f32) into LLM input embeddings.
+    pub fn encode_mel(
+        &self,
+        mel_f32: &[f32],
+        n_mels: i32,
+        n_frames: i32,
+    ) -> Result<(Vec<f32>, i32)> {
+        let info = self.audio_proj_info.as_ref().ok_or_else(|| {
+            ZealError::InvalidArgument("audio_unavailable: no audioproj loaded".into())
+        })?;
+        if n_mels != info.dims.n_mels {
+            return Err(ZealError::InvalidArgument(format!(
+                "mel n_mels={n_mels} != expected {}",
+                info.dims.n_mels
+            )));
+        }
+        if n_frames <= 0 || n_frames > 30_000 {
+            return Err(ZealError::InvalidArgument(format!(
+                "mel n_frames={n_frames} out of range (1..=30000)"
+            )));
+        }
+        let need = (n_mels as usize) * (n_frames as usize);
+        if mel_f32.len() < need {
+            return Err(ZealError::InvalidArgument(format!(
+                "mel_f32 len {} < expected {need}",
+                mel_f32.len()
+            )));
+        }
+        let ds = info.dims.downsample.max(1) as usize;
+        let enc_frames = (n_frames as usize + 1) / 2;
+        let max_toks = (enc_frames + ds - 1) / ds + 16;
+        let d_out = info.dims.d_out as usize;
+        let mut out_embd = vec![0.0f32; max_toks * d_out];
+        let mut out_n_toks: c_int = 0;
+
+        let rc = if let Some(rt) = &self.bonsai {
+            let f_enc = rt
+                .gpu_lib
+                .as_ref()
+                .and_then(|g| g.bz_audioproj_encode_mel)
+                .ok_or(ZealError::MissingSymbol("bz_audioproj_encode_mel"))?;
+            unsafe {
+                f_enc(
+                    mel_f32.as_ptr(),
+                    n_mels as c_int,
+                    n_frames as c_int,
+                    out_embd.as_mut_ptr(),
+                    &mut out_n_toks,
+                )
+            }
+        } else {
+            let f_enc = self
+                .awz_lib()?
+                .q4_audioproj_encode_mel
+                .ok_or(ZealError::MissingSymbol("q4_audioproj_encode_mel"))?;
+            unsafe {
+                f_enc(
+                    self.handle,
+                    mel_f32.as_ptr(),
+                    n_mels as c_int,
+                    n_frames as c_int,
+                    out_embd.as_mut_ptr(),
+                    &mut out_n_toks,
+                )
+            }
+        };
+        if rc != 0 || out_n_toks <= 0 {
+            return Err(ZealError::FfiCallFailed {
+                func: "q4_audioproj_encode_mel",
+                rc: rc as i64,
+            });
+        }
+        out_embd.truncate((out_n_toks as usize) * d_out);
+        Ok((out_embd, out_n_toks))
+    }
+
+    // ------------------------------------------------------------------ Per-Request / Pre-Hadamard LoRA
 
     pub fn lora_supported(&self) -> bool {
-        self.lib.q4_lora_register.is_some()
-            && self.lib.q4_lora_set_tensor.is_some()
-            && self.lib.q4_lora_set_slot_scale.is_some()
-            && self.lib.q4_lora_clear_slot.is_some()
+        if let Some(rt) = &self.bonsai {
+            if rt.has_cuda_resident {
+                return rt.gpu_lib.as_ref().is_some_and(|g| {
+                    g.awzeal_cuda_lora_register.is_some()
+                        && g.awzeal_cuda_lora_set_tensor.is_some()
+                        && g.awzeal_cuda_lora_set_scale.is_some()
+                });
+            }
+            return rt.bonsai.bz_lora_register.is_some()
+                && rt.bonsai.bz_lora_set_tensor.is_some()
+                && rt.bonsai.bz_lora_set_scale.is_some();
+        }
+        self.lib.as_ref().is_some_and(|l| {
+            l.q4_lora_register.is_some()
+                && l.q4_lora_set_tensor.is_some()
+                && l.q4_lora_set_slot_scale.is_some()
+                && l.q4_lora_clear_slot.is_some()
+        })
     }
 
     pub fn lora_adapters(&self) -> &[crate::lora::LoraAdapterInfo] {
         &self.lora_adapters
     }
 
-    /// Load a GGUF v2/v3 LoRA adapter onto GPU via `q4_lora_register` + `q4_lora_set_tensor`.
+    /// Load a GGUF v2/v3 LoRA adapter onto GPU/CPU via `q4_lora_*` or `bz_lora_*` + `awzeal_cuda_lora_*`.
+    /// On Bonsai/Mistral-3, startup adapters are immediately activated at `scale = 1.0`.
     pub fn load_lora_adapter(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Result<crate::lora::LoraAdapterInfo> {
-        let f_reg = self
-            .lib
-            .q4_lora_register
-            .ok_or(ZealError::MissingSymbol("q4_lora_register"))?;
-        let f_set = self
-            .lib
-            .q4_lora_set_tensor
-            .ok_or(ZealError::MissingSymbol("q4_lora_set_tensor"))?;
         let aid = self.lora_adapters.len();
-        if aid >= crate::lora::Q4_LORA_MAX_ADAPTERS {
+        let max_adapters = if self.is_bonsai {
+            8usize // BZ_LORA_MAX_ADAPTERS
+        } else {
+            crate::lora::Q4_LORA_MAX_ADAPTERS
+        };
+        if aid >= max_adapters {
             return Err(ZealError::InvalidArgument(format!(
-                "maximum LoRA adapters ({}) exceeded",
-                crate::lora::Q4_LORA_MAX_ADAPTERS
+                "maximum LoRA adapters ({max_adapters}) exceeded"
             )));
         }
         let adapter = crate::lora::load_lora_gguf(path.as_ref())?;
+
+        if let Some(rt) = &mut self.bonsai {
+            let mut uploaded = 0usize;
+            if rt.has_cuda_resident {
+                let glib = rt
+                    .gpu_lib
+                    .as_ref()
+                    .ok_or(ZealError::MissingSymbol("awzeal_cuda_lora_register"))?;
+                let f_reg = glib
+                    .awzeal_cuda_lora_register
+                    .ok_or(ZealError::MissingSymbol("awzeal_cuda_lora_register"))?;
+                let f_set = glib
+                    .awzeal_cuda_lora_set_tensor
+                    .ok_or(ZealError::MissingSymbol("awzeal_cuda_lora_set_tensor"))?;
+                let rc = unsafe {
+                    f_reg(
+                        aid as c_int,
+                        adapter.alpha as c_float,
+                        adapter.rank as c_int,
+                    )
+                };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "awzeal_cuda_lora_register",
+                        rc: rc as i64,
+                    });
+                }
+                for pair in &adapter.pairs {
+                    let rc = unsafe {
+                        f_set(
+                            aid as c_int,
+                            pair.layer as c_int,
+                            pair.target_id as c_int,
+                            pair.lora_a.as_ptr(),
+                            pair.lora_b.as_ptr(),
+                            pair.in_dim as c_int,
+                            pair.out_dim as c_int,
+                            pair.rank as c_int,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_cuda_lora_set_tensor",
+                            rc: rc as i64,
+                        });
+                    }
+                    uploaded += 1;
+                }
+                if let Some(f_scale) = glib.awzeal_cuda_lora_set_scale {
+                    let rc = unsafe { f_scale(aid as c_int, 1.0 as c_float) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_cuda_lora_set_scale",
+                            rc: rc as i64,
+                        });
+                    }
+                }
+            }
+            if let (Some(f_reg), Some(f_set)) =
+                (rt.bonsai.bz_lora_register, rt.bonsai.bz_lora_set_tensor)
+            {
+                let rc = unsafe {
+                    f_reg(
+                        aid as c_int,
+                        adapter.alpha as c_float,
+                        adapter.rank as c_int,
+                    )
+                };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "bz_lora_register",
+                        rc: rc as i64,
+                    });
+                }
+                let mut cpu_cnt = 0usize;
+                for pair in &adapter.pairs {
+                    let rc = unsafe {
+                        f_set(
+                            aid as c_int,
+                            pair.layer as c_int,
+                            pair.target_id as c_int,
+                            pair.lora_a.as_ptr(),
+                            pair.lora_b.as_ptr(),
+                            pair.in_dim as c_int,
+                            pair.out_dim as c_int,
+                            pair.rank as c_int,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "bz_lora_set_tensor",
+                            rc: rc as i64,
+                        });
+                    }
+                    cpu_cnt += 1;
+                }
+                if let Some(f_scale) = rt.bonsai.bz_lora_set_scale {
+                    let rc = unsafe { f_scale(aid as c_int, 1.0 as c_float) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "bz_lora_set_scale",
+                            rc: rc as i64,
+                        });
+                    }
+                }
+                if uploaded == 0 {
+                    uploaded = cpu_cnt;
+                }
+            }
+            let info = crate::lora::LoraAdapterInfo {
+                id: aid,
+                path: adapter.path.clone(),
+                architecture: adapter.architecture.clone(),
+                alpha: adapter.alpha,
+                rank: adapter.rank,
+                n_tensors: uploaded,
+            };
+            rt.active_lora_scales.push(1.0);
+            rt._loaded_loras.push(adapter);
+            self.lora_adapters.push(info.clone());
+            return Ok(info);
+        }
+
+        let lib = self.awz_lib()?.clone();
+        let f_reg = lib
+            .q4_lora_register
+            .ok_or(ZealError::MissingSymbol("q4_lora_register"))?;
+        let f_set = lib
+            .q4_lora_set_tensor
+            .ok_or(ZealError::MissingSymbol("q4_lora_set_tensor"))?;
         let basename = adapter
             .path
             .file_name()
@@ -1922,8 +3510,62 @@ impl Qwen4Engine {
         Ok(info)
     }
 
+    /// Apply active LoRA scales for a slot without needlessly invalidating CUDA decode graphs
+    /// on Bonsai/Mistral-3 when an adapter's scale is unchanged.
+    pub fn lora_apply_slot(&mut self, slot: i32, scales: &[(usize, f32)]) -> Result<()> {
+        if let Some(rt) = &mut self.bonsai {
+            let n = rt.active_lora_scales.len();
+            for aid in 0..n {
+                let target = scales
+                    .iter()
+                    .find(|&&(id, _)| id == aid)
+                    .map(|&(_, s)| s)
+                    .unwrap_or(0.0);
+                if (target - rt.active_lora_scales[aid]).abs() <= 1e-8 {
+                    continue;
+                }
+                if rt.has_cuda_resident {
+                    if let Some(f_scale) = rt
+                        .gpu_lib
+                        .as_ref()
+                        .and_then(|g| g.awzeal_cuda_lora_set_scale)
+                    {
+                        let rc = unsafe { f_scale(aid as c_int, target as c_float) };
+                        if rc != 0 {
+                            return Err(ZealError::FfiCallFailed {
+                                func: "awzeal_cuda_lora_set_scale",
+                                rc: rc as i64,
+                            });
+                        }
+                    }
+                }
+                if let Some(f_scale) = rt.bonsai.bz_lora_set_scale {
+                    let rc = unsafe { f_scale(aid as c_int, target as c_float) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "bz_lora_set_scale",
+                            rc: rc as i64,
+                        });
+                    }
+                }
+                rt.active_lora_scales[aid] = target;
+            }
+            return Ok(());
+        }
+        self.lora_clear_slot(slot)?;
+        for &(aid, scale) in scales {
+            if scale.abs() > 1e-8 {
+                self.lora_set_slot_scale(slot, aid as i32, scale)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn lora_clear_slot(&mut self, slot: i32) -> Result<()> {
-        let Some(f_clear) = self.lib.q4_lora_clear_slot else {
+        if self.bonsai.is_some() {
+            return self.lora_apply_slot(slot, &[]);
+        }
+        let Some(f_clear) = self.lib.as_ref().and_then(|l| l.q4_lora_clear_slot) else {
             return Ok(());
         };
         let rc = unsafe { f_clear(self.handle, slot as c_int) };
@@ -1937,7 +3579,43 @@ impl Qwen4Engine {
     }
 
     pub fn lora_set_slot_scale(&mut self, slot: i32, adapter_id: i32, scale: f32) -> Result<()> {
-        let Some(f_scale) = self.lib.q4_lora_set_slot_scale else {
+        if let Some(rt) = &mut self.bonsai {
+            let mut applied = false;
+            if rt.has_cuda_resident {
+                if let Some(f_scale) = rt
+                    .gpu_lib
+                    .as_ref()
+                    .and_then(|g| g.awzeal_cuda_lora_set_scale)
+                {
+                    let rc = unsafe { f_scale(adapter_id as c_int, scale as c_float) };
+                    if rc != 0 {
+                        return Err(ZealError::FfiCallFailed {
+                            func: "awzeal_cuda_lora_set_scale",
+                            rc: rc as i64,
+                        });
+                    }
+                    applied = true;
+                }
+            }
+            if let Some(f_scale) = rt.bonsai.bz_lora_set_scale {
+                let rc = unsafe { f_scale(adapter_id as c_int, scale as c_float) };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "bz_lora_set_scale",
+                        rc: rc as i64,
+                    });
+                }
+                applied = true;
+            }
+            if !applied {
+                return Err(ZealError::MissingSymbol("bz_lora_set_scale"));
+            }
+            if let Some(slot_s) = rt.active_lora_scales.get_mut(adapter_id as usize) {
+                *slot_s = scale;
+            }
+            return Ok(());
+        }
+        let Some(f_scale) = self.lib.as_ref().and_then(|l| l.q4_lora_set_slot_scale) else {
             return Err(ZealError::MissingSymbol("q4_lora_set_slot_scale"));
         };
         let rc = unsafe { f_scale(self.handle, slot as c_int, adapter_id as c_int, scale as c_float) };
@@ -1953,13 +3631,22 @@ impl Qwen4Engine {
     // ------------------------------------------------------------------ Dynamic MoE Top-K / Eq. 4 Routing
 
     pub fn moe_routing_supported(&self) -> bool {
-        self.lib.q4_set_moe_routing.is_some()
+        !self.is_bonsai
+            && self
+                .lib
+                .as_ref()
+                .is_some_and(|l| l.q4_set_moe_routing.is_some())
     }
 
     /// Set active per-call MoE routing `(top_k, eq4_rescale)` on the live CUDA engine.
     /// `top_k` must be in `1..=min(Q4_TOPK_MAX, n_experts)`.
     pub fn set_moe_routing(&mut self, top_k: i32, eq4_rescale: bool) -> Result<()> {
-        let Some(f_set) = self.lib.q4_set_moe_routing else {
+        if self.is_bonsai {
+            return Err(ZealError::InvalidArgument(
+                "dynamic MoE top-k routing is not supported on Bonsai / Mistral-3 models".into(),
+            ));
+        }
+        let Some(f_set) = self.lib.as_ref().and_then(|l| l.q4_set_moe_routing) else {
             return Err(ZealError::MissingSymbol("q4_set_moe_routing"));
         };
         if top_k < 1 || top_k > Q4_TOPK_MAX || top_k > self.n_experts {
@@ -1980,11 +3667,13 @@ impl Qwen4Engine {
 
     /// Query the currently active MoE routing `(top_k, eq4_rescale)` on the live engine.
     pub fn moe_routing(&self) -> (i32, bool) {
-        if let Some(f_get) = self.lib.q4_get_moe_routing {
-            let mut tk: c_int = Q4_TOPK_DEFAULT;
-            let mut eq4: c_int = 0;
-            if unsafe { f_get(self.handle, &mut tk, &mut eq4) } == 0 {
-                return (tk, eq4 != 0);
+        if !self.is_bonsai {
+            if let Some(f_get) = self.lib.as_ref().and_then(|l| l.q4_get_moe_routing) {
+                let mut tk: c_int = Q4_TOPK_DEFAULT;
+                let mut eq4: c_int = 0;
+                if unsafe { f_get(self.handle, &mut tk, &mut eq4) } == 0 {
+                    return (tk, eq4 != 0);
+                }
             }
         }
         self.default_moe_routing()
@@ -1992,11 +3681,17 @@ impl Qwen4Engine {
 
     /// Query the env-initialized default MoE routing `(top_k, eq4_rescale)` on the live engine.
     pub fn default_moe_routing(&self) -> (i32, bool) {
-        if let Some(f_def) = self.lib.q4_get_default_moe_routing {
-            let mut tk: c_int = Q4_TOPK_DEFAULT;
-            let mut eq4: c_int = 0;
-            if unsafe { f_def(self.handle, &mut tk, &mut eq4) } == 0 {
-                return (tk, eq4 != 0);
+        if !self.is_bonsai {
+            if let Some(f_def) = self
+                .lib
+                .as_ref()
+                .and_then(|l| l.q4_get_default_moe_routing)
+            {
+                let mut tk: c_int = Q4_TOPK_DEFAULT;
+                let mut eq4: c_int = 0;
+                if unsafe { f_def(self.handle, &mut tk, &mut eq4) } == 0 {
+                    return (tk, eq4 != 0);
+                }
             }
         }
         let tk = std::env::var("AWZEAL_MOE_TOPK")
@@ -2015,7 +3710,10 @@ impl Qwen4Engine {
     }
 
     pub fn reset_moe_routing(&mut self) -> Result<()> {
-        let Some(f_rst) = self.lib.q4_reset_moe_routing else {
+        if self.is_bonsai {
+            return Ok(());
+        }
+        let Some(f_rst) = self.lib.as_ref().and_then(|l| l.q4_reset_moe_routing) else {
             return Ok(());
         };
         let rc = unsafe { f_rst(self.handle) };
@@ -2029,8 +3727,12 @@ impl Qwen4Engine {
     }
 
     pub fn routing_graph_slots_used(&self) -> i32 {
+        if self.is_bonsai {
+            return 0;
+        }
         self.lib
-            .q4_routing_graph_slots_used
+            .as_ref()
+            .and_then(|l| l.q4_routing_graph_slots_used)
             .map(|f| unsafe { f(self.handle) })
             .unwrap_or(0)
     }
@@ -2038,21 +3740,42 @@ impl Qwen4Engine {
 
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        if let Some(rt) = &self.bonsai {
+            if let Some(glib) = &rt.gpu_lib {
+                if let Some(f) = glib.awzeal_cuda_lora_clear {
+                    unsafe { f() };
+                }
+                if let Some(f) = glib.bz_audioproj_free {
+                    unsafe { f() };
+                }
+                if let Some(f) = glib.bz_mmproj_free {
+                    unsafe { f() };
+                }
+            }
+            if let Some(f) = rt.bonsai.bz_lora_clear_all {
+                unsafe { f() };
+            }
+        }
         if !self.handle.is_null() {
-            if let Some(f) = self.lib.q4_spec_free {
-                unsafe { f(self.handle) };
-            }
-            if let Some(f) = self.lib.q4_df2_free {
-                unsafe { f(self.handle) };
-            }
-            if let Some(f) = self.lib.q4_mtp_free {
-                unsafe { f(self.handle) };
-            }
-            if let Some(f) = self.lib.q4_mmproj_free {
-                unsafe { f(self.handle) };
-            }
-            if let Some(f) = self.lib.q4_destroy_v2 {
-                unsafe { f(self.handle) };
+            if let Some(lib) = self.lib.as_ref() {
+                if let Some(f) = lib.q4_spec_free {
+                    unsafe { f(self.handle) };
+                }
+                if let Some(f) = lib.q4_df2_free {
+                    unsafe { f(self.handle) };
+                }
+                if let Some(f) = lib.q4_mtp_free {
+                    unsafe { f(self.handle) };
+                }
+                if let Some(f) = lib.q4_mmproj_free {
+                    unsafe { f(self.handle) };
+                }
+                if let Some(f) = lib.q4_audioproj_free {
+                    unsafe { f(self.handle) };
+                }
+                if let Some(f) = lib.q4_destroy_v2 {
+                    unsafe { f(self.handle) };
+                }
             }
             self.handle = std::ptr::null_mut();
         }
