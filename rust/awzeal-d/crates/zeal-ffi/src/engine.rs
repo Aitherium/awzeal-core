@@ -238,7 +238,7 @@ struct BonsaiRuntime {
     last_logits_ptr: std::cell::Cell<*const c_float>,
     slot_rope_delta: [std::cell::Cell<i32>; 33],
     active_lora_scales: Vec<f32>,
-    _loaded_loras: Vec<crate::lora::LoraAdapterGguf>,
+    _loaded_loras: Vec<Option<crate::lora::LoraAdapterGguf>>,
     whisper_lib: Option<Arc<libloading::Library>>,
 }
 
@@ -3302,24 +3302,66 @@ impl Qwen4Engine {
         &self.lora_adapters
     }
 
-    /// Load a GGUF v2/v3 LoRA adapter onto GPU/CPU via `q4_lora_*` or `bz_lora_*` + `awzeal_cuda_lora_*`.
+    /// Maximum hardware LoRA adapter slots supported by the loaded shared library.
+    pub fn lora_max_adapters(&self) -> usize {
+        if let Some(rt) = &self.bonsai {
+            let gpu_max = if rt.has_cuda_resident {
+                rt.gpu_lib
+                    .as_ref()
+                    .and_then(|g| g.awzeal_cuda_lora_max_adapters)
+                    .map(|f| unsafe { f() }.max(0) as usize)
+            } else {
+                None
+            };
+            let cpu_max = rt
+                .bonsai
+                .bz_lora_max_adapters
+                .map(|f| unsafe { f() }.max(0) as usize);
+            return match (gpu_max, cpu_max) {
+                (Some(g), Some(c)) => g.min(c),
+                (Some(g), None) => g,
+                (None, Some(c)) => c,
+                (None, None) => crate::lora::BZ_LORA_DEFAULT_MAX_ADAPTERS,
+            };
+        }
+        if let Some(lib) = &self.lib {
+            if let Some(f) = lib.q4_lora_max_adapters {
+                let v = unsafe { f() };
+                if v > 0 {
+                    return v as usize;
+                }
+            }
+            return crate::lora::Q4_LORA_LEGACY_MAX_ADAPTERS;
+        }
+        0
+    }
+
+    /// Load a GGUF v2/v3 LoRA adapter onto GPU/CPU at boot time into the next free slot.
     /// On Bonsai/Mistral-3, startup adapters are immediately activated at `scale = 1.0`.
     pub fn load_lora_adapter(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Result<crate::lora::LoraAdapterInfo> {
         let aid = self.lora_adapters.len();
-        let max_adapters = if self.is_bonsai {
-            8usize // BZ_LORA_MAX_ADAPTERS
-        } else {
-            crate::lora::Q4_LORA_MAX_ADAPTERS
-        };
+        let adapter = crate::lora::load_lora_gguf(path.as_ref())?;
+        let initial_scale = if self.is_bonsai { 1.0 } else { 0.0 };
+        self.load_lora_adapter_into_slot(aid, adapter, initial_scale)
+    }
+
+    /// Load an already-parsed `LoraAdapterGguf` directly into a specific hardware slot `aid`.
+    /// Existing tensors in `aid` (if any) are freed cleanly before uploading.
+    pub fn load_lora_adapter_into_slot(
+        &mut self,
+        aid: usize,
+        adapter: crate::lora::LoraAdapterGguf,
+        initial_scale: f32,
+    ) -> Result<crate::lora::LoraAdapterInfo> {
+        let max_adapters = self.lora_max_adapters();
         if aid >= max_adapters {
             return Err(ZealError::InvalidArgument(format!(
-                "maximum LoRA adapters ({max_adapters}) exceeded"
+                "maximum LoRA adapters ({max_adapters}) exceeded (slot={aid})"
             )));
         }
-        let adapter = crate::lora::load_lora_gguf(path.as_ref())?;
 
         if let Some(rt) = &mut self.bonsai {
             let mut uploaded = 0usize;
@@ -3369,7 +3411,7 @@ impl Qwen4Engine {
                     uploaded += 1;
                 }
                 if let Some(f_scale) = glib.awzeal_cuda_lora_set_scale {
-                    let rc = unsafe { f_scale(aid as c_int, 1.0 as c_float) };
+                    let rc = unsafe { f_scale(aid as c_int, initial_scale as c_float) };
                     if rc != 0 {
                         return Err(ZealError::FfiCallFailed {
                             func: "awzeal_cuda_lora_set_scale",
@@ -3417,7 +3459,7 @@ impl Qwen4Engine {
                     cpu_cnt += 1;
                 }
                 if let Some(f_scale) = rt.bonsai.bz_lora_set_scale {
-                    let rc = unsafe { f_scale(aid as c_int, 1.0 as c_float) };
+                    let rc = unsafe { f_scale(aid as c_int, initial_scale as c_float) };
                     if rc != 0 {
                         return Err(ZealError::FfiCallFailed {
                             func: "bz_lora_set_scale",
@@ -3437,9 +3479,19 @@ impl Qwen4Engine {
                 rank: adapter.rank,
                 n_tensors: uploaded,
             };
-            rt.active_lora_scales.push(1.0);
-            rt._loaded_loras.push(adapter);
-            self.lora_adapters.push(info.clone());
+            if rt.active_lora_scales.len() <= aid {
+                rt.active_lora_scales.resize(aid + 1, 0.0);
+            }
+            if rt._loaded_loras.len() <= aid {
+                rt._loaded_loras.resize_with(aid + 1, || None);
+            }
+            rt.active_lora_scales[aid] = initial_scale;
+            rt._loaded_loras[aid] = Some(adapter);
+            if let Some(existing) = self.lora_adapters.iter_mut().find(|a| a.id == aid) {
+                *existing = info.clone();
+            } else {
+                self.lora_adapters.push(info.clone());
+            }
             return Ok(info);
         }
 
@@ -3506,8 +3558,99 @@ impl Qwen4Engine {
             rank: adapter.rank,
             n_tensors: uploaded,
         };
-        self.lora_adapters.push(info.clone());
+        if let Some(existing) = self.lora_adapters.iter_mut().find(|a| a.id == aid) {
+            *existing = info.clone();
+        } else {
+            self.lora_adapters.push(info.clone());
+        }
         Ok(info)
+    }
+
+    /// Unload a LoRA adapter from hardware slot `aid`, freeing all GPU VRAM and CPU backing memory.
+    /// Uses native `*_lora_unregister` when exported by the `.so`, falling back cleanly on legacy
+    /// `.so` binaries by zeroing slot scales and re-registering an empty dummy (which runs `cudaFree`).
+    pub fn unload_lora_adapter_slot(&mut self, aid: usize) -> Result<()> {
+        let max_adapters = self.lora_max_adapters();
+        if aid >= max_adapters {
+            return Err(ZealError::InvalidArgument(format!(
+                "LoRA hardware slot {aid} out of bounds (max={max_adapters})"
+            )));
+        }
+        if let Some(rt) = &mut self.bonsai {
+            if rt.has_cuda_resident {
+                if let Some(glib) = rt.gpu_lib.as_ref() {
+                    if let Some(f_unreg) = glib.awzeal_cuda_lora_unregister {
+                        let rc = unsafe { f_unreg(aid as c_int) };
+                        if rc != 0 {
+                            return Err(ZealError::FfiCallFailed {
+                                func: "awzeal_cuda_lora_unregister",
+                                rc: rc as i64,
+                            });
+                        }
+                    } else {
+                        if let Some(f_scale) = glib.awzeal_cuda_lora_set_scale {
+                            let _ = unsafe { f_scale(aid as c_int, 0.0 as c_float) };
+                        }
+                        if let Some(f_reg) = glib.awzeal_cuda_lora_register {
+                            let _ = unsafe { f_reg(aid as c_int, 1.0 as c_float, 1) };
+                        }
+                    }
+                }
+            }
+            if let Some(f_unreg) = rt.bonsai.bz_lora_unregister {
+                let rc = unsafe { f_unreg(aid as c_int) };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "bz_lora_unregister",
+                        rc: rc as i64,
+                    });
+                }
+            } else {
+                if let Some(f_scale) = rt.bonsai.bz_lora_set_scale {
+                    let _ = unsafe { f_scale(aid as c_int, 0.0 as c_float) };
+                }
+                if let Some(f_reg) = rt.bonsai.bz_lora_register {
+                    let _ = unsafe { f_reg(aid as c_int, 1.0 as c_float, 1) };
+                }
+            }
+            if let Some(s) = rt.active_lora_scales.get_mut(aid) {
+                *s = 0.0;
+            }
+            if let Some(slot_opt) = rt._loaded_loras.get_mut(aid) {
+                *slot_opt = None;
+            }
+            self.lora_adapters.retain(|a| a.id != aid);
+            return Ok(());
+        }
+
+        let lib = self.awz_lib()?.clone();
+        if let Some(f_unreg) = lib.q4_lora_unregister {
+            let rc = unsafe { f_unreg(self.handle, aid as c_int) };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "q4_lora_unregister",
+                    rc: rc as i64,
+                });
+            }
+        } else {
+            if let Some(f_scale) = lib.q4_lora_set_slot_scale {
+                for s in 0..self.n_slots {
+                    let _ = unsafe { f_scale(self.handle, s as c_int, aid as c_int, 0.0) };
+                }
+            }
+            if let Some(f_reg) = lib.q4_lora_register {
+                let c_name = CString::new("__unloaded__").unwrap();
+                let rc = unsafe { f_reg(self.handle, aid as c_int, c_name.as_ptr(), 1.0, 1) };
+                if rc != 0 {
+                    return Err(ZealError::FfiCallFailed {
+                        func: "q4_lora_register",
+                        rc: rc as i64,
+                    });
+                }
+            }
+        }
+        self.lora_adapters.retain(|a| a.id != aid);
+        Ok(())
     }
 
     /// Apply active LoRA scales for a slot without needlessly invalidating CUDA decode graphs
@@ -3516,6 +3659,10 @@ impl Qwen4Engine {
         if let Some(rt) = &mut self.bonsai {
             let n = rt.active_lora_scales.len();
             for aid in 0..n {
+                if !rt._loaded_loras.get(aid).is_some_and(Option::is_some) {
+                    rt.active_lora_scales[aid] = 0.0;
+                    continue;
+                }
                 let target = scales
                     .iter()
                     .find(|&&(id, _)| id == aid)

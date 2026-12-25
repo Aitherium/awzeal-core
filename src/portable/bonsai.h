@@ -123,6 +123,8 @@ int  bz_lora_set_tensor(int adapter_id, int layer, int target,
                         const float *a, const float *b,
                         int in_dim, int out_dim, int rank);
 int  bz_lora_set_scale(int adapter_id, float scale);
+int  bz_lora_unregister(int adapter_id);
+int  bz_lora_max_adapters(void);
 void bz_lora_clear_all(void);
 
 typedef int (*bz_gpu_matmul_subset_fn)(void *ctx, const void *w_data, uint32_t w_type,

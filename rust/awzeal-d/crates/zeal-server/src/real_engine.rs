@@ -341,14 +341,22 @@ impl RealQwen4Backend {
             lora_adapters: engine
                 .lora_adapters()
                 .iter()
-                .map(|a| crate::backend::LoraAdapterEntry {
-                    id: a.id,
-                    path: a.path.to_string_lossy().to_string(),
-                    architecture: a.architecture.clone(),
-                    alpha: a.alpha,
-                    rank: a.rank as usize,
-                    n_tensors: a.n_tensors,
-                    scale: 1.0,
+                .map(|a| {
+                    let name = crate::lora_manager::default_adapter_name(&a.path);
+                    let sha256 = zeal_ffi::lora::compute_file_sha256(&a.path).ok();
+                    crate::backend::LoraAdapterEntry {
+                        id: a.id,
+                        path: a.path.to_string_lossy().to_string(),
+                        name,
+                        tenant_id: None,
+                        dynamic: false,
+                        architecture: a.architecture.clone(),
+                        alpha: a.alpha,
+                        rank: a.rank as usize,
+                        n_tensors: a.n_tensors,
+                        scale: if engine.is_bonsai() { 1.0 } else { 0.0 },
+                        sha256,
+                    }
                 })
                 .collect(),
             exp_type: engine.exp_type() as i32,
@@ -656,6 +664,30 @@ impl InferenceBackend for RealQwen4Backend {
         if let Err(e) = self.engine.lora_apply_slot(slot as i32, scales) {
             tracing::warn!(slot, error = %e, "lora_apply_slot failed");
         }
+    }
+
+    fn lora_max_adapters(&self) -> usize {
+        self.engine.lora_max_adapters()
+    }
+
+    fn lora_is_global_scale(&self) -> bool {
+        self.engine.is_bonsai()
+    }
+
+    fn load_lora_hw_slot(
+        &mut self,
+        hw_slot: usize,
+        adapter: zeal_ffi::lora::LoraAdapterGguf,
+    ) -> Result<zeal_ffi::lora::LoraAdapterInfo, String> {
+        self.engine
+            .load_lora_adapter_into_slot(hw_slot, adapter, 0.0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn unload_lora_hw_slot(&mut self, hw_slot: usize) -> Result<(), String> {
+        self.engine
+            .unload_lora_adapter_slot(hw_slot)
+            .map_err(|e| e.to_string())
     }
 
     fn set_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {

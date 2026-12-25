@@ -23,6 +23,11 @@ use crate::loop_steer::{
     LoopSteerConfig, LoopSteerGlobalStats, LoopSteerState, LoopSteerSummary, LoopSteerTokens,
     append_harvest_record,
 };
+use crate::lora_manager::{
+    LoraHotloadConfig, LoraLoadRequest, LoraLoadResponse, LoraRegistry, LoraSlotRecord,
+    LoraUnloadResponse, contains_control_chars, default_adapter_name, validate_lora_path,
+    verify_awseal_dir,
+};
 use crate::prefix_kv::{
     PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key, resolve_anchor_token_ids_from_env,
 };
@@ -30,16 +35,18 @@ use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::audio::AudioPrefillData;
 use crate::speculative::{DCutController, ReqDrafter, RustNgramDrafter, SpecStats};
 use crate::vision::VisionPrefillData;
+use http::StatusCode;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use zeal_ffi::IncrementalUtf8Decoder;
 
@@ -258,8 +265,27 @@ impl Ord for PendingItem {
     }
 }
 
+enum LoraAdminCmd {
+    Load {
+        adapter: zeal_ffi::lora::LoraAdapterGguf,
+        canonical_path: PathBuf,
+        sha256: String,
+        name: String,
+        tenant_id: Option<String>,
+        scale: f32,
+        awseal_verified: bool,
+        started_at: Instant,
+        reply: oneshot::Sender<Result<LoraLoadResponse, (StatusCode, String)>>,
+    },
+    Unload {
+        id: usize,
+        reply: oneshot::Sender<Result<LoraUnloadResponse, (StatusCode, String)>>,
+    },
+}
+
 struct Inbox {
     pending: BinaryHeap<PendingItem>,
+    admin_cmds: VecDeque<LoraAdminCmd>,
     seq_counter: u64,
     stop: bool,
 }
@@ -284,7 +310,8 @@ pub struct ContinuousBatchScheduler {
 
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
     snapshot: Arc<RwLock<SchedulerSnapshot>>,
-    lora_default_scales: RwLock<HashMap<usize, f32>>,
+    lora_registry: Arc<RwLock<LoraRegistry>>,
+    lora_hotload_cfg: Arc<RwLock<LoraHotloadConfig>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -367,16 +394,24 @@ impl ContinuousBatchScheduler {
         let inbox = Arc::new((
             Mutex::new(Inbox {
                 pending: BinaryHeap::new(),
+                admin_cmds: VecDeque::new(),
                 seq_counter: 0,
                 stop: false,
             }),
             Condvar::new(),
         ));
         let snapshot = Arc::new(RwLock::new(initial_snap));
+        let lora_registry = Arc::new(RwLock::new(LoraRegistry::new(
+            &info.lora_adapters,
+            backend.lora_max_adapters(),
+        )));
+        let lora_hotload_cfg = Arc::new(RwLock::new(LoraHotloadConfig::from_env()));
 
         // Prepare dedicated OS thread state
         let inbox_t = Arc::clone(&inbox);
         let snap_t = Arc::clone(&snapshot);
+        let lora_reg_t = Arc::clone(&lora_registry);
+        let lora_cfg_t = Arc::clone(&lora_hotload_cfg);
         let tok_t = Arc::clone(&tokenizer);
         let flux_t = Arc::clone(&flux);
         let perf_t = Arc::clone(&perf);
@@ -450,6 +485,8 @@ impl ContinuousBatchScheduler {
                     model_id: model_id_t,
                     inbox: inbox_t,
                     snapshot: snap_t,
+                    lora_registry: lora_reg_t,
+                    lora_hotload_cfg: lora_cfg_t,
                     general_slots,
                     prefill_chunk,
                     prefill_chunk_busy,
@@ -491,11 +528,6 @@ impl ContinuousBatchScheduler {
             })
             .expect("failed to spawn dedicated GPU scheduler OS thread");
 
-        let mut lora_defaults = HashMap::new();
-        for ad in &info.lora_adapters {
-            lora_defaults.insert(ad.id, ad.scale);
-        }
-
         Arc::new(Self {
             model_id: cfg.model_id,
             extra_aliases: cfg.extra_aliases,
@@ -514,47 +546,36 @@ impl ContinuousBatchScheduler {
             prefill_aging_tps,
             inbox,
             snapshot,
-            lora_default_scales: RwLock::new(lora_defaults),
+            lora_registry,
+            lora_hotload_cfg,
             worker: Mutex::new(Some(handle)),
         })
     }
 
+    pub fn lora_hotload_config(&self) -> LoraHotloadConfig {
+        self.lora_hotload_cfg.read().clone()
+    }
+
+    pub fn set_lora_hotload_config(&self, cfg: LoraHotloadConfig) {
+        *self.lora_hotload_cfg.write() = cfg;
+    }
+
     pub fn list_lora_adapters(&self) -> Vec<crate::backend::LoraAdapterEntry> {
-        let defaults = self.lora_default_scales.read();
-        self.engine_info
-            .lora_adapters
-            .iter()
-            .map(|ad| {
-                let mut row = ad.clone();
-                row.scale = *defaults.get(&ad.id).unwrap_or(&0.0);
-                row
-            })
-            .collect()
+        self.lora_registry.read().list_entries()
     }
 
     pub fn set_default_lora_scales(
         &self,
         items: &[(usize, f32)],
     ) -> Result<Vec<crate::backend::LoraAdapterEntry>, String> {
-        let mut defaults = self.lora_default_scales.write();
-        for &(aid, scale) in items {
-            if !defaults.contains_key(&aid) {
-                return Err(format!("Unknown LoRA adapter id {aid}"));
-            }
-            if !scale.is_finite() {
-                return Err(format!("Invalid non-finite LoRA scale for id {aid}"));
-            }
-            defaults.insert(aid, scale);
-        }
-        drop(defaults);
-        Ok(self.list_lora_adapters())
+        self.lora_registry.write().set_default_scales(items)
     }
 
     pub fn resolve_request_lora(
         &self,
         req_lora: Option<&Value>,
     ) -> Result<Vec<(usize, f32)>, String> {
-        let defaults = self.lora_default_scales.read();
+        let mut reg = self.lora_registry.write();
         if let Some(arr) = req_lora.and_then(Value::as_array) {
             let mut resolved: Vec<(usize, f32)> = Vec::new();
             for item in arr {
@@ -565,7 +586,7 @@ impl ContinuousBatchScheduler {
                     continue;
                 };
                 let aid = aid_u64 as usize;
-                if !defaults.contains_key(&aid) {
+                if reg.get(aid).is_none() {
                     return Err(format!("Unknown LoRA adapter id {aid}"));
                 }
                 let scale = obj
@@ -576,6 +597,7 @@ impl ContinuousBatchScheduler {
                     return Err(format!("Invalid non-finite LoRA scale for id {aid}"));
                 }
                 if scale.abs() > 1e-8 {
+                    reg.touch(aid);
                     if let Some(pos) = resolved.iter().position(|(id, _)| *id == aid) {
                         resolved[pos].1 = scale;
                     } else {
@@ -585,13 +607,220 @@ impl ContinuousBatchScheduler {
             }
             return Ok(resolved);
         }
-        let mut out: Vec<(usize, f32)> = defaults
-            .iter()
-            .filter(|(_, s)| s.abs() > 1e-8)
-            .map(|(&id, &s)| (id, s))
-            .collect();
-        out.sort_by_key(|(id, _)| *id);
-        Ok(out)
+        let defaults = reg.active_default_scales();
+        for &(aid, _) in &defaults {
+            reg.touch(aid);
+        }
+        Ok(defaults)
+    }
+
+    /// Dynamically load a GGUF v2/v3 LoRA adapter into the running engine without restart.
+    pub async fn hotload_lora(
+        &self,
+        req: LoraLoadRequest,
+    ) -> Result<LoraLoadResponse, (StatusCode, String)> {
+        if !self.engine_info.lora_supported {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "LoRA adapters are not supported by this backend".to_string(),
+            ));
+        }
+
+        let scale = req.scale.unwrap_or(1.0);
+        if !scale.is_finite() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid non-finite LoRA scale".to_string(),
+            ));
+        }
+        if let Some(ref n) = req.name {
+            if contains_control_chars(n) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "name contains forbidden control characters".to_string(),
+                ));
+            }
+        }
+        if let Some(ref t) = req.tenant_id {
+            if contains_control_chars(t) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "tenant_id contains forbidden control characters".to_string(),
+                ));
+            }
+        }
+
+        let cfg = self.lora_hotload_config();
+        let started_at = Instant::now();
+        let raw_path = req.path.clone();
+        let need_awseal = req.verify_awseal.unwrap_or(false) || cfg.require_awseal;
+        let req_pubkey = req
+            .awseal_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let expected_pubkey = match (&cfg.awseal_pubkey, &req_pubkey) {
+            (Some(pinned), Some(supplied)) if !pinned.eq_ignore_ascii_case(supplied) => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "requested awseal_pubkey does not match server-pinned AWZEAL_LORA_AWSEAL_PUBKEY"
+                        .to_string(),
+                ));
+            }
+            (Some(pinned), _) => Some(pinned.clone()),
+            (None, Some(supplied)) => Some(supplied.clone()),
+            (None, None) => None,
+        };
+        let allowed_roots = cfg.allowed_roots.clone();
+        let awseal_bin = cfg.awseal_bin.clone();
+
+        // Step 1: Validate path safety, optional awseal signature, and compute SHA-256 OFF the GPU thread.
+        let (canon_path, sha256) = tokio::task::spawn_blocking(move || {
+            let canon = validate_lora_path(&raw_path, &allowed_roots)?;
+            if need_awseal {
+                verify_awseal_dir(&canon, &awseal_bin, expected_pubkey.as_deref())?;
+            }
+            let digest = zeal_ffi::lora::compute_file_sha256(&canon).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to hash LoRA GGUF '{}': {e}", canon.display()),
+                )
+            })?;
+            Ok::<(PathBuf, String), (StatusCode, String)>((canon, digest))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("LoRA validation task panicked: {e}"),
+            )
+        })??;
+
+        let tenant_id = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Step 2: Fast-path idempotency check (canonical path / SHA-256 within same tenant scope).
+        {
+            let mut reg = self.lora_registry.write();
+            if let Some(existing) = reg
+                .find_idempotent(&canon_path, &sha256, tenant_id.as_deref())
+                .cloned()
+            {
+                reg.touch(existing.id);
+                let api_entry = existing.to_api_entry();
+                let load_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                return Ok(LoraLoadResponse {
+                    ok: true,
+                    id: existing.id,
+                    name: existing.name,
+                    tenant_id: existing.tenant_id,
+                    path: existing.path,
+                    architecture: existing.architecture,
+                    rank: existing.rank,
+                    alpha: existing.alpha,
+                    n_tensors: existing.n_tensors,
+                    scale: api_entry.scale,
+                    dynamic: existing.dynamic,
+                    sha256: existing.sha256.unwrap_or(sha256),
+                    already_loaded: true,
+                    awseal_verified: need_awseal || existing.awseal_verified,
+                    load_ms,
+                    evicted_id: None,
+                });
+            }
+        }
+
+        // Step 3: Parse & decode GGUF LoRA tensors OFF the GPU thread so active inference never stalls.
+        let canon_for_parse = canon_path.clone();
+        let adapter = tokio::task::spawn_blocking(move || {
+            zeal_ffi::lora::load_lora_gguf(&canon_for_parse).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid LoRA GGUF '{}': {e}", canon_for_parse.display()),
+                )
+            })
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("LoRA GGUF decode task panicked: {e}"),
+            )
+        })??;
+
+        let name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_adapter_name(&canon_path));
+
+        // Step 4: Dispatch GPU/CPU upload + LRU management cleanly onto the dedicated scheduler thread.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let (lock, cv) = &*self.inbox;
+            let mut inbox = lock.lock();
+            if inbox.stop {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "scheduler is shutting down".to_string(),
+                ));
+            }
+            inbox.admin_cmds.push_back(LoraAdminCmd::Load {
+                adapter,
+                canonical_path: canon_path,
+                sha256,
+                name,
+                tenant_id,
+                scale,
+                awseal_verified: need_awseal,
+                started_at,
+                reply: reply_tx,
+            });
+            cv.notify_one();
+        }
+
+        reply_rx.await.map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scheduler terminated before completing LoRA load".to_string(),
+            )
+        })?
+    }
+
+    /// Dynamically unload a runtime-mounted LoRA adapter and free its VRAM slot.
+    pub async fn unload_lora(
+        &self,
+        id: usize,
+    ) -> Result<LoraUnloadResponse, (StatusCode, String)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let (lock, cv) = &*self.inbox;
+            let mut inbox = lock.lock();
+            if inbox.stop {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "scheduler is shutting down".to_string(),
+                ));
+            }
+            inbox.admin_cmds.push_back(LoraAdminCmd::Unload {
+                id,
+                reply: reply_tx,
+            });
+            cv.notify_one();
+        }
+        reply_rx.await.map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scheduler terminated before completing LoRA unload".to_string(),
+            )
+        })?
     }
 
     pub fn submit(&self, params: SubmitParams) -> RequestHandle {
@@ -774,6 +1003,8 @@ struct SchedRunner<B: InferenceBackend> {
     model_id: String,
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
     snapshot: Arc<RwLock<SchedulerSnapshot>>,
+    lora_registry: Arc<RwLock<LoraRegistry>>,
+    lora_hotload_cfg: Arc<RwLock<LoraHotloadConfig>>,
 
     general_slots: usize,
     prefill_chunk: usize,
@@ -815,6 +1046,311 @@ struct SchedRunner<B: InferenceBackend> {
 }
 
 impl<B: InferenceBackend> SchedRunner<B> {
+    fn apply_req_lora(&mut self, slot: usize, external_scales: &[(usize, f32)]) {
+        let hw_scales = self.lora_registry.read().map_to_hw_scales(external_scales);
+        self.backend.apply_slot_lora(slot, &hw_scales);
+    }
+
+    fn collect_in_use_lora_ids(&self) -> HashSet<usize> {
+        let mut used = HashSet::new();
+        for r in &self.prefilling {
+            for &(aid, sc) in &r.lora_scales {
+                if sc.abs() > 1e-8 {
+                    used.insert(aid);
+                }
+            }
+        }
+        for r in &self.decoding {
+            for &(aid, sc) in &r.lora_scales {
+                if sc.abs() > 1e-8 {
+                    used.insert(aid);
+                }
+            }
+        }
+        let (lock, _) = &*self.inbox;
+        let inbox = lock.lock();
+        for item in inbox.pending.iter() {
+            if !item.0.is_cancelled() {
+                for &(aid, sc) in &item.0.lora_scales {
+                    if sc.abs() > 1e-8 {
+                        used.insert(aid);
+                    }
+                }
+            }
+        }
+        used
+    }
+
+    fn process_admin_cmds(&mut self) {
+        let cmds: Vec<LoraAdminCmd> = {
+            let (lock, _) = &*self.inbox;
+            let mut inbox = lock.lock();
+            if inbox.admin_cmds.is_empty() {
+                return;
+            }
+            inbox.admin_cmds.drain(..).collect()
+        };
+
+        for cmd in cmds {
+            match cmd {
+                LoraAdminCmd::Load {
+                    adapter,
+                    canonical_path,
+                    sha256,
+                    name,
+                    tenant_id,
+                    scale,
+                    awseal_verified,
+                    started_at,
+                    reply,
+                } => {
+                    let res = self.exec_load_lora(
+                        adapter,
+                        canonical_path,
+                        sha256,
+                        name,
+                        tenant_id,
+                        scale,
+                        awseal_verified,
+                        started_at,
+                    );
+                    let _ = reply.send(res);
+                }
+                LoraAdminCmd::Unload { id, reply } => {
+                    let res = self.exec_unload_lora(id);
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_load_lora(
+        &mut self,
+        adapter: zeal_ffi::lora::LoraAdapterGguf,
+        canonical_path: PathBuf,
+        sha256: String,
+        name: String,
+        tenant_id: Option<String>,
+        scale: f32,
+        awseal_verified: bool,
+        started_at: Instant,
+    ) -> Result<LoraLoadResponse, (StatusCode, String)> {
+        // Re-check idempotency on GPU thread (prevents duplicate loads under concurrent HTTP races).
+        {
+            let mut reg = self.lora_registry.write();
+            if let Some(existing) = reg
+                .find_idempotent(&canonical_path, &sha256, tenant_id.as_deref())
+                .cloned()
+            {
+                reg.touch(existing.id);
+                let api_entry = existing.to_api_entry();
+                let load_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                return Ok(LoraLoadResponse {
+                    ok: true,
+                    id: existing.id,
+                    name: existing.name,
+                    tenant_id: existing.tenant_id,
+                    path: existing.path,
+                    architecture: existing.architecture,
+                    rank: existing.rank,
+                    alpha: existing.alpha,
+                    n_tensors: existing.n_tensors,
+                    scale: api_entry.scale,
+                    dynamic: existing.dynamic,
+                    sha256: existing.sha256.unwrap_or(sha256),
+                    already_loaded: true,
+                    awseal_verified: awseal_verified || existing.awseal_verified,
+                    load_ms,
+                    evicted_id: None,
+                });
+            }
+        }
+
+        let max_dynamic = self.lora_hotload_cfg.read().max_dynamic_loras.max(1);
+        let (effective_cap, needs_evict) = {
+            let reg = self.lora_registry.read();
+            let eff = reg.effective_dynamic_cap(max_dynamic);
+            let need = reg.dynamic_count() >= eff || reg.allocate_free_hw_slot().is_none();
+            (eff, need)
+        };
+        if effective_cap == 0 {
+            return Err((
+                StatusCode::CONFLICT,
+                "no dynamic LoRA slots available (all engine adapter slots are pinned at boot)"
+                    .to_string(),
+            ));
+        }
+
+        let mut evicted_id: Option<usize> = None;
+        if needs_evict {
+            let in_use = self.collect_in_use_lora_ids();
+            let victim = self
+                .lora_registry
+                .read()
+                .pick_lru_eviction_victim(&in_use)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "all dynamic LoRA slots are currently in use by active requests; cannot evict"
+                            .to_string(),
+                    )
+                })?;
+
+            self.backend
+                .unload_lora_hw_slot(victim.hw_slot)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to evict LoRA slot {} (hw={}): {e}", victim.id, victim.hw_slot),
+                    )
+                })?;
+            self.lora_registry.write().remove(victim.id);
+            evicted_id = Some(victim.id);
+            self.flux.emit(
+                "lora_evicted",
+                &[
+                    ("id", json!(victim.id)),
+                    ("hw_slot", json!(victim.hw_slot)),
+                    ("name", json!(victim.name)),
+                    ("tenant_id", json!(victim.tenant_id)),
+                ],
+            );
+        }
+
+        let hw_slot = self
+            .lora_registry
+            .read()
+            .allocate_free_hw_slot()
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "no free hardware LoRA slot available".to_string(),
+                )
+            })?;
+
+        let info = self
+            .backend
+            .load_lora_hw_slot(hw_slot, adapter)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to upload LoRA tensors into hw_slot {hw_slot}: {e}"),
+                )
+            })?;
+
+        let canon_str = canonical_path.to_string_lossy().to_string();
+        let inserted = {
+            let mut reg = self.lora_registry.write();
+            let new_id = reg.next_external_id();
+            reg.insert(LoraSlotRecord {
+                id: new_id,
+                hw_slot,
+                path: canon_str.clone(),
+                canonical_path: Some(canonical_path),
+                sha256: Some(sha256.clone()),
+                name: name.clone(),
+                tenant_id: tenant_id.clone(),
+                dynamic: true,
+                architecture: info.architecture.clone(),
+                alpha: info.alpha,
+                rank: info.rank.max(0) as usize,
+                n_tensors: info.n_tensors,
+                configured_scale: scale,
+                active_default_scale: 0.0,
+                last_used_seq: 0,
+                awseal_verified,
+            })
+        };
+
+        let load_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        self.flux.emit(
+            "lora_loaded",
+            &[
+                ("id", json!(inserted.id)),
+                ("hw_slot", json!(inserted.hw_slot)),
+                ("name", json!(inserted.name)),
+                ("tenant_id", json!(inserted.tenant_id)),
+                ("rank", json!(inserted.rank)),
+                ("n_tensors", json!(inserted.n_tensors)),
+                ("load_ms", json!(load_ms)),
+                ("evicted_id", json!(evicted_id)),
+            ],
+        );
+
+        Ok(LoraLoadResponse {
+            ok: true,
+            id: inserted.id,
+            name: inserted.name,
+            tenant_id: inserted.tenant_id,
+            path: inserted.path,
+            architecture: inserted.architecture,
+            rank: inserted.rank,
+            alpha: inserted.alpha,
+            n_tensors: inserted.n_tensors,
+            scale: inserted.configured_scale,
+            dynamic: true,
+            sha256,
+            already_loaded: false,
+            awseal_verified,
+            load_ms,
+            evicted_id,
+        })
+    }
+
+    fn exec_unload_lora(
+        &mut self,
+        id: usize,
+    ) -> Result<LoraUnloadResponse, (StatusCode, String)> {
+        let rec = {
+            let reg = self.lora_registry.read();
+            reg.get(id).cloned()
+        };
+        let Some(rec) = rec else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("unknown LoRA adapter id {id}"),
+            ));
+        };
+        if !rec.dynamic {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("cannot unload boot-time pinned LoRA adapter {id}"),
+            ));
+        }
+        let in_use = self.collect_in_use_lora_ids();
+        if in_use.contains(&id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("LoRA adapter {id} is currently in use by active requests"),
+            ));
+        }
+
+        self.backend
+            .unload_lora_hw_slot(rec.hw_slot)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to unload LoRA adapter {id} (hw={}): {e}", rec.hw_slot),
+                )
+            })?;
+        self.lora_registry.write().remove(id);
+        self.flux.emit(
+            "lora_unloaded",
+            &[
+                ("id", json!(id)),
+                ("hw_slot", json!(rec.hw_slot)),
+                ("name", json!(rec.name)),
+                ("tenant_id", json!(rec.tenant_id)),
+            ],
+        );
+        Ok(LoraUnloadResponse {
+            ok: true,
+            id,
+            unloaded: true,
+        })
+    }
+
     fn apply_moe_routing(&mut self, routing: MoeRoutingConfig) -> Result<(), String> {
         if routing != self.active_moe_routing {
             self.backend.set_moe_routing(routing)?;
@@ -1212,11 +1748,28 @@ impl<B: InferenceBackend> SchedRunner<B> {
             };
 
             let mut req = inbox.pending.pop().unwrap().0;
+            // Fail-closed TOCTOU guard: verify every requested LoRA adapter is still mounted.
+            let missing_lora = {
+                let reg = self.lora_registry.read();
+                req.lora_scales
+                    .iter()
+                    .find(|&&(aid, sc)| sc.abs() > 1e-8 && reg.get(aid).is_none())
+                    .map(|&(aid, _)| aid)
+            };
+            if let Some(missing_id) = missing_lora {
+                self.free_slots.push(slot);
+                self.free_slots.sort_unstable();
+                req.send_event(StreamEvent::Error(format!(
+                    "requested LoRA adapter {missing_id} was unloaded before execution"
+                )));
+                self.finish_req(req, Some("error"));
+                continue;
+            }
             let wait_ms = (req.t_submit.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             req.slot = Some(slot);
             req.t_prefill_start = Some(Instant::now());
             self.backend.slot_reset(slot);
-            self.backend.apply_slot_lora(slot, &req.lora_scales);
+            self.apply_req_lora(slot, &req.lora_scales);
             self.slot_is_interactive[slot] = interactive;
             self.slot_acquired_at[slot] = Some(Instant::now());
             self.stats.requests_admitted += 1;
@@ -1270,7 +1823,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 self.slot_info[slot].pos = p_hit;
                 // Re-apply slot LoRA scales in case q4_pkv_restore called q4_slot_reset.
                 if !req.lora_scales.is_empty() {
-                    self.backend.apply_slot_lora(slot, &req.lora_scales);
+                    self.apply_req_lora(slot, &req.lora_scales);
                 }
             }
             if let Some((lead_seq, pb)) = add_leader_snap {
@@ -1388,7 +1941,8 @@ impl<B: InferenceBackend> SchedRunner<B> {
                         if restored > 0 {
                             self.slot_info[slot].pos = restored;
                             if !r.lora_scales.is_empty() {
-                                self.backend.apply_slot_lora(slot, &r.lora_scales);
+                                let scales = r.lora_scales.clone();
+                                self.apply_req_lora(slot, &scales);
                             }
                         } else {
                             self.pkv.stats.follower_fallbacks += 1;
@@ -1442,6 +1996,10 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let take = self.pkv.clamp(&req.pkv, req.prefill_pos, chunk.min(rem));
         let sub_ids = &req.prompt_ids[req.prefill_pos..req.prefill_pos + take];
         let is_last = req.prefill_pos + take == req.prompt_ids.len();
+
+        if self.backend.lora_is_global_scale() {
+            self.apply_req_lora(slot, &req.lora_scales);
+        }
 
         let t0 = Instant::now();
         let res = if let Err(err) = self.apply_moe_routing(req.moe_routing) {
@@ -1705,6 +2263,9 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let mut out_emit = [0i32; 16];
 
         let t0 = Instant::now();
+        if self.backend.lora_is_global_scale() {
+            self.apply_req_lora(slot, &req.lora_scales);
+        }
         if let Err(err) = self.apply_moe_routing(req.moe_routing) {
             tracing::warn!(error = %err, "apply_moe_routing failed before spec_step");
             return (false, draft_dt, false);
@@ -1870,6 +2431,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
         let mut c_out = [0i32; MAX_BATCH];
 
         loop {
+            self.process_admin_cmds();
             self.admit_pending();
             self.prune_cancelled();
 
@@ -1881,7 +2443,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 if inbox.stop {
                     break;
                 }
-                if inbox.pending.is_empty() {
+                if inbox.pending.is_empty() && inbox.admin_cmds.is_empty() {
                     cv.wait_for(&mut inbox, Duration::from_millis(25));
                 }
                 if inbox.stop {
@@ -1970,23 +2532,31 @@ impl<B: InferenceBackend> SchedRunner<B> {
                     let batch_all: Vec<Box<GenRequest>> =
                         self.decoding.drain(..batch_len).collect();
 
-                    // Group active decoding requests by homogeneous MoE routing profile so mixed
-                    // k=8 (fast) and k=16+Eq.4 (high-effort) concurrent batches each execute on
-                    // their exact requested routing configuration and hit their own cached CUDA graphs.
-                    let mut routing_groups: Vec<(MoeRoutingConfig, Vec<Box<GenRequest>>)> =
+                    // Group active decoding requests by homogeneous MoE routing profile (and by
+                    // active LoRA signature on global-scale backends such as Bonsai/Qwen3.5) so
+                    // mixed concurrent batches always run with exact routing and LoRA scales.
+                    let global_lora = self.backend.lora_is_global_scale();
+                    let mut routing_groups: Vec<(MoeRoutingConfig, u64, Vec<Box<GenRequest>>)> =
                         Vec::new();
                     for r in batch_all {
-                        if let Some((_, grp)) =
-                            routing_groups.iter_mut().find(|(cfg, _)| *cfg == r.moe_routing)
+                        let lk = if global_lora { r.lora_key } else { 0 };
+                        if let Some((_, _, grp)) = routing_groups
+                            .iter_mut()
+                            .find(|(cfg, k, _)| *cfg == r.moe_routing && *k == lk)
                         {
                             grp.push(r);
                         } else {
-                            routing_groups.push((r.moe_routing, vec![r]));
+                            routing_groups.push((r.moe_routing, lk, vec![r]));
                         }
                     }
 
                     let mut still_alive = Vec::with_capacity(batch_len);
-                    for (group_routing, mut batch) in routing_groups {
+                    for (group_routing, _group_lk, mut batch) in routing_groups {
+                        if global_lora {
+                            let sl = batch[0].slot.unwrap_or(0);
+                            let scales = batch[0].lora_scales.clone();
+                            self.apply_req_lora(sl, &scales);
+                        }
                         let g_len = batch.len();
                         let mut eff_sampling: Vec<Option<SamplingParams>> =
                             Vec::with_capacity(g_len);

@@ -4601,6 +4601,43 @@ int q4_lora_slot_has_active(void *handle, int slot) {
     return 0;
 }
 
+int q4_lora_max_adapters(void) {
+    return Q4_LORA_MAX_ADAPTERS;
+}
+
+int q4_lora_unregister(void *handle, int adapter_id) {
+    Q4Engine *e = (Q4Engine *)handle;
+    if (!e || adapter_id < 0 || adapter_id >= Q4_LORA_MAX_ADAPTERS) return -1;
+    Q4LoraState *ls = q4_lora_of(e);
+    if (!ls) return 0;
+    cudaStreamSynchronize(e->stream);
+    q4_invalidate_lora_graphs(e);
+    for (int s = 0; s < e->n_slots && s < Q4_LORA_MAX_SLOTS; s++) {
+        q4_lora_set_slot_scale_internal(e, s, adapter_id, 0.0f);
+    }
+    Q4LoraAdapter *ad = &ls->adapters[adapter_id];
+    for (int il = 0; il < Q4_N_LAYERS; il++) {
+        for (int t = 0; t < Q4_LORA_N_TARGETS; t++) {
+            if (ad->mat[il][t].d_a) { cudaFree(ad->mat[il][t].d_a); ad->mat[il][t].d_a = NULL; }
+            if (ad->mat[il][t].d_b) { cudaFree(ad->mat[il][t].d_b); ad->mat[il][t].d_b = NULL; }
+        }
+    }
+    memset(ad, 0, sizeof(*ad));
+    int has_gu = 0;
+    for (int a = 0; a < Q4_LORA_MAX_ADAPTERS && !has_gu; a++) {
+        if (!ls->adapters[a].registered) continue;
+        for (int il = 0; il < Q4_N_LAYERS; il++) {
+            if (ls->adapters[a].mat[il][Q4_LORA_SHEXP_GATE].d_a ||
+                ls->adapters[a].mat[il][Q4_LORA_SHEXP_UP].d_a) {
+                has_gu = 1;
+                break;
+            }
+        }
+    }
+    ls->has_shexp_gu = has_gu;
+    return 0;
+}
+
 int q4_get_logits_topk(
     void *handle, int row, int k,
     int32_t *out_ids, float *out_logprobs,

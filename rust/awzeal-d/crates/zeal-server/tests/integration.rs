@@ -585,11 +585,15 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
         vec![zeal_server::backend::LoraAdapterEntry {
             id: 0,
             path: "/models/test-lora.gguf".to_string(),
+            name: "test-lora".to_string(),
+            tenant_id: None,
+            dynamic: false,
             architecture: "qwen4exp".to_string(),
             alpha: 16.0,
             rank: 8,
             n_tensors: 12,
             scale: 0.0,
+            sha256: None,
         }],
     );
     let tok = Arc::new(MockTokenizer::default());
@@ -693,20 +697,28 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
             zeal_server::backend::LoraAdapterEntry {
                 id: 0,
                 path: "/models/lora-a.gguf".to_string(),
+                name: "lora-a".to_string(),
+                tenant_id: None,
+                dynamic: false,
                 architecture: "qwen4exp".to_string(),
                 alpha: 32.0,
                 rank: 16,
                 n_tensors: 220,
                 scale: 0.0,
+                sha256: None,
             },
             zeal_server::backend::LoraAdapterEntry {
                 id: 1,
                 path: "/models/lora-b.gguf".to_string(),
+                name: "lora-b".to_string(),
+                tenant_id: None,
+                dynamic: false,
                 architecture: "qwen4exp".to_string(),
                 alpha: 32.0,
                 rank: 16,
                 n_tensors: 220,
                 scale: 0.0,
+                sha256: None,
             },
         ],
     );
@@ -1913,4 +1925,703 @@ async fn audio_fail_closed_and_mock_multimodal_pipeline() {
 
     srv.shutdown().await;
     sched.shutdown();
+}
+
+async fn http_delete_raw(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Bytes) {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let uri = format!("http://{addr}{path}");
+    let mut builder = Request::builder().method(Method::DELETE).uri(uri);
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Full::new(Bytes::new())).unwrap();
+    let resp = client.request(req).await.expect("DELETE failed");
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
+}
+
+fn write_valid_lora_gguf(path: &std::path::Path, arch: &str, alpha: f32, seed: f32) {
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let a_vals: Vec<f32> = vec![
+        0.5 * seed, -0.25 * seed, 0.75 * seed, 0.125 * seed,
+        -0.5 * seed, 0.5 * seed, 0.25 * seed, -0.75 * seed,
+    ];
+    let b_vals: Vec<f32> = vec![
+        1.0 * seed, -0.5 * seed,
+        0.5 * seed, 1.0 * seed,
+        -0.75 * seed, 0.25 * seed,
+        0.25 * seed, 0.75 * seed,
+    ];
+    let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tensors: [(&str, [u64; 2], u32, &[u8]); 2] = [
+        ("blk.0.attn_q.weight.lora_a", [4, 2], 0, &a_bytes),
+        ("blk.0.attn_q.weight.lora_b", [2, 4], 0, &b_bytes),
+    ];
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+
+    push_str(&mut buf, "general.type");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "adapter");
+    push_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, arch);
+    push_str(&mut buf, "adapter.lora.alpha");
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&alpha.to_le_bytes());
+
+    let mut rel_off = 0u64;
+    let mut data = Vec::new();
+    for (name, dims, dtype, raw) in tensors {
+        push_str(&mut buf, name);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&dims[0].to_le_bytes());
+        buf.extend_from_slice(&dims[1].to_le_bytes());
+        buf.extend_from_slice(&dtype.to_le_bytes());
+        buf.extend_from_slice(&rel_off.to_le_bytes());
+        data.extend_from_slice(raw);
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        rel_off = data.len() as u64;
+    }
+    while !buf.len().is_multiple_of(32) {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&data);
+    std::fs::write(path, buf).unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_lora_hotload_idempotency_lru_eviction_unload_and_logit_delta() {
+    let tmp = std::env::temp_dir().join(format!(
+        "zeal_hotload_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let lora_a = tmp.join("tenant-a-v1.lora.gguf");
+    let lora_a_dup = tmp.join("tenant-a-copy.lora.gguf");
+    let lora_b = tmp.join("tenant-b-v1.lora.gguf");
+    let lora_c = tmp.join("tenant-c-v1.lora.gguf");
+    write_valid_lora_gguf(&lora_a, "qwen35", 32.0, 1.0);
+    std::fs::copy(&lora_a, &lora_a_dup).unwrap();
+    write_valid_lora_gguf(&lora_b, "qwen35", 16.0, 2.0);
+    write_valid_lora_gguf(&lora_c, "qwen4exp", 64.0, -1.5);
+
+    // Boot with 1 pinned adapter (id=0) + max_dynamic_loras = 2
+    let backend = MockBackend::new(4, 16384, 512, KvQuant::Tq2, 1, 1, true).with_lora_adapters(
+        vec![zeal_server::backend::LoraAdapterEntry {
+            id: 0,
+            path: "/models/boot-pinned.gguf".to_string(),
+            name: "boot-pinned".to_string(),
+            tenant_id: None,
+            dynamic: false,
+            architecture: "qwen4exp".to_string(),
+            alpha: 32.0,
+            rank: 16,
+            n_tensors: 220,
+            scale: 0.0,
+            sha256: Some("boot-pinned-sha".to_string()),
+        }],
+    );
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec![],
+        prefill_chunk: 128,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+        loop_steer: LoopSteerConfig::default(),
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    sched.set_lora_hotload_config(zeal_server::lora_manager::LoraHotloadConfig {
+        max_dynamic_loras: 2,
+        allowed_roots: vec![tmp.clone()],
+        ..Default::default()
+    });
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+        worldmodel: None,
+        stillness: None,
+    });
+    let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
+    let addr = srv.local_addr;
+
+    // 1. Load adapter A -> id=1
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({
+            "path": lora_a.to_str().unwrap(),
+            "name": "tenant-a-skill",
+            "tenant_id": "tnt_alpha",
+            "scale": 1.0
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    let res_a: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(res_a["ok"], true);
+    assert_eq!(res_a["id"], 1);
+    assert_eq!(res_a["name"], "tenant-a-skill");
+    assert_eq!(res_a["tenant_id"], "tnt_alpha");
+    assert_eq!(res_a["rank"], 2);
+    assert_eq!(res_a["alpha"], 32.0);
+    assert_eq!(res_a["n_tensors"], 1);
+    assert_eq!(res_a["scale"], 1.0);
+    assert_eq!(res_a["dynamic"], true);
+    assert_eq!(res_a["already_loaded"], false);
+    assert!(res_a.get("evicted_id").is_none());
+
+    // 2. Idempotency: loading same canonical path OR different path with identical SHA-256 returns same id=1
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_a.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dup1: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(dup1["id"], 1);
+    assert_eq!(dup1["already_loaded"], true);
+
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_a_dup.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dup2: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(dup2["id"], 1);
+    assert_eq!(dup2["already_loaded"], true);
+
+    // 3. GET /lora-adapters immediately shows pinned id=0 AND dynamic id=1 with dynamic/tenant_id/name
+    let (st, list) = http_get_json(addr, "/lora-adapters").await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 0);
+    assert_eq!(arr[0]["dynamic"], false);
+    assert_eq!(arr[1]["id"], 1);
+    assert_eq!(arr[1]["dynamic"], true);
+    assert_eq!(arr[1]["tenant_id"], "tnt_alpha");
+    assert_eq!(arr[1]["name"], "tenant-a-skill");
+
+    // 4. Non-zero logit/token delta when scale=1.0 vs scale=0.0 AND zero bleed when "lora" omitted!
+    let (st_base, raw_base) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Evaluate tenant adapter delta"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "lora": []
+        }),
+    )
+    .await;
+    assert_eq!(st_base, StatusCode::OK);
+    let base_text = serde_json::from_slice::<Value>(&raw_base).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_omit, raw_omit) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Evaluate tenant adapter delta"}],
+            "max_tokens": 64,
+            "temperature": 0.0
+        }),
+    )
+    .await;
+    assert_eq!(st_omit, StatusCode::OK);
+    let omit_text = serde_json::from_slice::<Value>(&raw_omit).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        base_text, omit_text,
+        "dynamic tenant LoRA must NEVER bleed into requests omitting 'lora'"
+    );
+
+    let (st_s0, raw_s0) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Evaluate tenant adapter delta"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "lora": [{"id": 1, "scale": 0.0}]
+        }),
+    )
+    .await;
+    assert_eq!(st_s0, StatusCode::OK);
+    let s0_text = serde_json::from_slice::<Value>(&raw_s0).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(s0_text, base_text, "scale=0.0 must match base output");
+
+    let (st_s1, raw_s1) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Evaluate tenant adapter delta"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "lora": [{"id": 1, "scale": 1.0}]
+        }),
+    )
+    .await;
+    assert_eq!(st_s1, StatusCode::OK);
+    let s1_text = serde_json::from_slice::<Value>(&raw_s1).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        s1_text, s0_text,
+        "LoRA scale=1.0 MUST produce a non-zero logit/token delta vs scale=0.0"
+    );
+    assert!(s1_text.contains("lora-active"), "got s1_text={s1_text:?}");
+
+    // 5. Load adapter B (id=2), then touch adapter A (id=1) via inference so B becomes LRU!
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_b.to_str().unwrap(), "tenant_id": "tnt_beta" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let res_b: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(res_b["id"], 2);
+    assert!(res_b.get("evicted_id").is_none());
+
+    // Use id=1 so id=2 is the least recently used dynamic adapter
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "Touch A"}],
+            "max_tokens": 8,
+            "lora": [{"id": 1, "scale": 1.0}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Load adapter C -> exceeds cap=2, MUST evict LRU unused dynamic id=2 (NEVER pinned id=0!), assign monotonic id=3
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_c.to_str().unwrap(), "tenant_id": "tnt_gamma" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    let res_c: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(res_c["id"], 3);
+    assert_eq!(res_c["evicted_id"], 2);
+
+    // Stale evicted id=2 must fail closed with 400
+    let (st_stale, _) = http_post_raw(
+        addr,
+        "/v1/chat/completions",
+        &[],
+        &json!({
+            "model": "aitherzeal-35b",
+            "messages": [{"role": "user", "content": "stale"}],
+            "max_tokens": 8,
+            "lora": [{"id": 2, "scale": 1.0}]
+        }),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::BAD_REQUEST);
+
+    // 7. DELETE /v1/loras/0 refuses boot-time pinned adapter with 400
+    let (st_pin, _) = http_delete_raw(addr, "/v1/loras/0", &[]).await;
+    assert_eq!(st_pin, StatusCode::BAD_REQUEST);
+
+    // 8. DELETE /v1/loras/999 returns 404
+    let (st_404, _) = http_delete_raw(addr, "/v1/loras/999", &[]).await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+    // 9. DELETE /v1/loras/3 cleanly unloads dynamic adapter
+    let (st_del, raw_del) = http_delete_raw(addr, "/v1/loras/3", &[]).await;
+    assert_eq!(st_del, StatusCode::OK);
+    let del_json: Value = serde_json::from_slice(&raw_del).unwrap();
+    assert_eq!(del_json, json!({ "ok": true, "id": 3, "unloaded": true }));
+
+    // Verify id=3 is gone from GET /lora-adapters (only pinned 0 and dynamic 1 remain)
+    let (st, list2) = http_get_json(addr, "/lora-adapters").await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<u64> = list2
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![0, 1]);
+
+    srv.shutdown().await;
+    sched.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn dynamic_lora_hotload_auth_guard_path_safety_gguf_validation_and_awseal() {
+    let tmp = std::env::temp_dir().join(format!(
+        "zeal_hotload_sec_{}",
+        std::process::id()
+    ));
+    let outside = std::env::temp_dir().join(format!(
+        "zeal_hotload_out_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let good_gguf = tmp.join("good.lora.gguf");
+    let bad_gguf = tmp.join("corrupt.lora.gguf");
+    let outside_gguf = outside.join("escape.lora.gguf");
+    write_valid_lora_gguf(&good_gguf, "qwen35", 16.0, 1.0);
+    std::fs::write(&bad_gguf, b"NOT_A_GGUF_FILE_CONTENT").unwrap();
+    write_valid_lora_gguf(&outside_gguf, "qwen35", 16.0, 1.0);
+
+    let (addr, sched, srv) = start_mock_server(2, 1, 128, 32, 1, 1).await;
+    sched.set_lora_hotload_config(zeal_server::lora_manager::LoraHotloadConfig {
+        max_dynamic_loras: 4,
+        allowed_roots: vec![tmp.clone()],
+        require_awseal: false,
+        awseal_bin: std::path::PathBuf::from("/usr/local/bin/awseal"),
+        awseal_pubkey: None,
+        admin_tokens: vec!["top-secret-admin-key".to_string()],
+    });
+
+    // 1. Auth guard: missing or wrong token -> fail-closed 401 on BOTH load and unload
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": good_gguf.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[("X-Aither-Internal-Secret", "wrong-secret")],
+        &json!({ "path": good_gguf.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = http_delete_raw(addr, "/v1/loras/0", &[]).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let auth = [("X-Aither-Internal-Secret", "top-secret-admin-key")];
+
+    // 2. Path safety: traversal, non-gguf, missing, outside allowed_roots, corrupt GGUF
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({ "path": "/tmp/../etc/passwd.gguf" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({ "path": "/tmp/not_gguf.bin" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({ "path": tmp.join("missing.gguf").to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({ "path": outside_gguf.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({ "path": bad_gguf.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. verify_awseal=true on unsigned directory -> fail-closed 403!
+    let (st, raw_seal) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &auth,
+        &json!({
+            "path": good_gguf.to_str().unwrap(),
+            "verify_awseal": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "unsigned dir must fail closed with 403, body={}",
+        String::from_utf8_lossy(&raw_seal)
+    );
+
+    // 4. Valid auth + allowed root (without awseal) loads cleanly via Bearer header too
+    let (st, raw_ok) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[("Authorization", "Bearer top-secret-admin-key")],
+        &json!({ "path": good_gguf.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw_ok));
+    let id = serde_json::from_slice::<Value>(&raw_ok).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    // 5. Authorized DELETE succeeds
+    let (st_del, _) = http_delete_raw(addr, &format!("/v1/loras/{id}"), &auth).await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    srv.shutdown().await;
+    sched.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn dynamic_lora_hotload_verifies_real_awseal_and_rejects_tampered_or_in_use_eviction() {
+    let tmp = std::env::temp_dir().join(format!(
+        "zeal_hotload_inuse_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let sealed_dir = tmp.join("sealed");
+    let dir_b = tmp.join("other");
+    std::fs::create_dir_all(&sealed_dir).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let lora_a = sealed_dir.join("sealed_a.lora.gguf");
+    let lora_b = dir_b.join("second_b.lora.gguf");
+    write_valid_lora_gguf(&lora_a, "qwen35", 32.0, 1.0);
+    write_valid_lora_gguf(&lora_b, "qwen35", 32.0, 2.0);
+
+    // Slow step delay so we can hold an active streaming request while attempting unload/eviction.
+    let (addr, sched, srv) = start_mock_server(2, 1, 128, 32, 30, 30).await;
+    sched.set_lora_hotload_config(zeal_server::lora_manager::LoraHotloadConfig {
+        max_dynamic_loras: 1,
+        allowed_roots: vec![tmp.clone()],
+        require_awseal: false,
+        awseal_bin: std::path::PathBuf::from("/usr/local/bin/awseal"),
+        awseal_pubkey: None,
+        admin_tokens: Vec::new(),
+    });
+
+    // If /usr/local/bin/awseal is installed, test REAL Ed25519 sign -> verify PASS -> 1-byte tamper -> 403!
+    let awseal_path = std::path::Path::new("/usr/local/bin/awseal");
+    if awseal_path.is_file() {
+        let sign_status = std::process::Command::new(awseal_path)
+            .arg("sign")
+            .arg(&sealed_dir)
+            .arg("--subject")
+            .arg("zeal-integration-test")
+            .output();
+        if let Ok(out) = sign_status {
+            if out.status.success() {
+                let (st_ok, raw_ok) = http_post_raw(
+                    addr,
+                    "/v1/loras/load",
+                    &[],
+                    &json!({
+                        "path": lora_a.to_str().unwrap(),
+                        "verify_awseal": true
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    st_ok,
+                    StatusCode::OK,
+                    "signed dir should verify cleanly, body={}",
+                    String::from_utf8_lossy(&raw_ok)
+                );
+                let ok_v: Value = serde_json::from_slice(&raw_ok).unwrap();
+                assert_eq!(ok_v["awseal_verified"], true);
+                let loaded_id = ok_v["id"].as_u64().unwrap();
+
+                // Unload, tamper 1 byte of the sealed GGUF, and assert fail-closed 403!
+                let (st_u, _) = http_delete_raw(addr, &format!("/v1/loras/{loaded_id}"), &[]).await;
+                assert_eq!(st_u, StatusCode::OK);
+
+                let mut bytes = std::fs::read(&lora_a).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xFF;
+                std::fs::write(&lora_a, &bytes).unwrap();
+
+                let (st_tamper, raw_t) = http_post_raw(
+                    addr,
+                    "/v1/loras/load",
+                    &[],
+                    &json!({
+                        "path": lora_a.to_str().unwrap(),
+                        "verify_awseal": true
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    st_tamper,
+                    StatusCode::FORBIDDEN,
+                    "tampered sealed dir MUST fail closed 403, body={}",
+                    String::from_utf8_lossy(&raw_t)
+                );
+                // Rewrite valid GGUF for in-use test below
+                write_valid_lora_gguf(&lora_a, "qwen35", 32.0, 1.0);
+            }
+        }
+    }
+
+    // Load lora_a into the single dynamic slot (cap=1)
+    let (st, raw) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_a.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let id_a = serde_json::from_slice::<Value>(&raw).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    // Launch an in-flight long generation using id_a
+    let inflight = tokio::spawn(async move {
+        http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            &[],
+            &json!({
+                "model": "aitherzeal-35b",
+                "messages": [{"role": "user", "content": "[LONG_STREAM] hold lora"}],
+                "max_tokens": 48,
+                "lora": [{"id": id_a, "scale": 1.0}]
+            }),
+        )
+        .await
+    });
+
+    // Give the request a moment to enter active decoding on the GPU scheduler thread
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // While id_a is in-use, DELETE must fail with 409 Conflict AND loading lora_b (cap=1) must fail 409!
+    let (st_del_busy, raw_del_busy) =
+        http_delete_raw(addr, &format!("/v1/loras/{id_a}"), &[]).await;
+    assert_eq!(
+        st_del_busy,
+        StatusCode::CONFLICT,
+        "cannot unload active in-use adapter, body={}",
+        String::from_utf8_lossy(&raw_del_busy)
+    );
+
+    let (st_evict_busy, raw_evict_busy) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_b.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(
+        st_evict_busy,
+        StatusCode::CONFLICT,
+        "cannot evict active in-use adapter, body={}",
+        String::from_utf8_lossy(&raw_evict_busy)
+    );
+
+    // Wait for in-flight request to complete cleanly
+    let (st_inf, _) = inflight.await.unwrap();
+    assert_eq!(st_inf, StatusCode::OK);
+
+    // Now that id_a is idle, loading lora_b cleanly evicts id_a!
+    let (st_evict_ok, raw_evict_ok) = http_post_raw(
+        addr,
+        "/v1/loras/load",
+        &[],
+        &json!({ "path": lora_b.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(st_evict_ok, StatusCode::OK);
+    let ev_json: Value = serde_json::from_slice(&raw_evict_ok).unwrap();
+    assert_eq!(ev_json["evicted_id"], id_a);
+
+    srv.shutdown().await;
+    sched.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

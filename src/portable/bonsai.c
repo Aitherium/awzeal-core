@@ -478,6 +478,21 @@ int bz_lora_set_scale(int adapter_id, float scale) {
     return 0;
 }
 
+int bz_lora_unregister(int adapter_id) {
+    if (adapter_id < 0 || adapter_id >= BZ_LORA_MAX_ADAPTERS) return -1;
+    bz_memset(&g_lora[adapter_id], 0, sizeof(g_lora[adapter_id]));
+    int any = 0;
+    for (int i = 0; i < BZ_LORA_MAX_ADAPTERS; i++) {
+        if (g_lora[i].registered && g_lora[i].scale != 0.0f) any = 1;
+    }
+    g_lora_any_active = any;
+    return 0;
+}
+
+int bz_lora_max_adapters(void) {
+    return BZ_LORA_MAX_ADAPTERS;
+}
+
 void bz_lora_clear_all(void) {
     bz_memset(g_lora, 0, sizeof(g_lora));
     g_lora_any_active = 0;

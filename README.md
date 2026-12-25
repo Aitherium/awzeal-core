@@ -44,6 +44,41 @@ Forged from clean pure-BF16 Mistral 3 checkpoints (`$0.00` local forge) and serv
 | **`AitherCore-8B`** *(`Mixed Q8_0-Attn` / `PTQ2_A32`)* | `AitherCore-8B-Hadamard-Mixed.gguf` · `AitherCore-8B-Hadamard-PTQ2_A32.gguf` | **`3.98 GiB`** / **`2.99 GiB`** | **`4.62 GiB`** / **`3.63 GiB`** | **`764.5 tok/s`** | **`46.5`** / **`58.4 tok/s`** | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-8B-Hadamard-PTQ2_A32) |
 | **`AitherCore-14B`** *(`Mixed Q8_0-Attn` + 5-Expert MoLoRA)* | `AitherCore-14B-Hadamard-Mixed.gguf` · `AitherCore-14B-Hadamard-PTQ2_A32.gguf` | **`6.04 GiB`** / **`4.57 GiB`** | **`6.77 GiB`** / **`5.40 GiB`** | **`490.0 tok/s`** | **`30.6`** / **`27.6 tok/s`** *(5-exp)* | [HuggingFace](https://huggingface.co/Aitherium/AitherCore-14B-Hadamard-PTQ2_A32) |
 
+### Dynamic Runtime LoRA Hot-Loading & Unloading (`v1.7.0`)
+
+`awzeal-d` (`v1.7.0`) adds zero-restart runtime LoRA adapter mounting, unloading, and bounded LRU slot management across `libawzeal_qwen4_v2.so` (MoE + Qwen4), `libawzeal_cuda.so` (dense GPU), and `libawzeal_bonsai.so` (CPU/portable):
+
+- **HTTP Management API:**
+  - `POST /v1/loras/load` (`{"path", "name"?, "tenant_id"?, "scale"?, "verify_awseal"?: bool, "awseal_pubkey"?}`) — loads a GGUF v3 LoRA directly into the running engine's adapter pool with zero restart, assigns a monotonic external integer `id` mapped onto recycled hardware slots (up to `Q4_LORA_MAX_ADAPTERS=32`), and returns `{ok, id, name, tenant_id, path, rank, alpha, n_tensors, scale, load_ms, sha256, dynamic, awseal_verified, already_loaded, evicted_id?}`.
+  - `DELETE /v1/loras/{id}` — unloads a dynamic adapter slot, releases device/host LoRA memory via `q4_lora_unregister` / `awzeal_cuda_lora_unregister` / `bz_lora_unregister`, and refuses unloading boot-time pinned `--lora` adapters (`HTTP 400`).
+  - `GET /lora-adapters` — reflects both boot-time pinned (`dynamic: false`) and hot-loaded (`dynamic: true`, `name`, `tenant_id`, `sha256`) adapters immediately.
+- **Security & Multi-Tenant Isolation:**
+  - Fail-closed admin authentication via `AWZEAL_ADMIN_TOKEN` / `AITHER_INTERNAL_SECRET` (`Authorization: Bearer` or `X-Aither-Internal-Secret`, returning `401` on missing/invalid credentials).
+  - Canonical `.gguf` path validation with `..`/control-char rejection and optional root confinement via `AWZEAL_LORA_ALLOWED_ROOTS`.
+  - Optional or mandatory Ed25519 bundle verification (`verify_awseal: true` or `AWZEAL_LORA_REQUIRE_AWSEAL=1`) invoking `awseal verify` before tensor upload.
+  - Tenant-scoped idempotency (never aliases dynamic slot IDs across distinct tenants), bounded `AWZEAL_MAX_DYNAMIC_LORAS` (default `16`) LRU eviction that never evicts pinned or in-flight adapters, zero default bleed onto requests that omit `"lora"`, and LoRA-keyed Prefix-KV isolation.
+- **Live Hardware Verification (36.4 MB rank-16 Qwen4 LoRA, 220 tensor pairs, `verify_awseal=true`, `T=0.0`):**
+  - **RTX 5090 (`sm_120`, x86_64):** **`477.1 ms`** sealed hot-load (`320.6 ms` unsealed, `47.4 ms` unload), measured non-zero greedy token delta vs base, deterministic base restoration after unload.
+  - **DGX Spark GB10 (`sm_121`, ARM64):** **`673.2 ms`** sealed hot-load (`64.4 ms` unload), measured non-zero greedy token delta vs base, deterministic base restoration after unload.
+  - **Verification (`cargo test --workspace`):** `114/114` Rust tests pass (`22` ffi + `9` parity + `3` quant-stream + `60` server + `18` integration + `2` multimodal regressions).
+
+```bash
+# Mount a verified LoRA adapter at runtime (zero restart)
+curl -sS -X POST http://127.0.0.1:8126/v1/loras/load \
+  -H "Content-Type: application/json" \
+  -H "X-Aither-Internal-Secret: $AWZEAL_ADMIN_TOKEN" \
+  -d '{"path":"/models/loras/specialist.lora.gguf","name":"specialist","tenant_id":"tenant-a","scale":1.0,"verify_awseal":true}'
+
+# Activate it per request via OpenAI-compatible chat completions
+curl -sS http://127.0.0.1:8126/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"aitherzeal-35b","messages":[{"role":"user","content":"Hello"}],"lora":[{"id":8,"scale":1.0}]}'
+
+# Unload cleanly and free device memory
+curl -sS -X DELETE http://127.0.0.1:8126/v1/loras/8 \
+  -H "X-Aither-Internal-Secret: $AWZEAL_ADMIN_TOKEN"
+```
+
 ### Native Whisper Audio + Pixtral Vision + Qwen3.5 DeltaNet Omni (`v1.6.0`)
 
 `awzeal-d` (`v1.6.0`) unifies native `input_audio` (Whisper CUDA + portable C encoder + `12.5 Hz` `stack_swiglu` `.audioproj.gguf`), native **Pixtral ViT** (`awzeal_mmproj.cu`, CUDA vs HF `transformers` parity `cos=0.999998`, `MAE=0.00005`), Mistral-3 Tekken multimodal token interleaving, and **Qwen3.5 DeltaNet Pre-Hadamard LoRA targets** (`attn_qkv`, `attn_gate`, `ssm_out`) in one resident context — live-verified on a 12 GB RTX 5070 Laptop GPU (`$0.00` cloud spend):
