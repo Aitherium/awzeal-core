@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZealError};
-use crate::ffi::{PleCacheHandle, PleCacheLib, PleCacheRawStats, PleMmapHandle};
+use crate::ffi::{PleCacheHandle, PleCacheIoStats, PleCacheLib, PleCacheRawStats, PleMmapHandle};
 use crate::gguf::{GgufFile, MmapRegion};
 
 /// Default Q5_0 PLE row width: 4 x `block_q5_0` (22 B) = 88 bytes per head row (128 dims).
@@ -643,10 +643,82 @@ impl PleHasher {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PleTableStats {
     pub mode: String,
+    pub row_bytes: u32,
     pub ram_bytes: u64,
     pub ram_gib: f64,
     pub mapped_gib: f64,
     pub cache: Option<PleCacheRawStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<PleCacheIoStats>,
+}
+
+impl PleTableStats {
+    /// Structured JSON snapshot suitable for `/health` (`ple_io` field), surfacing live
+    /// `io_uring` / `O_DIRECT` status, 4-way LRU hit rate, and physical I/O amplification.
+    pub fn to_health_json(&self) -> serde_json::Value {
+        if let Some(io) = self.io {
+            let total = io.lru_hits.saturating_add(io.lru_misses);
+            let lru_hit_pct = if total > 0 {
+                ((io.lru_hits as f64 / total as f64) * 10_000.0).round() / 100.0
+            } else {
+                0.0
+            };
+            let cold_reads = io.iouring_reads.saturating_add(io.pread_reads);
+            let bytes_useful_cold = cold_reads.saturating_mul(self.row_bytes as u64);
+            let io_amplification = if bytes_useful_cold > 0 && io.bytes_disk_read > 0 {
+                Some(((io.bytes_disk_read as f64 / bytes_useful_cold as f64) * 100.0).round() / 100.0)
+            } else {
+                None
+            };
+            serde_json::json!({
+                "mode": self.mode,
+                "row_bytes": self.row_bytes,
+                "iouring_active": io.iouring_active != 0,
+                "odirect_active": io.odirect_active != 0,
+                "queue_depth": io.queue_depth,
+                "capacity_slots": io.capacity_slots,
+                "lru_hits": io.lru_hits,
+                "lru_misses": io.lru_misses,
+                "lru_hit_pct": lru_hit_pct,
+                "iouring_reads": io.iouring_reads,
+                "pread_reads": io.pread_reads,
+                "dedup_saved": io.dedup_saved,
+                "overflows": io.overflows,
+                "evictions": io.evictions,
+                "fadvise_drops": io.fadvise_drops,
+                "bytes_disk_read": io.bytes_disk_read,
+                "bytes_useful_cold": bytes_useful_cold,
+                "io_amplification": io_amplification,
+            })
+        } else if let Some(c) = self.cache {
+            let total = c.hits.saturating_add(c.misses);
+            let lru_hit_pct = if total > 0 {
+                ((c.hits as f64 / total as f64) * 10_000.0).round() / 100.0
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "mode": self.mode,
+                "row_bytes": self.row_bytes,
+                "iouring_active": false,
+                "odirect_active": false,
+                "capacity_slots": c.capacity_slots,
+                "lru_hits": c.hits,
+                "lru_misses": c.misses,
+                "lru_hit_pct": lru_hit_pct,
+                "overflows": c.overflows,
+                "evictions": c.evictions,
+                "fadvise_drops": c.fadvise_drops,
+            })
+        } else {
+            serde_json::json!({
+                "mode": self.mode,
+                "row_bytes": self.row_bytes,
+                "ram_gib": self.ram_gib,
+                "mapped_gib": self.mapped_gib,
+            })
+        }
+    }
 }
 
 /// Active host backing store for `per_layer_token_embd.weight` (always 0 B VRAM).
@@ -827,44 +899,59 @@ impl PleTable {
         match self {
             Self::Empty => PleTableStats {
                 mode: "none".into(),
+                row_bytes: 0,
                 ram_bytes: 0,
                 ram_gib: 0.0,
                 mapped_gib: 0.0,
                 cache: None,
+                io: None,
             },
             Self::Ram { data } => {
                 let ram_bytes = data.len() as u64;
                 PleTableStats {
                     mode: "ram".into(),
+                    row_bytes: 0,
                     ram_bytes,
                     ram_gib: ((ram_bytes as f64 / GIB) * 1000.0).round() / 1000.0,
                     mapped_gib: 0.0,
                     cache: None,
+                    io: None,
                 }
             }
             Self::SsdLru { cache } => {
                 let st = cache.stats();
+                let io = cache.io_stats();
                 PleTableStats {
                     mode: "ssd-lru".into(),
+                    row_bytes: cache.row_bytes(),
                     ram_bytes: st.ram_bytes,
                     ram_gib: ((st.ram_bytes as f64 / GIB) * 1000.0).round() / 1000.0,
                     mapped_gib: 0.0,
                     cache: Some(st),
+                    io,
                 }
             }
-            Self::MmapLib { mmap, .. } => PleTableStats {
+            Self::MmapLib { mmap, row_bytes } => PleTableStats {
                 mode: "mmap".into(),
+                row_bytes: *row_bytes,
                 ram_bytes: 0,
                 ram_gib: 0.0,
                 mapped_gib: ((mmap.nbytes() as f64 / GIB) * 1000.0).round() / 1000.0,
                 cache: None,
+                io: None,
             },
-            Self::MmapDirect { ple_nbytes, .. } => PleTableStats {
+            Self::MmapDirect {
+                ple_nbytes,
+                row_bytes,
+                ..
+            } => PleTableStats {
                 mode: "mmap".into(),
+                row_bytes: *row_bytes,
                 ram_bytes: 0,
                 ram_gib: 0.0,
                 mapped_gib: ((*ple_nbytes as f64 / GIB) * 1000.0).round() / 1000.0,
                 cache: None,
+                io: None,
             },
         }
     }
@@ -1032,6 +1119,18 @@ mod tests {
                     "expected >= 15 MiB allocated for 16 MiB budget, got {} B",
                     st.ram_bytes
                 );
+                if let Some(io) = st.io {
+                    assert_eq!(io.lru_hits, after.hits);
+                    assert_eq!(io.lru_misses, after.misses);
+                    assert!(io.iouring_reads + io.pread_reads > 0);
+                    let hj = st.to_health_json();
+                    assert_eq!(hj["mode"], "ssd-lru");
+                    assert_eq!(hj["row_bytes"], row_bytes as u64);
+                    assert_eq!(hj["lru_hits"], io.lru_hits);
+                    assert_eq!(hj["lru_misses"], io.lru_misses);
+                    assert!(hj["lru_hit_pct"].as_f64().unwrap() > 0.0);
+                    assert!(hj["bytes_useful_cold"].as_u64().unwrap() > 0);
+                }
             }
         }
 

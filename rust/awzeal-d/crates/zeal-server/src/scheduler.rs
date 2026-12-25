@@ -181,6 +181,7 @@ pub struct SchedulerSnapshot {
     pub speculative: Value,
     pub active_moe_routing: MoeRoutingConfig,
     pub loop_steer: Value,
+    pub ple_io: Value,
 }
 
 struct GenRequest {
@@ -365,6 +366,7 @@ impl ContinuousBatchScheduler {
             .collect();
 
         let (kv_used, kv_tot) = backend.kv_stats();
+        let ple_io = backend.ple_io_json();
         let mut q_by_prio = HashMap::new();
         for lbl in PRIORITY_LABELS {
             q_by_prio.insert(lbl.to_string(), 0);
@@ -389,6 +391,7 @@ impl ContinuousBatchScheduler {
             speculative: json!({ "enabled": false }),
             active_moe_routing: info.default_moe_routing,
             loop_steer: LoopSteerGlobalStats::default().to_health_json(&cfg.loop_steer),
+            ple_io,
         };
 
         let inbox = Arc::new((
@@ -2417,6 +2420,7 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 .to_json(self.spec_enabled, self.spec_k, &self.spec_drafter),
             active_moe_routing: self.active_moe_routing,
             loop_steer: self.loop_steer_stats.to_health_json(&self.loop_steer_cfg),
+            ple_io: self.backend.ple_io_json(),
         };
         *self.snapshot.write() = snap;
     }
@@ -3015,6 +3019,9 @@ mod tests {
             }
             fn kv_stats(&self) -> (usize, usize) {
                 self.inner.kv_stats()
+            }
+            fn ple_io_json(&self) -> Value {
+                self.inner.ple_io_json()
             }
             fn slot_reset(&mut self, slot: usize) {
                 self.inner.slot_reset(slot);

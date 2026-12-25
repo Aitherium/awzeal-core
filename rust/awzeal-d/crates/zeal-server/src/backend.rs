@@ -208,6 +208,9 @@ pub struct EngineInfo {
 pub trait InferenceBackend: PrefixKvOps + SpecBackendOps + Send + 'static {
     fn info(&self) -> &EngineInfo;
     fn kv_stats(&self) -> (usize, usize);
+    fn ple_io_json(&self) -> Value {
+        json!({ "mode": self.info().ple_mode })
+    }
     fn slot_reset(&mut self, slot: usize);
 
     fn prefill_chunk(

@@ -570,6 +570,10 @@ impl InferenceBackend for RealQwen4Backend {
         (u.max(0) as usize, t.max(0) as usize)
     }
 
+    fn ple_io_json(&self) -> Value {
+        self.engine.ple_stats().to_health_json()
+    }
+
     fn slot_reset(&mut self, slot: usize) {
         self.engine.slot_reset(slot as i32);
     }

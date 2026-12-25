@@ -754,6 +754,7 @@ pub type FnPleCacheStats = unsafe extern "C" fn(
     ram_bytes: *mut u64,
     capacity_slots: *mut u32,
 );
+pub type FnPleCacheIoStats = unsafe extern "C" fn(c: *mut c_void, out: *mut PleCacheIoStats);
 pub type FnPleMmapOpen =
     unsafe extern "C" fn(fd: c_int, ple_file_off: u64, ple_nbytes: u64) -> *mut c_void;
 pub type FnPleMmapPtr = unsafe extern "C" fn(m: *mut c_void) -> *mut c_void;
@@ -1107,6 +1108,29 @@ pub struct PleCacheRawStats {
     pub ram_bytes: u64,
     pub capacity_slots: u32,
 }
+
+/// Extended PLE cache + `io_uring`/`O_DIRECT` telemetry returned by `awzeal_ple_cache_io_stats`
+/// (exact 96-byte C ABI match with `AwzealPleCacheIoStats` in `awzeal_iouring_reader.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PleCacheIoStats {
+    pub lru_hits: u64,
+    pub lru_misses: u64,
+    pub iouring_reads: u64,
+    pub pread_reads: u64,
+    pub dedup_saved: u64,
+    pub overflows: u64,
+    pub evictions: u64,
+    pub fadvise_drops: u64,
+    pub ram_bytes: u64,
+    pub bytes_disk_read: u64,
+    pub odirect_active: u32,
+    pub iouring_active: u32,
+    pub capacity_slots: u32,
+    pub queue_depth: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PleCacheIoStats>() == 96);
 
 // ---------------------------------------------------------------------------
 // Dynamic library wrapper: libawzeal_qwen4_v2.so
@@ -1883,6 +1907,7 @@ pub struct PleCacheLib {
     pub ple_cache_total_slots: FnPleCacheTotalSlots,
     pub ple_cache_remap: FnPleCacheRemap,
     pub ple_cache_stats: FnPleCacheStats,
+    pub awzeal_ple_cache_io_stats: Option<FnPleCacheIoStats>,
     pub ple_mmap_open: FnPleMmapOpen,
     pub ple_mmap_ptr: FnPleMmapPtr,
     pub ple_mmap_prefetch: Option<FnPleMmapPrefetch>,
@@ -1921,6 +1946,7 @@ impl PleCacheLib {
                 ple_cache_total_slots: load_req(&lib, "ple_cache_total_slots", b"ple_cache_total_slots\0")?,
                 ple_cache_remap: load_req(&lib, "ple_cache_remap", b"ple_cache_remap\0")?,
                 ple_cache_stats: load_req(&lib, "ple_cache_stats", b"ple_cache_stats\0")?,
+                awzeal_ple_cache_io_stats: load_opt(&lib, b"awzeal_ple_cache_io_stats\0"),
                 ple_mmap_open: load_req(&lib, "ple_mmap_open", b"ple_mmap_open\0")?,
                 ple_mmap_ptr: load_req(&lib, "ple_mmap_ptr", b"ple_mmap_ptr\0")?,
                 ple_mmap_prefetch: load_opt(&lib, b"ple_mmap_prefetch\0"),
@@ -2097,6 +2123,13 @@ impl PleCacheHandle {
             );
         }
         s
+    }
+
+    pub fn io_stats(&self) -> Option<PleCacheIoStats> {
+        let f = self.lib.awzeal_ple_cache_io_stats?;
+        let mut out = PleCacheIoStats::default();
+        unsafe { f(self.ptr, &mut out) };
+        Some(out)
     }
 }
 

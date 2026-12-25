@@ -209,6 +209,7 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             "ple_table_gib": round3(info.ple_table_bytes as f64 / gib),
             "ple_ram_gib": round3(info.ple_ram_bytes as f64 / gib),
             "ple_vram_bytes": 0,
+            "ple_io": snap.ple_io,
             "cuda_graph": info.cuda_graph,
             "max_ctx": info.max_ctx,
             "n_slots": info.n_slots,

@@ -122,6 +122,7 @@ async fn endpoints_and_blocking_chat_with_reasoning_and_tools() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["model"], "aitherzeal-35b");
     assert_eq!(health["n_slots"], 4);
+    assert_eq!(health["ple_io"]["mode"], "mock");
 
     let (st, models) = http_get_json(addr, "/v1/models").await;
     assert_eq!(st, StatusCode::OK);

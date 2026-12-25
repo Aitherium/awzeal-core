@@ -110,7 +110,7 @@ AWZEAL_IOURING_API int awzeal_iouring_is_odirect(const AwzealIoUringReader *r);
 
 typedef struct AwzealPleCache AwzealPleCache;
 
-/* Extended PLE cache telemetry (112 bytes, no implicit padding). */
+/* Extended PLE cache telemetry (96 bytes, no implicit padding). */
 typedef struct {
     uint64_t lru_hits;        /* 4-way set-associative RAM cache hits */
     uint64_t lru_misses;      /* cold misses served via io_uring/O_DIRECT or pread */

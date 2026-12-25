@@ -21,7 +21,7 @@ pub use engine::{
 pub use error::{Result, ZealError};
 pub use ffi::{
     AudioProjDims, AwzealLib, BonsaiGpuLib, BonsaiLib, EngineFeatures, MmProjDims, PkvEngineStats,
-    PleCacheHandle, PleCacheLib, PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta,
+    PleCacheHandle, PleCacheIoStats, PleCacheLib, PleCacheRawStats, PleMmapHandle, SamDrafter, SamProposeMeta,
     SpecEngineStats, DEFAULT_AWZEAL_LIB_PATH, DEFAULT_PLE_CACHE_LIB_PATH, Q4_MAX_BATCH,
     Q4_N_LAYERS, Q4_PAGE_SIZE, Q4_PLE_HEADS, Q4_TOPK_DEFAULT, Q4_TOPK_MAX, Q4_VOCAB_SIZE,
 };
