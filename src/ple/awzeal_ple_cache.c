@@ -57,7 +57,7 @@
 #define PLE_WAYS          4u
 #define PLE_OVERFLOW_CAP  16384u  /* 16,384 x 88 B = 1.375 MiB; > 8x max 128-tok prefill chunk */
 #define PLE_EMPTY_TAG     UINT32_MAX
-#define PLE_IO_THREADS    8u
+#define PLE_IO_THREADS    16u     /* matches 16 Qwen4 PLE heads/token for single-RTT fallback */
 
 typedef struct {
     uint64_t file_off;
@@ -104,7 +104,7 @@ struct AwzealPleCache {
     int32_t             *tmp_slots;
     uint32_t             tmp_slots_cap;
 
-    /* Fallback persistent QD=8 parallel pread worker pool (if io_reader unavailable) */
+    /* Fallback persistent QD=16 parallel pread worker pool (if io_reader unavailable) */
     pthread_t       workers[PLE_IO_THREADS];
     PleWorkerArg    worker_args[PLE_IO_THREADS];
     int             pool_started;
