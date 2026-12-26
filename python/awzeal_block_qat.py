@@ -397,6 +397,10 @@ class SafetensorsIndex:
     def keys(self) -> list[str]:
         return list(self.weight_map.keys())
 
+    @property
+    def shards(self) -> dict[str, Path]:
+        return {name: self.model_dir / name for name in sorted(set(self.weight_map.values()))}
+
     def shard_path(self, key: str) -> Path:
         if key not in self.weight_map:
             raise KeyError(f"Tensor key not in safetensors index: {key}")
@@ -1600,7 +1604,8 @@ def harvest_teacher_hiddens(
         nv = getattr(h, "_nvme_store", None)
         sfi = getattr(nv, "sf_index", None) if nv is not None else None
         if sfi is not None:
-            for sp in sfi.shards.values():
+            for shard_name in set(getattr(sfi, "weight_map", {}).values()):
+                sp = Path(sfi.model_dir) / shard_name
                 if sp not in seen_shards:
                     seen_shards.add(sp)
                     drop_file_page_cache(sp, flush_dirty=False)

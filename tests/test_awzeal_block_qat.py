@@ -246,3 +246,26 @@ def test_page_cache_drop_and_memory_helpers(tmp_path: Path) -> None:
     assert bq.drop_file_page_cache(tmp_path / "does_not_exist.pt") is False
     assert bq.process_rss_gib() >= 0.0
     assert bq.cgroup_memory_gib() >= 0.0
+
+
+def test_safetensors_index_shards_and_page_cache_reclaim(tmp_path: Path) -> None:
+    s1 = tmp_path / "model-00001-of-00002.safetensors"
+    s2 = tmp_path / "model-00002-of-00002.safetensors"
+    s1.write_bytes(b"\x00" * 64)
+    s2.write_bytes(b"\x00" * 64)
+    idx = bq.SafetensorsIndex(
+        tmp_path,
+        {
+            "model.layers.0.mlp.w1": s1.name,
+            "model.layers.0.mlp.w2": s1.name,
+            "model.layers.1.mlp.w1": s2.name,
+        },
+    )
+    assert idx.shards == {s1.name: s1, s2.name: s2}
+    seen = set()
+    for shard_name in set(idx.weight_map.values()):
+        sp = Path(idx.model_dir) / shard_name
+        assert sp.is_file()
+        seen.add(sp)
+        assert bq.drop_file_page_cache(sp, flush_dirty=False) is True
+    assert seen == {s1, s2}
