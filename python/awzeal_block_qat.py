@@ -1179,6 +1179,7 @@ class BlockQatManager:
         lr_weights: float,
         lr_scales: float,
         use_paged_adamw: bool = False,
+        persist_opt_state: bool = False,
     ):
         _require_torch("BlockQatManager")
         self.layer_entries = layer_entries
@@ -1186,6 +1187,7 @@ class BlockQatManager:
         self.lr_weights = float(lr_weights)
         self.lr_scales = float(lr_scales)
         self.use_paged_adamw = bool(use_paged_adamw)
+        self.persist_opt_state = bool(persist_opt_state)
         self.active_layers: tuple[int, ...] = ()
         self.active_block_idx: int = -1
         self.active_w_params: list[Any] = []
@@ -1228,13 +1230,14 @@ class BlockQatManager:
                 s_params.append(hook.scale)
 
         opt = self._make_optimizer(w_params, s_params, lr_scale=lr_scale)
-        saved_opt = self.store.load_opt_state(block_idx)
-        if saved_opt is not None:
-            try:
-                opt.load_state_dict(saved_opt)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                print(f"[BLOCK-QAT] Starting fresh optimizer state for block {block_idx}: {exc}", flush=True)
-            del saved_opt
+        if self.persist_opt_state:
+            saved_opt = self.store.load_opt_state(block_idx)
+            if saved_opt is not None:
+                try:
+                    opt.load_state_dict(saved_opt)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    print(f"[BLOCK-QAT] Starting fresh optimizer state for block {block_idx}: {exc}", flush=True)
+                del saved_opt
         for pg, base_lr in zip(opt.param_groups, (self.lr_weights, self.lr_scales)):
             pg["lr"] = base_lr * float(lr_scale)
 
@@ -1257,7 +1260,7 @@ class BlockQatManager:
         if not self.active_layers:
             return
         prev_idx = self.active_block_idx
-        if save_opt and self.active_opt is not None and self.active_block_idx >= 0:
+        if self.persist_opt_state and save_opt and self.active_opt is not None and self.active_block_idx >= 0:
             try:
                 opt_sd = self.active_opt.state_dict()
                 self.store.save_opt_state(self.active_block_idx, opt_sd)
