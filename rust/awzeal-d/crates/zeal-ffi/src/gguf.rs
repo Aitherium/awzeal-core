@@ -645,8 +645,10 @@ impl GgufFile {
         for _ in 0..n_kv {
             let key = cur.read_string()?;
             let vtype = cur.read_u32()?;
-            // Skip massive unused float scores arrays if present while retaining everything else.
-            if key == "tokenizer.ggml.scores" {
+            // Skip massive unused float scores arrays only for non-llama tokenizers (e.g. Qwen4 GPT-2 BPE).
+            if key == "tokenizer.ggml.scores"
+                && meta.get("tokenizer.ggml.model").and_then(GgufValue::as_str) != Some("llama")
+            {
                 cur.skip_value(vtype)?;
                 continue;
             }

@@ -60,12 +60,14 @@ CUDA_LIBS := cuda embed whisper phoneme chatterbox_t3 qwen4_gguf qwen4_moe qwen4
 TRT_LIBS  := a2f acestep act bio chatterbox_s3gen codec doc flow gnn guard kimodo kokoro mcts \
              rerank sana seg spatial stems tabular ts worldengine worldmodel_trt
 
-.PHONY: all cpu arm64-cpu macos-arm64 nemochonk cuda vulkan vulkan-moe hip trt stillness-cpu stillness-cuda install clean check-tree
+.PHONY: all cpu arm64-cpu macos-arm64 nemochonk superintelligence cuda vulkan vulkan-moe hip trt stillness-cpu stillness-cuda install clean check-tree
 all: cpu cuda
 
-cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity nemochonk $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) $(BUILD)/test_stillness_parity_cpu
+cpu: $(BUILD)/libawzeal_bonsai.$(SHLIB_EXT) $(BUILD)/awzeal-bench $(BUILD)/bz_cli $(BUILD)/libawzeal_nitrous.$(SHLIB_EXT) $(BUILD)/libawzeal_ple_cache.$(SHLIB_EXT) $(BUILD)/libawzeal_3fs_kv.$(SHLIB_EXT) $(BUILD)/libawzeal_deepseek_v4_arm64.$(SHLIB_EXT) $(BUILD)/test_arm64_ptq1_parity nemochonk superintelligence $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) $(BUILD)/test_stillness_parity_cpu
 
 nemochonk: $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) $(BUILD)/awzeal-nemochonk $(BUILD)/test_nemochonk
+
+superintelligence: $(BUILD)/libawzeal_superintelligence.$(SHLIB_EXT)
 
 stillness-cpu: $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT) $(BUILD)/test_stillness_parity_cpu
 
@@ -127,6 +129,10 @@ $(BUILD)/awzeal-nemochonk: src/cli/awzeal_nemochonk_cli.c $(BUILD)/libawzeal_nem
 
 $(BUILD)/test_nemochonk: tests/test_nemochonk.c $(BUILD)/libawzeal_nemochonk.$(SHLIB_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_CLI) -Wextra -o $@ tests/test_nemochonk.c -L$(BUILD) -lawzeal_nemochonk $(RPATH_ORIGIN) -lm
+
+# Native CPU engine for `superintelligence` (Superintelligence-1..3; fail-closed on mhc_streams > 0)
+$(BUILD)/libawzeal_superintelligence.$(SHLIB_EXT): src/cpu/awzeal_superintelligence.c src/cpu/awzeal_superintelligence.h | $(BUILD)
+	$(CC) $(CFLAGS_CORE) -Wextra $(OMP_CFLAGS) $(SHLIB_CMD) -o $@ src/cpu/awzeal_superintelligence.c $(OMP_LDFLAGS) -lm
 
 # Anima Stillness (Level 2 Latent Recurrent-Depth Bridge + Coupled JEPA Energy/Halting Head)
 $(BUILD)/libawzeal_stillness_cpu.$(SHLIB_EXT): src/stillness/awzeal_stillness.c src/stillness/awzeal_stillness.h \
