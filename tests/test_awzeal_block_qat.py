@@ -238,3 +238,11 @@ def test_precollected_rollouts_jsonl_roundtrip(tmp_path: Path) -> None:
     assert ns.gkd_live_rollouts_jsonl == str(out_p)
 
 
+def test_page_cache_drop_and_memory_helpers(tmp_path: Path) -> None:
+    sample = tmp_path / "cold_shadow.pt"
+    sample.write_bytes(b"\x01" * 4096)
+    assert bq.drop_file_page_cache(sample, flush_dirty=True) is True
+    assert bq.drop_file_page_cache(sample, flush_dirty=False) is True
+    assert bq.drop_file_page_cache(tmp_path / "does_not_exist.pt") is False
+    assert bq.process_rss_gib() >= 0.0
+    assert bq.cgroup_memory_gib() >= 0.0

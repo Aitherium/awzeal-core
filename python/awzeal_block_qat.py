@@ -96,6 +96,79 @@ def is_ple_buffer_key(buf_name: str) -> bool:
     return "ple_embedding" in parts
 
 
+def drop_file_page_cache(path: Path | str, *, flush_dirty: bool = False) -> bool:
+    """Evict a cold checkpoint/shard file from the Linux cgroup page cache.
+
+    On unified-memory systems inside a cgroup memory cap (e.g. 100-108 GiB on DGX Spark),
+    accumulating tens of GiB of cold shadow/optimizer/export files in page cache evicts the
+    hot 38.15 GiB file-backed PLE mmap and triggers 5-15x NVMe page-fault thrashing.
+    Calling `fdatasync` before `POSIX_FADV_DONTNEED` guarantees dirty pages become clean
+    and are immediately reclaimed by the kernel.
+    """
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return False
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        fd = os.open(str(p), os.O_RDONLY)
+        try:
+            if flush_dirty and hasattr(os, "fdatasync"):
+                try:
+                    os.fdatasync(fd)
+                except OSError:
+                    pass
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def advise_mmap_random(tensor: Any) -> bool:
+    """Advise Linux kernel `MADV_RANDOM` on a file-backed mmap tensor to avoid 128 KB readahead waste."""
+    try:
+        import ctypes
+
+        addr = int(tensor.data_ptr())
+        nbytes = int(tensor.numel()) * int(tensor.element_size())
+        if addr <= 0 or nbytes <= 0:
+            return False
+        libc = ctypes.CDLL(None)
+        libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.madvise.restype = ctypes.c_int
+        # MADV_RANDOM == 1 on Linux (both x86_64 and aarch64)
+        return libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes), ctypes.c_int(1)) == 0
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+
+
+def process_rss_gib() -> float:
+    """Return current process resident set size (GiB) from `/proc/self/statm`, or 0.0."""
+    try:
+        parts = Path("/proc/self/statm").read_text(encoding="utf-8").split()
+        if len(parts) >= 2:
+            pages = int(parts[1])
+            page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+            return (pages * int(page_sz)) / float(1024**3)
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def cgroup_memory_gib() -> float:
+    """Return current cgroup v2 memory usage (GiB) from `/sys/fs/cgroup/memory.current`, or 0.0."""
+    for p in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            raw = Path(p).read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                return int(raw) / float(1024**3)
+        except (OSError, ValueError):
+            continue
+    return 0.0
+
+
 # =========================== Bit-Exact 2-Bit Trit Packing (4 trits / uint8) ===========================
 
 
@@ -533,6 +606,7 @@ class NvmeShadowStore:
             os.replace(str(tmp_meta), str(meta_path))
 
         raw_u8 = torch.from_file(str(raw_path), shared=True, size=expected_bytes, dtype=torch.uint8)
+        advise_mmap_random(raw_u8)
         return raw_u8.view(target_dtype).view(*shape)
 
     @staticmethod
@@ -558,10 +632,16 @@ class NvmeShadowStore:
         sp = self.shadow_path(key)
         if sp.is_file():
             t = torch.load(str(sp), map_location="cpu", weights_only=True)
+            drop_file_page_cache(sp, flush_dirty=False)
             if dtype is not None and t.dtype != dtype:
                 t = t.to(dtype=dtype)
             return t.to(device=device)
-        return self.sf_index.load_tensor(sf_key, device=device, dtype=dtype)
+        out = self.sf_index.load_tensor(sf_key, device=device, dtype=dtype)
+        try:
+            drop_file_page_cache(self.sf_index.shard_path(sf_key), flush_dirty=False)
+        except KeyError:
+            pass
+        return out
 
     def save_shadow(self, key: str, tensor: torch.Tensor) -> Path:
         _require_torch("NvmeShadowStore.save_shadow")
@@ -569,7 +649,9 @@ class NvmeShadowStore:
         tmp = dst.with_suffix(".pt.tmp")
         cpu_t = tensor.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         torch.save(cpu_t, str(tmp))
+        del cpu_t
         os.replace(str(tmp), str(dst))
+        drop_file_page_cache(dst, flush_dirty=True)
         return dst
 
     def save_packed_trits_and_scale(
@@ -588,7 +670,9 @@ class NvmeShadowStore:
             "orig_shape": [int(d) for d in orig_shape],
         }
         torch.save(payload, str(tmp))
+        del payload
         os.replace(str(tmp), str(dst))
+        drop_file_page_cache(dst, flush_dirty=True)
         return dst
 
     def load_packed_trits_and_scale(self, key: str, *, device: str) -> dict[str, Any] | None:
@@ -597,6 +681,7 @@ class NvmeShadowStore:
         if not p.is_file():
             return None
         doc = torch.load(str(p), map_location="cpu", weights_only=True)
+        drop_file_page_cache(p, flush_dirty=False)
         return {
             "packed_trits": doc["packed_trits"].to(device=device),
             "scale": doc["scale"].to(device=device, dtype=torch.float32),
@@ -612,6 +697,7 @@ class NvmeShadowStore:
         tmp = dst.with_suffix(".pt.tmp")
         torch.save(state_dict, str(tmp))
         os.replace(str(tmp), str(dst))
+        drop_file_page_cache(dst, flush_dirty=True)
         return dst
 
     def load_opt_state(self, block_idx: int) -> dict[str, Any] | None:
@@ -619,7 +705,9 @@ class NvmeShadowStore:
         p = self.opt_path(block_idx)
         if not p.is_file():
             return None
-        return torch.load(str(p), map_location="cpu", weights_only=False)
+        sd = torch.load(str(p), map_location="cpu", weights_only=False)
+        drop_file_page_cache(p, flush_dirty=False)
+        return sd
 
     def read_state(self) -> dict[str, Any]:
         if not self.state_file.is_file():
@@ -858,6 +946,7 @@ def load_model_block_qat_streaming(
             )
             if init_p is not None and init_p.is_file():
                 doc = torch.load(str(init_p), map_location="cpu", weights_only=True)
+                drop_file_page_cache(init_p, flush_dirty=False)
                 packed_trits = doc["packed_trits"].to(device=target_device)
                 scale_t = doc["scale"].to(device=target_device, dtype=torch.float32)
                 src_tag = "init_cache"
@@ -903,6 +992,7 @@ def load_model_block_qat_streaming(
                             str(tmp_ip),
                         )
                         os.replace(str(tmp_ip), str(init_p))
+                        drop_file_page_cache(init_p, flush_dirty=True)
                     except OSError:
                         pass
 
@@ -1131,6 +1221,7 @@ class BlockQatManager:
                 opt.load_state_dict(saved_opt)
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 print(f"[BLOCK-QAT] Starting fresh optimizer state for block {block_idx}: {exc}", flush=True)
+            del saved_opt
         for pg, base_lr in zip(opt.param_groups, (self.lr_weights, self.lr_scales)):
             pg["lr"] = base_lr * float(lr_scale)
 
@@ -1143,7 +1234,7 @@ class BlockQatManager:
             vram = torch.cuda.memory_allocated(0) / 1024**3
             print(
                 f"[BLOCK-QAT] Activated block {block_idx} layers={list(target)} "
-                f"(VRAM={vram:.2f} GiB, lr_scale={lr_scale:.3f})",
+                f"(VRAM={vram:.2f} GiB, rss={process_rss_gib():.1f}G, cg={cgroup_memory_gib():.1f}G, lr_scale={lr_scale:.3f})",
                 flush=True,
             )
         return w_params, s_params, opt
@@ -1151,9 +1242,12 @@ class BlockQatManager:
     def deactivate_block(self, *, save_opt: bool = True, save_weights: bool = True) -> None:
         if not self.active_layers:
             return
+        prev_idx = self.active_block_idx
         if save_opt and self.active_opt is not None and self.active_block_idx >= 0:
             try:
-                self.store.save_opt_state(self.active_block_idx, self.active_opt.state_dict())
+                opt_sd = self.active_opt.state_dict()
+                self.store.save_opt_state(self.active_block_idx, opt_sd)
+                del opt_sd
             except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 print(f"[BLOCK-QAT] Warning: could not persist opt state for block {self.active_block_idx}: {exc}", flush=True)
 
@@ -1193,6 +1287,12 @@ class BlockQatManager:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            vram = torch.cuda.memory_allocated(0) / 1024**3
+            print(
+                f"[BLOCK-QAT] Deactivated block {prev_idx} "
+                f"(VRAM={vram:.2f} GiB, rss={process_rss_gib():.1f}G, cg={cgroup_memory_gib():.1f}G)",
+                flush=True,
+            )
 
     def _make_optimizer(self, w_params: list[Any], s_params: list[Any], *, lr_scale: float) -> Any:
         groups = [
@@ -1305,7 +1405,9 @@ class TeacherHiddenCache:
         tmp = dst.with_suffix(".pt.tmp")
         t = hidden.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
         torch.save(t, str(tmp))
+        del t
         os.replace(str(tmp), str(dst))
+        drop_file_page_cache(dst, flush_dirty=True)
         return dst
 
     def load(self, seq_ids: Sequence[int], *, device: Any = "cuda:0") -> torch.Tensor:
@@ -1314,6 +1416,7 @@ class TeacherHiddenCache:
         if not p.is_file():
             raise FileNotFoundError(f"Teacher hidden not cached: {p}")
         t = torch.load(str(p), map_location="cpu", weights_only=True)
+        drop_file_page_cache(p, flush_dirty=False)
         return t.to(device=device, dtype=torch.bfloat16, non_blocking=False)
 
     def load_batch(self, batch_seqs: Sequence[Sequence[int]], *, device: Any = "cuda:0") -> torch.Tensor:
@@ -1464,6 +1567,17 @@ def harvest_teacher_hiddens(
                         f"dt={dt:.1f}s ({rate:.2f} seq/s, eta={eta_m:.1f}m)",
                         flush=True,
                     )
+
+    # Reclaim read-only HF safetensors shards from cgroup page cache so the PLE mmap stays hot
+    seen_shards: set[Path] = set()
+    for h in hooks:
+        nv = getattr(h, "_nvme_store", None)
+        sfi = getattr(nv, "sf_index", None) if nv is not None else None
+        if sfi is not None:
+            for sp in sfi.shards.values():
+                if sp not in seen_shards:
+                    seen_shards.add(sp)
+                    drop_file_page_cache(sp, flush_dirty=False)
 
     gc.collect()
     if torch.cuda.is_available():

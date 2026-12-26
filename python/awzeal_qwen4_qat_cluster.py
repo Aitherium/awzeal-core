@@ -1110,6 +1110,10 @@ def export_experts_safetensors(
                     offset += len(raw)
     man_path = out_dir / "qwen4_ptq1_experts.json"
     man_path.write_text(json.dumps(manifest, indent=2))
+    try:
+        _import_block_qat().drop_file_page_cache(blob_path, flush_dirty=True)
+    except Exception:
+        pass
     print(f"[EXPORT] Packed {len(manifest['tensors'])} PTQ1_0 tensors ({quant_policy}) -> {blob_path} ({offset/1e9:.3f} GB)", flush=True)
     return man_path
 
@@ -1498,6 +1502,13 @@ def patch_base_gguf_with_ptq1(base_gguf: Path, expert_manifest: Path, out_gguf: 
         expected_group_size=group_size,
         expected_quant_policy=quant_policy,
     )
+    try:
+        bq = _import_block_qat()
+        bq.drop_file_page_cache(out_gguf, flush_dirty=True)
+        bq.drop_file_page_cache(base_gguf, flush_dirty=False)
+        bq.drop_file_page_cache(blob_path, flush_dirty=False)
+    except Exception:
+        pass
     print(
         f"[GGUF] Wrote {out_gguf} ({out_gguf.stat().st_size / 1e9:.2f} GB, "
         f"swapped {swapped} MoE tensors -> PTQ1_0, 0 duplicate KV keys verified)",
@@ -3406,7 +3417,7 @@ def main() -> int:
                     print(
                         f"[STEP {step:4d}/{args.steps} B{win.block_idx}] loss={acc_loss:.5f} "
                         f"kl_fwd={acc_kl:.5f} gnorm={gnorm:.2f} lr={opt.param_groups[0]['lr']:.2e} "
-                        f"dt={dt:.2f}s ({toks_per_s:.0f} tok/s) "
+                        f"dt={dt:.2f}s ({toks_per_s:.0f} tok/s) cg={bq_mod.cgroup_memory_gib():.1f}G "
                         f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
                         flush=True,
                     )
