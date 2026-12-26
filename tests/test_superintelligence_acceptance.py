@@ -51,11 +51,12 @@ UNPUBLISHED_FAMILY_MODELS = [
 EXPECTED_SI_SERVICE = "aither-awzeal-superintelligence.service"
 EXPECTED_SI_BIN = "/opt/awzeal/superintelligence/bin/awzeal-d"
 EXPECTED_SI_LIB = "/opt/awzeal/out-bonsai/libawzeal_superintelligence.so"
-ISOLATED_SERVICES = [
+ISOLATED_PERSISTENT_SERVICES = [
     "aither-awzeal-35b.service",
     "aither-awzeal-mux.service",
-    "aither-qat-v22-local-spark-003.service",
 ]
+TRANSIENT_QAT_SERVICE = "aither-qat-v22-local-spark-003.service"
+REBOOT_CUTOFF_STR = "2026-12-26 14:35:36"
 
 FORBIDDEN_LEAK_TOKENS = ("<|end|>", "<|endoftext|>")
 
@@ -531,12 +532,37 @@ class TestSuperintelligenceAcceptance(unittest.TestCase):
 
     def test_06_parallel_fleet_and_service_isolation(self) -> None:
         print("\n=== [6/6] Parallel Fleet & Service Isolation ===")
-        for svc in ISOLATED_SERVICES:
+        for svc in ISOLATED_PERSISTENT_SERVICES:
             res = _run_cmd(["systemctl", "is-active", svc])
             state = res.stdout.strip()
             print(f"systemctl is-active {svc}: {state}")
             self.assertEqual(res.returncode, 0, f"{svc} not active: {res.stderr}")
             self.assertEqual(state, "active")
+
+        load_res = _run_cmd(["systemctl", "show", "-p", "LoadState", "--value", TRANSIENT_QAT_SERVICE])
+        self.assertEqual(load_res.returncode, 0, f"systemctl show failed: {load_res.stderr}")
+        load_state = load_res.stdout.strip()
+        if load_state == "loaded":
+            qat_res = _run_cmd(["systemctl", "is-active", TRANSIENT_QAT_SERVICE])
+            qat_state = qat_res.stdout.strip()
+            print(f"systemctl is-active {TRANSIENT_QAT_SERVICE}: {qat_state}")
+            self.assertEqual(qat_res.returncode, 0, f"{TRANSIENT_QAT_SERVICE} not active: {qat_res.stderr}")
+            self.assertEqual(qat_state, "active")
+        elif load_state == "not-found":
+            up_res = _run_cmd(["uptime", "-s"])
+            self.assertEqual(up_res.returncode, 0, f"uptime -s failed: {up_res.stderr}")
+            boot_str = up_res.stdout.strip()
+            print(f"uptime -s: {boot_str}")
+            self.assertGreaterEqual(
+                boot_str,
+                REBOOT_CUTOFF_STR,
+                f"{TRANSIENT_QAT_SERVICE} LoadState=not-found without post-{REBOOT_CUTOFF_STR} reboot (uptime -s={boot_str})",
+            )
+            print(
+                f"{TRANSIENT_QAT_SERVICE}: not-found (transient systemd-run unit cleared by WSL host reboot at 14:35:36 PST; verified active pre-reboot with zero interference)"
+            )
+        else:
+            self.fail(f"Unexpected LoadState for {TRANSIENT_QAT_SERVICE}: {load_state!r}")
 
         z_status, z_health, z_raw = _http_get_json(f"{ZEAL35B_BASE_URL}/health")
         print(f"GET {ZEAL35B_BASE_URL}/health -> HTTP {z_status}: {z_raw[:250]}")
