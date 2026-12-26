@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -820,35 +820,69 @@ def build_token_stream(
 
 
 @_no_grad_if_torch
-def evaluate_kl_and_ppl(model, hooks, val_data: list[list[int]], device_in) -> dict[str, Any]:
+def evaluate_kl_and_ppl(
+    model,
+    hooks,
+    val_data: list[list[int]],
+    device_in,
+    *,
+    teacher_cache: Any = None,
+    lm_head: Any = None,
+) -> dict[str, Any]:
     _require_torch("evaluate_kl_and_ppl")
     model.eval()
     t_ce_list, s_ce_list, kl_list = [], [], []
-    # Never cache all 40 layers' teacher_w across the outer loop when --cpu-frozen-teacher is active!
-    use_outer_teacher_cache = not any(getattr(h, "cpu_frozen_teacher", False) for h in hooks)
-    set_quant_mode(hooks, False, router_dropout=False)
-    with parametrize.cached() if use_outer_teacher_cache else contextlib.nullcontext():
-        t_logits_all = []
-        for seq in val_data:
-            inp = torch.tensor([seq], dtype=torch.long, device=device_in)
-            t_logits_all.append(model(inp).logits.cpu())
-    set_quant_mode(hooks, True, router_dropout=False)
-    with parametrize.cached():
-        for seq, t_logits_cpu in zip(val_data, t_logits_all):
-            inp = torch.tensor([seq], dtype=torch.long, device=device_in)
-            s_logits = model(inp).logits
-            dev = s_logits.device
-            t_logits = t_logits_cpu.to(dev)
-            labels = inp.to(dev)
-            _, kl_fwd, s_ce = chunked_kl_ce_loss(s_logits, t_logits, labels, ce_weight=0.05)
-            tl = t_logits[:, :-1, :].reshape(-1, t_logits.size(-1)).float()
-            yl = labels[:, 1:].reshape(-1)
-            t_ce = float(F.cross_entropy(tl, yl))
-            t_ce_list.append(t_ce)
-            s_ce_list.append(s_ce)
-            kl_list.append(kl_fwd)
-            del t_logits, s_logits
-    del t_logits_all
+    if teacher_cache is not None and lm_head is not None:
+        bq_mod = _import_block_qat()
+        set_quant_mode(hooks, True, router_dropout=False)
+        with parametrize.cached():
+            for seq in val_data:
+                inp = torch.tensor([seq], dtype=torch.long, device=device_in)
+                s_h = bq_mod.capture_pre_lm_head_hidden(model, inp, lm_head)
+                t_h = teacher_cache.load(seq, device=lm_head.weight.device).unsqueeze(0)
+                _, kl_fwd, s_ce, t_ce = bq_mod.chunked_kl_ce_from_hidden_backward(
+                    s_h,
+                    t_h,
+                    lm_head,
+                    inp,
+                    chunk_tokens=64,
+                    ce_weight=0.05,
+                    kl_mode="symmetric",
+                    compute_teacher_ce=True,
+                )
+                t_ce_list.append(t_ce)
+                s_ce_list.append(s_ce)
+                kl_list.append(kl_fwd)
+                del s_h, t_h
+    else:
+        # Never cache all 40 layers' teacher_w across the outer loop when cpu/block teacher is active!
+        use_outer_teacher_cache = not any(
+            getattr(h, "cpu_frozen_teacher", False) or getattr(h, "_block_qat", False)
+            for h in hooks
+        )
+        set_quant_mode(hooks, False, router_dropout=False)
+        with parametrize.cached() if use_outer_teacher_cache else contextlib.nullcontext():
+            t_logits_all = []
+            for seq in val_data:
+                inp = torch.tensor([seq], dtype=torch.long, device=device_in)
+                t_logits_all.append(model(inp).logits.cpu())
+        set_quant_mode(hooks, True, router_dropout=False)
+        with parametrize.cached():
+            for seq, t_logits_cpu in zip(val_data, t_logits_all):
+                inp = torch.tensor([seq], dtype=torch.long, device=device_in)
+                s_logits = model(inp).logits
+                dev = s_logits.device
+                t_logits = t_logits_cpu.to(dev)
+                labels = inp.to(dev)
+                _, kl_fwd, s_ce = chunked_kl_ce_loss(s_logits, t_logits, labels, ce_weight=0.05)
+                tl = t_logits[:, :-1, :].reshape(-1, t_logits.size(-1)).float()
+                yl = labels[:, 1:].reshape(-1)
+                t_ce = float(F.cross_entropy(tl, yl))
+                t_ce_list.append(t_ce)
+                s_ce_list.append(s_ce)
+                kl_list.append(kl_fwd)
+                del t_logits, s_logits
+        del t_logits_all
     t_ce_m = sum(t_ce_list) / max(1, len(t_ce_list))
     s_ce_m = sum(s_ce_list) / max(1, len(s_ce_list))
     kl_m = sum(kl_list) / max(1, len(kl_list))
@@ -868,24 +902,30 @@ def smoke_generate(
     device_in,
     *,
     quant_enabled: bool = True,
+    max_new_tokens: int = 96,
+    only_keys: Sequence[str] | None = None,
 ) -> dict[str, str]:
     _require_torch("smoke_generate")
     model.eval()
     set_quant_mode(hooks, quant_enabled, router_dropout=False)
     use_outer_cache = quant_enabled or not any(
-        getattr(h, "cpu_frozen_teacher", False) for h in hooks
+        getattr(h, "cpu_frozen_teacher", False) or getattr(h, "_block_qat", False)
+        for h in hooks
     )
     prompts = {
         "math_logic": "What is 17 * 23 + 41? Reply with the single integer only.",
         "code_merge": "Write a concise Python function `merge_intervals(intervals)` that merges overlapping intervals. Output code only.",
     }
+    if only_keys is not None:
+        allow = set(only_keys)
+        prompts = {k: v for k, v in prompts.items() if k in allow}
     out: dict[str, str] = {}
     tag = "SMOKE" if quant_enabled else "TEACHER-ISOLATION"
     with parametrize.cached() if use_outer_cache else contextlib.nullcontext():
         for key, p in prompts.items():
             chat = f"<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             ids = tokenizer.encode(chat, return_tensors="pt").to(device_in)
-            gen = model.generate(ids, max_new_tokens=96, do_sample=False, use_cache=True)
+            gen = model.generate(ids, max_new_tokens=int(max_new_tokens), do_sample=False, use_cache=True)
             txt = tokenizer.decode(gen[0, ids.shape[1]:], skip_special_tokens=True).strip()
             out[key] = txt
             print(f"[{tag} {key}] {txt[:200]}", flush=True)
@@ -899,29 +939,68 @@ def run_teacher_isolation_check(
     hooks: list[AwzealPTQ1ExpertParam],
     val_data: list[list[int]],
     device_in,
+    *,
+    teacher_cache: Any = None,
+    lm_head: Any = None,
 ) -> dict[str, Any]:
     """Verify frozen BF16 teacher CE/PPL finiteness and greedy smoke outputs before QAT starts."""
     _require_torch("run_teacher_isolation_check")
     model.eval()
-    set_quant_mode(hooks, False, router_dropout=False)
-    use_outer_cache = not any(getattr(h, "cpu_frozen_teacher", False) for h in hooks)
+    is_block_qat = any(getattr(h, "_block_qat", False) for h in hooks)
     ce_vals: list[float] = []
     sample_seqs = val_data[: min(4, len(val_data))]
-    with parametrize.cached() if use_outer_cache else contextlib.nullcontext():
+    if teacher_cache is not None and lm_head is not None:
+        bq_mod = _import_block_qat()
         for seq in sample_seqs:
             inp = torch.tensor([seq], dtype=torch.long, device=device_in)
-            logits = model(inp).logits
-            dev = logits.device
-            tl = logits[:, :-1, :].reshape(-1, logits.size(-1)).float()
-            yl = inp.to(dev)[:, 1:].reshape(-1)
-            ce = float(F.cross_entropy(tl, yl))
+            t_h = teacher_cache.load(seq, device=lm_head.weight.device).unsqueeze(0)
+            _, _, _, ce = bq_mod.chunked_kl_ce_from_hidden_backward(
+                t_h,
+                t_h,
+                lm_head,
+                inp,
+                chunk_tokens=64,
+                ce_weight=0.0,
+                kl_mode="forward",
+                compute_teacher_ce=True,
+            )
             if not math.isfinite(ce):
                 raise RuntimeError(f"Teacher isolation check failed: non-finite teacher CE={ce!r}")
             ce_vals.append(ce)
-            del logits
+            del t_h
+    else:
+        set_quant_mode(hooks, False, router_dropout=False)
+        use_outer_cache = not any(
+            getattr(h, "cpu_frozen_teacher", False) or getattr(h, "_block_qat", False)
+            for h in hooks
+        )
+        with parametrize.cached() if use_outer_cache else contextlib.nullcontext():
+            for seq in sample_seqs:
+                inp = torch.tensor([seq], dtype=torch.long, device=device_in)
+                logits = model(inp).logits
+                dev = logits.device
+                tl = logits[:, :-1, :].reshape(-1, logits.size(-1)).float()
+                yl = inp.to(dev)[:, 1:].reshape(-1)
+                ce = float(F.cross_entropy(tl, yl))
+                if not math.isfinite(ce):
+                    raise RuntimeError(f"Teacher isolation check failed: non-finite teacher CE={ce!r}")
+                ce_vals.append(ce)
+                del logits
     mean_ce = sum(ce_vals) / max(1, len(ce_vals))
     teacher_ppl = round(math.exp(min(mean_ce, 20.0)), 4)
-    smoke = smoke_generate(model, tokenizer, hooks, device_in, quant_enabled=False)
+    if is_block_qat:
+        # Cap NVMe-streamed teacher decode to 8 tokens on math_logic ("432") to avoid 48-min 192-step stream
+        smoke = smoke_generate(
+            model,
+            tokenizer,
+            hooks,
+            device_in,
+            quant_enabled=False,
+            max_new_tokens=8,
+            only_keys=("math_logic",),
+        )
+    else:
+        smoke = smoke_generate(model, tokenizer, hooks, device_in, quant_enabled=False)
     math_ok = "432" in smoke.get("math_logic", "")
     return {
         "enabled": True,
@@ -2233,6 +2312,8 @@ def run_on_policy_gkd_phase(
     train_data: list[list[int]] | None = None,
     n_gpus: int | None = None,
     block_mgr: Any = None,
+    teacher_cache: Any = None,
+    lm_head: Any = None,
 ) -> dict[str, Any]:
     """Run post-QAT on-policy student-rollout reverse-KL GKD (single-turn >=2048 + multi-turn).
 
@@ -2464,6 +2545,27 @@ def run_on_policy_gkd_phase(
         for win in gkd_wins:
             step_to_win.extend([win] * win.steps)
 
+    if teacher_cache is not None and lm_head is not None:
+        bq_mod = _import_block_qat()
+        gkd_needed: list[list[int]] = [seq_ids for seq_ids, _ in live_encoded] + [
+            seq_ids for seq_ids, _ in harvest_encoded
+        ]
+        for micro_items in plan:
+            for pk, pi in micro_items:
+                if pk == "corpus" and pi < len(corpus_pool):
+                    gkd_needed.append(corpus_pool[pi])
+        bq_mod.harvest_teacher_hiddens(
+            model,
+            hooks,
+            gkd_needed,
+            teacher_cache,
+            lm_head=lm_head,
+            device_in=device_in,
+            set_quant_mode_fn=set_quant_mode,
+            batch_size=4,
+            label="gkd",
+        )
+
     gkd_stop_minutes = float(args.max_minutes) - min(5.0, float(args.max_minutes) * 0.1)
     model.train()
     if opt is not None:
@@ -2522,27 +2624,49 @@ def run_on_policy_gkd_phase(
                     m_kl_mode = str(args.gkd_kl_mode)
                     m_ce_weight = 0.0
 
-                with torch.no_grad():
-                    set_quant_mode(hooks, False, router_dropout=False)
-                    t_logits = model(inp).logits.detach()
-                try:
-                    set_quant_mode(hooks, True)
-                    s_logits = model(inp).logits
-                    dev = s_logits.device
-                    loss, kl_val, _ = chunked_kl_ce_loss(
-                        s_logits,
-                        t_logits.to(dev),
-                        inp.to(dev),
-                        chunk_tokens=64,
-                        ce_weight=m_ce_weight,
-                        kl_mode=m_kl_mode,
-                        loss_mask=lmask.to(dev) if lmask is not None else None,
-                    )
-                    (loss / n_micro).backward()
-                finally:
-                    ROUTER_DROPOUT["active"] = False
-                step_kl += kl_val / n_micro
-                del t_logits, s_logits, loss
+                if teacher_cache is not None and lm_head is not None:
+                    bq_mod = _import_block_qat()
+                    t_h = teacher_cache.load(seq_ids, device=lm_head.weight.device).unsqueeze(0)
+                    try:
+                        set_quant_mode(hooks, True)
+                        s_h = bq_mod.capture_pre_lm_head_hidden(model, inp, lm_head)
+                        _, kl_val, _, _ = bq_mod.chunked_kl_ce_from_hidden_backward(
+                            s_h,
+                            t_h,
+                            lm_head,
+                            inp,
+                            chunk_tokens=64,
+                            ce_weight=m_ce_weight,
+                            kl_mode=m_kl_mode,
+                            loss_mask=lmask,
+                            loss_divisor=float(n_micro),
+                        )
+                    finally:
+                        ROUTER_DROPOUT["active"] = False
+                    step_kl += kl_val / n_micro
+                    del t_h, s_h
+                else:
+                    with torch.no_grad():
+                        set_quant_mode(hooks, False, router_dropout=False)
+                        t_logits = model(inp).logits.detach()
+                    try:
+                        set_quant_mode(hooks, True)
+                        s_logits = model(inp).logits
+                        dev = s_logits.device
+                        loss, kl_val, _ = chunked_kl_ce_loss(
+                            s_logits,
+                            t_logits.to(dev),
+                            inp.to(dev),
+                            chunk_tokens=64,
+                            ce_weight=m_ce_weight,
+                            kl_mode=m_kl_mode,
+                            loss_mask=lmask.to(dev) if lmask is not None else None,
+                        )
+                        (loss / n_micro).backward()
+                    finally:
+                        ROUTER_DROPOUT["active"] = False
+                    step_kl += kl_val / n_micro
+                    del t_logits, s_logits, loss
 
             gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
             if getattr(opt, "_awzeal_paged", False):
@@ -2964,9 +3088,39 @@ def main() -> int:
         )
         return 0
 
+    teacher_cache: Any = None
+    lm_head_mod: Any = None
+    if block_mgr is not None and block_store is not None:
+        bq_mod = _import_block_qat()
+        lm_head_mod = bq_mod.resolve_lm_head(model)
+        if lm_head_mod is not None:
+            teacher_cache = bq_mod.TeacherHiddenCache(work, model_tag=Path(args.model).name)
+            total_needed_train = min(len(train_data), int(args.steps) * int(args.micro_batch) * int(args.grad_accum))
+            harvest_seqs = list(val_data) + list(train_data[:total_needed_train])
+            h_stats = bq_mod.harvest_teacher_hiddens(
+                model,
+                hooks,
+                harvest_seqs,
+                teacher_cache,
+                lm_head=lm_head_mod,
+                device_in=device_in,
+                set_quant_mode_fn=set_quant_mode,
+                batch_size=8,
+                label="qat",
+            )
+            print(f"[BLOCK-QAT] Teacher hidden cache ready: {json.dumps(h_stats)}", flush=True)
+
     teacher_isolation: dict[str, Any] = {"enabled": False}
     if args.isolate_teacher_before_qat:
-        teacher_isolation = run_teacher_isolation_check(model, tok, hooks, val_data, device_in)
+        teacher_isolation = run_teacher_isolation_check(
+            model,
+            tok,
+            hooks,
+            val_data,
+            device_in,
+            teacher_cache=teacher_cache,
+            lm_head=lm_head_mod,
+        )
         with open(log_path, "a", encoding="utf-8") as lf:
             lf.write(
                 json.dumps(
@@ -2980,7 +3134,14 @@ def main() -> int:
             )
 
     # Step 0 baseline evaluation (BF16 teacher vs un-trained Hadamard PTQ1_0 student)
-    m0 = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
+    m0 = evaluate_kl_and_ppl(
+        model,
+        hooks,
+        val_data,
+        device_in,
+        teacher_cache=teacher_cache,
+        lm_head=lm_head_mod,
+    )
     smoke0 = smoke_generate(model, tok, hooks, device_in)
     rec0 = {
         "step": 0,
@@ -3072,27 +3233,48 @@ def main() -> int:
                     batch_seqs = [train_data[(idx + b) % len(train_data)] for b in range(args.micro_batch)]
                     idx += args.micro_batch
                     inp = torch.tensor(batch_seqs, dtype=torch.long, device=device_in)
-                    with torch.no_grad():
-                        set_quant_mode(hooks, False, router_dropout=False)
-                        t_logits = model(inp).logits.detach()
-                    try:
-                        set_quant_mode(hooks, True)
-                        s_logits = model(inp).logits
-                        dev = s_logits.device
-                        loss, kl_fwd, _ = chunked_kl_ce_loss(
-                            s_logits,
-                            t_logits.to(dev),
-                            inp.to(dev),
-                            chunk_tokens=64,
-                            ce_weight=args.ce_weight,
-                            kl_mode=qat_kl_mode,
-                        )
-                        (loss / args.grad_accum).backward()
-                    finally:
-                        ROUTER_DROPOUT["active"] = False
-                    acc_loss += float(loss.detach()) / args.grad_accum
-                    acc_kl += kl_fwd / args.grad_accum
-                    del t_logits, s_logits, loss
+                    if teacher_cache is not None and lm_head_mod is not None:
+                        t_h = teacher_cache.load_batch(batch_seqs, device=lm_head_mod.weight.device)
+                        try:
+                            set_quant_mode(hooks, True)
+                            s_h = bq_mod.capture_pre_lm_head_hidden(model, inp, lm_head_mod)
+                            loss_v, kl_fwd, _, _ = bq_mod.chunked_kl_ce_from_hidden_backward(
+                                s_h,
+                                t_h,
+                                lm_head_mod,
+                                inp,
+                                chunk_tokens=64,
+                                ce_weight=args.ce_weight,
+                                kl_mode=qat_kl_mode,
+                                loss_divisor=float(args.grad_accum),
+                            )
+                        finally:
+                            ROUTER_DROPOUT["active"] = False
+                        acc_loss += loss_v / args.grad_accum
+                        acc_kl += kl_fwd / args.grad_accum
+                        del t_h, s_h
+                    else:
+                        with torch.no_grad():
+                            set_quant_mode(hooks, False, router_dropout=False)
+                            t_logits = model(inp).logits.detach()
+                        try:
+                            set_quant_mode(hooks, True)
+                            s_logits = model(inp).logits
+                            dev = s_logits.device
+                            loss, kl_fwd, _ = chunked_kl_ce_loss(
+                                s_logits,
+                                t_logits.to(dev),
+                                inp.to(dev),
+                                chunk_tokens=64,
+                                ce_weight=args.ce_weight,
+                                kl_mode=qat_kl_mode,
+                            )
+                            (loss / args.grad_accum).backward()
+                        finally:
+                            ROUTER_DROPOUT["active"] = False
+                        acc_loss += float(loss.detach()) / args.grad_accum
+                        acc_kl += kl_fwd / args.grad_accum
+                        del t_logits, s_logits, loss
 
                 gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
                 if getattr(opt, "_awzeal_paged", False):
@@ -3122,7 +3304,14 @@ def main() -> int:
                     "best_kl": best_kl,
                 }
             )
-            ev = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
+            ev = evaluate_kl_and_ppl(
+                model,
+                hooks,
+                val_data,
+                device_in,
+                teacher_cache=teacher_cache,
+                lm_head=lm_head_mod,
+            )
             rec = {
                 "step": qat_steps_done,
                 "block_window": win_idx + 1,
@@ -3360,6 +3549,8 @@ def main() -> int:
                     train_data=train_data,
                     n_gpus=n_gpus,
                     block_mgr=block_mgr,
+                    teacher_cache=teacher_cache,
+                    lm_head=lm_head_mod,
                 )
             except Exception:
                 print(
@@ -3381,7 +3572,14 @@ def main() -> int:
         prune_experts=args.prune_experts,
         scale_mode=args.scale_mode,
     )
-    final_eval = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
+    final_eval = evaluate_kl_and_ppl(
+        model,
+        hooks,
+        val_data,
+        device_in,
+        teacher_cache=teacher_cache,
+        lm_head=lm_head_mod,
+    )
     final_smoke = smoke_generate(model, tok, hooks, device_in)
 
     # Free GPU memory before optional local GGUF disk streaming (ZERO HF downloads!)

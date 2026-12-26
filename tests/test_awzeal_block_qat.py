@@ -109,3 +109,66 @@ def test_cluster_cli_accepts_block_qat_and_resume_flags() -> None:
     assert ns.block_qat_steps_per_block == 36
     assert ns.resume is True
     assert ns.gkd_multi_turn is True
+
+
+def test_teacher_hidden_cache_key_determinism(tmp_path: Path) -> None:
+    c1 = bq.TeacherHiddenCache(tmp_path, model_tag="Qwen4-35B-A3B")
+    c2 = bq.TeacherHiddenCache(tmp_path, model_tag="Qwen4-35B-A3B")
+    c3 = bq.TeacherHiddenCache(tmp_path, model_tag="OtherModel")
+    k1 = c1.seq_key([1, 2, 3, 4096, 248046])
+    k2 = c2.seq_key([1, 2, 3, 4096, 248046])
+    k3 = c3.seq_key([1, 2, 3, 4096, 248046])
+    k4 = c1.seq_key([1, 2, 3, 4097, 248046])
+    assert k1 == k2
+    assert len(k1) == 24
+    assert k1 != k3
+    assert k1 != k4
+    assert c1.has([1, 2, 3]) is False
+
+
+def test_chunked_kl_ce_from_hidden_backward_exact_equivalence() -> None:
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(7)
+    B, L, D, V = 2, 17, 16, 64
+    lm_head = torch.nn.Linear(D, V, bias=False)
+    for p in lm_head.parameters():
+        p.requires_grad_(False)
+    labels = torch.randint(0, V, (B, L))
+    t_h = torch.randn(B, L, D)
+    s_h_base = torch.randn(B, L, D)
+
+    for kl_mode in ("symmetric", "reverse", "forward"):
+        s_h_ref = s_h_base.clone().detach().requires_grad_(True)
+        s_h_new = s_h_base.clone().detach().requires_grad_(True)
+        mask = torch.tensor([[0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1]] * B, dtype=torch.float32)
+
+        s_logits = lm_head(s_h_ref)
+        with torch.no_grad():
+            t_logits = lm_head(t_h)
+        loss_ref, kl_ref, ce_ref = cluster.chunked_kl_ce_loss(
+            s_logits,
+            t_logits,
+            labels,
+            chunk_tokens=5,
+            ce_weight=0.05,
+            kl_mode=kl_mode,
+            loss_mask=mask,
+        )
+        (loss_ref / 4.0).backward()
+
+        loss_new, kl_new, ce_new, _ = bq.chunked_kl_ce_from_hidden_backward(
+            s_h_new,
+            t_h,
+            lm_head,
+            labels,
+            chunk_tokens=5,
+            ce_weight=0.05,
+            kl_mode=kl_mode,
+            loss_mask=mask,
+            loss_divisor=4.0,
+        )
+        assert abs(float(loss_ref.detach()) - loss_new) < 1e-5
+        assert abs(kl_ref - kl_new) < 1e-5
+        assert abs(ce_ref - ce_new) < 1e-5
+        assert torch.allclose(s_h_ref.grad, s_h_new.grad, atol=1e-5, rtol=1e-4)
+
