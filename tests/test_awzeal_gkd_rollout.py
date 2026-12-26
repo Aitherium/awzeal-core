@@ -1791,3 +1791,66 @@ def test_v22_recipe_cli_accepts_target_arch_and_managed_gkd_flags() -> None:
     assert ns.cpu_frozen_teacher is True
 
 
+def test_cli_main_uses_check_health_detail_and_saves_rollouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_jsonl = tmp_path / "gkd_live_rollouts.jsonl"
+    stats_json = tmp_path / "gkd_rollouts_stats.json"
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return self._raw
+
+    def _fake_urlopen(req: Any, timeout: float = 15.0) -> _FakeResp:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith("/health"):
+            return _FakeResp({"status": "ok", "gguf": "/models/pre_gkd_student.gguf"})
+        return _FakeResp({
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Checking constraints.",
+                        "content": "Final answer.",
+                    },
+                }
+            ]
+        })
+
+    monkeypatch.setattr(gkd.urllib.request, "urlopen", _fake_urlopen)
+    rc = gkd._cli_main([
+        "--awzeal-url", "http://127.0.0.1:18124",
+        "--model", "aitherzeal-35b-pre-gkd",
+        "--prompt-suite", "thinking_loops",
+        "--max-tokens", "256",
+        "--out-jsonl", str(out_jsonl),
+        "--stats-json", str(stats_json),
+    ])
+    assert rc == 0
+    assert out_jsonl.is_file()
+    assert stats_json.is_file()
+    loaded = gkd.load_rollout_results_jsonl(out_jsonl)
+    assert len(loaded) >= 1
+
+    def _bad_urlopen(req: Any, timeout: float = 15.0) -> _FakeResp:
+        return _FakeResp({"status": "loading"})
+
+    monkeypatch.setattr(gkd.urllib.request, "urlopen", _bad_urlopen)
+    with pytest.raises(RuntimeError, match="health check failed"):
+        gkd._cli_main([
+            "--awzeal-url", "http://127.0.0.1:18124",
+            "--out-jsonl", str(tmp_path / "bad.jsonl"),
+        ])
+
+
+

@@ -1723,7 +1723,11 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     ns = ap.parse_args(argv)
 
     client = AwzealDRolloutClient(ns.awzeal_url, ns.model, timeout=int(ns.timeout))
-    health = client.check_health()
+    ok, health, detail = client.check_health_detail()
+    if not ok:
+        raise RuntimeError(
+            f"[GKD-COLLECT] awzeal-d health check failed at {ns.awzeal_url}: {detail}"
+        )
     print(f"[GKD-COLLECT] awzeal-d healthy: gguf={health.get('gguf')!r}", flush=True)
     live, _harvest, stats = collect_awzeal_d_rollout_results(
         client,
