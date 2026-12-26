@@ -2624,6 +2624,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--max-minutes", type=float, default=240.0, help="Hard wall-clock stop before budget cap")
     ap.add_argument("--quant-policy", default="qwen4-mote-ptq1", choices=("qwen4-mote-ptq1", "qwen4-mote-ptq1-pruned", "dense-ptq1", "qwen4-mote-pq2", "deepseek-mote-ptq1"))
+    ap.add_argument(
+        "--target-arch",
+        default="qwen4_moe",
+        help="Declarative recipe target architecture identifier (e.g. qwen4_moe, qwen4, qwen35)",
+    )
     ap.add_argument("--hadamard-block", type=int, default=512)
     ap.add_argument("--group-size", type=int, default=128, help="PTQ1_0 quantization group size (128)")
     ap.add_argument("--ggml-type", type=int, default=143, help="Packed GGML tensor type (143 = PTQ1_0)")
@@ -3165,6 +3170,7 @@ def main() -> int:
         out_gguf_sha256=out_gguf_sha256,
         gguf_verification=gguf_verification,
     )
+    summary["target_arch"] = str(args.target_arch)
     (work / "qat_final_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (work / "QAT_COMPLETE").write_text(
         json.dumps({"status": "ok", "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}),

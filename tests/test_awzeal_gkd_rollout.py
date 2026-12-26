@@ -1743,3 +1743,51 @@ def test_resolve_low_vram_offload_policy_auto_enables_on_48gb_clusters() -> None
     assert cluster.compute_layer_shard_counts(40, 4, balanced=True) == [10, 10, 10, 10]
     assert cluster.compute_layer_shard_counts(40, 4, balanced=False) == [11, 11, 10, 8]
 
+
+def test_v22_recipe_cli_accepts_target_arch_and_managed_gkd_flags() -> None:
+    ns = cluster.build_arg_parser().parse_args([
+        "--model", "/workspace/models/Qwen4-35B-A3B",
+        "--corpus-jsonl", "/workspace/corpus/active_corpus.jsonl",
+        "--work-dir", "/workspace/qat_run",
+        "--steps", "360",
+        "--micro-batch", "2",
+        "--grad-accum", "4",
+        "--seq-len", "2048",
+        "--lr-weights", "0.00015",
+        "--lr-scales", "0.0008",
+        "--eval-every", "20",
+        "--save-every", "90",
+        "--max-minutes", "240.0",
+        "--quant-policy", "qwen4-mote-ptq1",
+        "--ce-weight", "0.05",
+        "--hadamard-block", "512",
+        "--chunked-h2d-mb", "16",
+        "--target-arch", "qwen4_moe",
+        "--scale-mode", "trained",
+        "--router-dropout", "0.08",
+        "--gradient-checkpointing",
+        "--isolate-teacher-before-qat",
+        "--on-policy-gkd",
+        "--gkd-steps", "100",
+        "--gkd-rollout-max-tokens", "2048",
+        "--gkd-kl-mode", "reverse",
+        "--gkd-prompt-suite", "thinking_and_agent_turn_loops",
+        "--gkd-rollout-backend", "awzeal_d",
+        "--gkd-multi-turn",
+        "--gkd-max-turns", "6",
+        "--gkd-harvest-log", "/workspace/corpus/awzeal_loop_steer_harvest.jsonl",
+        "--gkd-awzeal-bin", "/workspace/awzeal-core/rust/awzeal-d/target/release/awzeal-d",
+        "--gkd-awzeal-lib", "/workspace/awzeal-core/build/libawzeal_qwen4_v2.so",
+        "--gkd-awzeal-gpu", "3",
+        "--gkd-reserve-minutes", "45.0",
+        "--gkd-seq-cap", "4096",
+        "--local-base-gguf", "/workspace/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf",
+        "--out-gguf-name", "AitherZeal-35B-v2.2-PTQ1_0-MoTE.gguf",
+        "--cpu-frozen-teacher",
+    ])
+    assert ns.target_arch == "qwen4_moe"
+    assert ns.gkd_rollout_backend == "awzeal_d"
+    assert ns.gkd_multi_turn is True
+    assert ns.cpu_frozen_teacher is True
+
+
