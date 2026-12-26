@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -373,12 +374,22 @@ class SafetensorsIndex:
         from safetensors import safe_open
 
         path = self.shard_path(key)
+        dev_str = str(device or "cpu")
+        if dev_str != "cpu":
+            try:
+                with safe_open(str(path), framework="pt", device=dev_str) as sf:
+                    t = sf.get_tensor(key)
+                if dtype is not None and t.dtype != dtype:
+                    t = t.to(dtype=dtype)
+                return t
+            except (RuntimeError, ValueError, TypeError):
+                pass
         with safe_open(str(path), framework="pt", device="cpu") as sf:
             t = sf.get_tensor(key)
         if dtype is not None and t.dtype != dtype:
             t = t.to(dtype=dtype)
-        if str(device) != "cpu":
-            t = t.to(device=device, non_blocking=False)
+        if dev_str != "cpu":
+            t = t.to(device=dev_str, non_blocking=False)
         return t
 
 
@@ -780,6 +791,13 @@ def load_model_block_qat_streaming(
             elif buf.device.type != "meta":
                 mod._buffers[bname] = buf.to(device=buf_dev)
 
+    t_pass1 = time.monotonic()
+    print(
+        f"[BLOCK-QAT] Pass 1 dense loaded: dense={loaded_dense_bytes / 1024**3:.2f} GiB, "
+        f"mmap_cpu={mmap_cpu_bytes / 1024**3:.2f} GiB, ckpt_buffers={loaded_ckpt_buffers}, "
+        f"routed_experts={len(expert_specs)}",
+        flush=True,
+    )
     if unresolved_meta_params:
         print(
             f"[BLOCK-QAT] Note: {len(unresolved_meta_params)} meta param(s) absent from safetensors "
@@ -795,14 +813,23 @@ def load_model_block_qat_streaming(
             model.tie_weights()
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
             print(f"[BLOCK-QAT] tie_weights skipped: {exc}", flush=True)
+    print(f"[BLOCK-QAT] Meta buffers + tie_weights done in {time.monotonic() - t_pass1:.2f}s", flush=True)
+
+    # Shared immutable initial PTQ1 cache (deterministic from untouched HF weights + hadamard/group)
+    init_cache_dir = sf_index.model_dir / f".awzeal_ptq1_init_h{hadamard_block}_g{group_size}"
+    try:
+        init_cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        init_cache_dir = None  # type: ignore[assignment]
 
     # Second pass: stream each routed MoE expert tensor 1-by-1 -> 2-bit packed trits + fp32 scales
     hooks: list[Any] = []
     meta_records: list[dict[str, Any]] = []
     layer_entries: dict[int, list[dict[str, Any]]] = {}
     packed_total_bytes = 0
+    t_pass2 = time.monotonic()
 
-    for mod_name, mod, pname, shape, sf_key, k_axis in expert_specs:
+    for exp_idx, (mod_name, mod, pname, shape, sf_key, k_axis) in enumerate(expert_specs, start=1):
         full_name = f"{mod_name}.{pname}"
         lid = extract_layer_id(full_name)
         rot_shape = (
@@ -811,35 +838,73 @@ def load_model_block_qat_streaming(
             else shape
         )
 
+        te0 = time.monotonic()
+        t_load_s = 0.0
+        t_scale_s = 0.0
+        t_pack_s = 0.0
+        src_tag = "fresh"
+
         cached = store.load_packed_trits_and_scale(full_name, device=target_device) if resume else None
         if cached is not None:
             packed_trits = cached["packed_trits"]
             scale_t = cached["scale"]
+            src_tag = "resume_cache"
+            t_load_s = time.monotonic() - te0
         else:
-            w_init = store.load_shadow(full_name, sf_key, device=target_device, dtype=torch.bfloat16)
-            with torch.no_grad():
-                w_rot_in = (
-                    w_init.transpose(k_axis, -1).contiguous()
-                    if (k_axis != -1 and k_axis != (w_init.ndim - 1))
-                    else w_init
-                )
-                chunks = []
-                step_e = 32 if w_rot_in.ndim == 3 and w_rot_in.shape[0] >= 32 else max(1, w_rot_in.shape[0])
-                for i in range(0, w_rot_in.shape[0], step_e):
-                    wc = w_rot_in[i : i + step_e].detach().float()
-                    wc_rot = fwht_fn(wc, hadamard_block)
-                    wg = wc_rot.reshape(*wc_rot.shape[:-1], wc_rot.shape[-1] // group_size, group_size)
-                    chunks.append((wg.abs().mean(dim=-1, keepdim=True).clamp(min=1e-5) * 1.35).to(torch.float32))
-                scale_t = torch.cat(chunks, dim=0).to(device=target_device)
-                packed_trits = _quantize_to_packed_trits(
-                    w_init,
-                    scale_t,
-                    k_axis=k_axis,
-                    hadamard_block=hadamard_block,
-                    group_size=group_size,
-                    fwht_fn=fwht_fn,
-                )
-            del w_init
+            init_p = (
+                init_cache_dir / f"{store._safe_stem(full_name)}.pt"
+                if init_cache_dir is not None and not store.has_shadow(full_name)
+                else None
+            )
+            if init_p is not None and init_p.is_file():
+                doc = torch.load(str(init_p), map_location="cpu", weights_only=True)
+                packed_trits = doc["packed_trits"].to(device=target_device)
+                scale_t = doc["scale"].to(device=target_device, dtype=torch.float32)
+                src_tag = "init_cache"
+                t_load_s = time.monotonic() - te0
+            else:
+                w_init = store.load_shadow(full_name, sf_key, device=target_device, dtype=torch.bfloat16)
+                t_load_s = time.monotonic() - te0
+                ts0 = time.monotonic()
+                with torch.no_grad():
+                    w_rot_in = (
+                        w_init.transpose(k_axis, -1).contiguous()
+                        if (k_axis != -1 and k_axis != (w_init.ndim - 1))
+                        else w_init
+                    )
+                    chunks = []
+                    step_e = 32 if w_rot_in.ndim == 3 and w_rot_in.shape[0] >= 32 else max(1, w_rot_in.shape[0])
+                    for i in range(0, w_rot_in.shape[0], step_e):
+                        wc = w_rot_in[i : i + step_e].detach().float()
+                        wc_rot = fwht_fn(wc, hadamard_block)
+                        wg = wc_rot.reshape(*wc_rot.shape[:-1], wc_rot.shape[-1] // group_size, group_size)
+                        chunks.append((wg.abs().mean(dim=-1, keepdim=True).clamp(min=1e-5) * 1.35).to(torch.float32))
+                    scale_t = torch.cat(chunks, dim=0).to(device=target_device)
+                    t_scale_s = time.monotonic() - ts0
+                    tp0 = time.monotonic()
+                    packed_trits = _quantize_to_packed_trits(
+                        w_init,
+                        scale_t,
+                        k_axis=k_axis,
+                        hadamard_block=hadamard_block,
+                        group_size=group_size,
+                        fwht_fn=fwht_fn,
+                    )
+                    t_pack_s = time.monotonic() - tp0
+                del w_init
+                if init_p is not None:
+                    try:
+                        tmp_ip = init_p.with_suffix(".pt.tmp")
+                        torch.save(
+                            {
+                                "packed_trits": packed_trits.detach().to(device="cpu", dtype=torch.uint8).contiguous(),
+                                "scale": scale_t.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+                            },
+                            str(tmp_ip),
+                        )
+                        os.replace(str(tmp_ip), str(init_p))
+                    except OSError:
+                        pass
 
         packed_total_bytes += packed_trits.nbytes
         # Replace meta parameter with a 0-element placeholder on target_device until block activation
@@ -873,6 +938,14 @@ def load_model_block_qat_streaming(
         hook._ste_apply_fn = ste_apply_fn
 
         parametrize.register_parametrization(mod, pname, hook, unsafe=True)
+        if exp_idx <= 3 or exp_idx % 10 == 0 or exp_idx == len(expert_specs):
+            print(
+                f"[BLOCK-QAT] Expert {exp_idx}/{len(expert_specs)} ({src_tag}) "
+                f"L{lid} {pname} dev={packed_trits.device} "
+                f"load={t_load_s:.2f}s scale={t_scale_s:.2f}s pack={t_pack_s:.2f}s "
+                f"tot={time.monotonic() - t_pass2:.1f}s",
+                flush=True,
+            )
         hooks.append(hook)
         meta_records.append(
             {

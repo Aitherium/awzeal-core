@@ -2860,6 +2860,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    import faulthandler as _faulthandler
+    import signal as _signal
+
+    _faulthandler.enable(all_threads=True)
+    if hasattr(_signal, "SIGUSR1"):
+        _faulthandler.register(_signal.SIGUSR1, all_threads=True, chain=False)
     args = build_arg_parser().parse_args()
     assert_single_process_env()
     _require_torch("awzeal_qwen4_qat_cluster.main")
