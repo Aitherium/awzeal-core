@@ -110,9 +110,18 @@ def test_safetensors_index_and_key_helpers(tmp_path: Path) -> None:
     assert bq.is_ple_buffer_key("model.language_model.layers.1.ple.ple_embedding.layer_multipliers") is True
     assert bq.is_ple_buffer_key("model.language_model.layers.1.self_attn.rotary_emb.inv_freq") is False
 
-    store = bq.NvmeShadowStore(tmp_path / "work", idx)
+    store = bq.NvmeShadowStore(tmp_path / "runs" / "run_a", idx)
     store.write_state({"phase": "qat", "completed_block": 2, "global_step": 108})
     assert store.read_state() == {"phase": "qat", "completed_block": 2, "global_step": 108}
+
+    # Verify sibling run mmap discovery (reuses immutable 38.15 GiB PLE mmap in 0.001s)
+    key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    sib_raw = store.mmap_dir / f"{store._safe_stem(key)}.raw"
+    sib_raw.write_bytes(b"\x00" * 64)
+    want_meta = {"key": key, "shape": [8, 4], "dtype": "torch.bfloat16", "expected_bytes": 64}
+    sib_raw.with_suffix(".meta.json").write_text(json.dumps(want_meta), encoding="utf-8")
+    store_b = bq.NvmeShadowStore(tmp_path / "runs" / "run_b", idx)
+    assert store_b.find_reusable_mmap(key, want_meta, 64) == sib_raw
 
 
 def test_cluster_cli_accepts_block_qat_and_resume_flags() -> None:

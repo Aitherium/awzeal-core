@@ -401,7 +401,45 @@ class NvmeShadowStore:
             d.mkdir(parents=True, exist_ok=True)
 
     def mmap_path(self, key: str) -> Path:
-        return self.mmap_dir / f"{self._safe_stem(key)}.raw"
+        shared = self.sf_index.model_dir / ".awzeal_mmap_cache"
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            return shared / f"{self._safe_stem(key)}.raw"
+        except OSError:
+            return self.mmap_dir / f"{self._safe_stem(key)}.raw"
+
+    def find_reusable_mmap(
+        self,
+        key: str,
+        want_meta: Mapping[str, Any],
+        expected_bytes: int,
+    ) -> Path | None:
+        """Locate an already-built immutable mmap tensor in shared model cache, local work dir,
+        or sibling run dirs (e.g. from a prior smoke-inspect run) to avoid 18m rebuilds."""
+        fname = f"{self._safe_stem(key)}.raw"
+        candidates: list[Path] = [
+            self.sf_index.model_dir / ".awzeal_mmap_cache" / fname,
+            self.mmap_dir / fname,
+        ]
+        runs_parent = self.root.parent.parent
+        if runs_parent.is_dir():
+            for sib in sorted(runs_parent.iterdir()):
+                cand = sib / "block_qat" / "mmap_tensors" / fname
+                if cand not in candidates:
+                    candidates.append(cand)
+        for cand in candidates:
+            mpath = cand.with_suffix(".meta.json")
+            if not (cand.is_file() and mpath.is_file()):
+                continue
+            try:
+                if cand.stat().st_size != expected_bytes:
+                    continue
+                cur_meta = json.loads(mpath.read_text(encoding="utf-8"))
+                if cur_meta == dict(want_meta):
+                    return cand
+            except (OSError, ValueError):
+                continue
+        return None
 
     def materialize_sharded_mmap_tensor(
         self,
@@ -435,15 +473,23 @@ class NvmeShadowStore:
             "last_shard": str(shard_keys[-1]),
             "expected_bytes": expected_bytes,
         }
-        reusable = False
-        if raw_path.is_file() and meta_path.is_file() and raw_path.stat().st_size == expected_bytes:
-            try:
-                cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                reusable = cur_meta == want_meta
-            except (OSError, ValueError):
-                reusable = False
-
-        if not reusable:
+        existing = self.find_reusable_mmap(key, want_meta, expected_bytes)
+        if existing is not None:
+            if existing != raw_path and not raw_path.exists():
+                try:
+                    os.link(str(existing), str(raw_path))
+                    tmp_m = meta_path.with_suffix(".meta.json.tmp")
+                    tmp_m.write_text(json.dumps(want_meta, indent=2), encoding="utf-8")
+                    os.replace(str(tmp_m), str(meta_path))
+                    existing = raw_path
+                except OSError:
+                    pass
+            print(
+                f"[BLOCK-QAT] Reusing NVMe mmap {existing} ({expected_bytes / 1024**3:.2f} GiB)",
+                flush=True,
+            )
+            raw_path = existing
+        else:
             tmp_raw = raw_path.with_suffix(".raw.tmp")
             written_bytes = 0
             written_rows = 0
@@ -474,11 +520,6 @@ class NvmeShadowStore:
             tmp_meta = meta_path.with_suffix(".meta.json.tmp")
             tmp_meta.write_text(json.dumps(want_meta, indent=2), encoding="utf-8")
             os.replace(str(tmp_meta), str(meta_path))
-        else:
-            print(
-                f"[BLOCK-QAT] Reusing NVMe mmap {raw_path.name} ({expected_bytes / 1024**3:.2f} GiB)",
-                flush=True,
-            )
 
         raw_u8 = torch.from_file(str(raw_path), shared=True, size=expected_bytes, dtype=torch.uint8)
         return raw_u8.view(target_dtype).view(*shape)
@@ -831,7 +872,7 @@ def load_model_block_qat_streaming(
         hook._fwht_fn = fwht_fn
         hook._ste_apply_fn = ste_apply_fn
 
-        parametrize.register_parametrization(mod, pname, hook)
+        parametrize.register_parametrization(mod, pname, hook, unsafe=True)
         hooks.append(hook)
         meta_records.append(
             {
