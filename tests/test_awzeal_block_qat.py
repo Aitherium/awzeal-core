@@ -172,3 +172,39 @@ def test_chunked_kl_ce_from_hidden_backward_exact_equivalence() -> None:
         assert abs(ce_ref - ce_new) < 1e-5
         assert torch.allclose(s_h_ref.grad, s_h_new.grad, atol=1e-5, rtol=1e-4)
 
+
+def test_precollected_rollouts_jsonl_roundtrip(tmp_path: Path) -> None:
+    import awzeal_gkd_rollout as gkd
+
+    sample = [
+        gkd.RolloutResult(
+            messages=[
+                {"role": "user", "content": "Solve primes"},
+                {"role": "assistant", "reasoning_content": "step 1", "content": "2, 3, 5"},
+            ],
+            tools=[{"type": "function", "function": {"name": "sieve_primes"}}],
+            finish_reasons=["stop"],
+            source="live_multi_turn",
+            task_id="agent_primes_sieve_cn",
+            turns=2,
+            loop_captured=True,
+        )
+    ]
+    out_p = gkd.save_rollout_results_jsonl(tmp_path / "live.jsonl", sample)
+    loaded = gkd.load_rollout_results_jsonl(out_p)
+    assert len(loaded) == 1
+    assert loaded[0].task_id == "agent_primes_sieve_cn"
+    assert loaded[0].loop_captured is True
+    assert loaded[0].finish_reasons == ["stop"]
+    assert loaded[0].tools == sample[0].tools
+
+    ns = cluster.build_arg_parser().parse_args([
+        "--model", "/workspace/models/Qwen4-35B-A3B",
+        "--corpus-jsonl", "/workspace/corpus/active_corpus.jsonl",
+        "--stop-after-pre-gkd",
+        "--gkd-live-rollouts-jsonl", str(out_p),
+    ])
+    assert ns.stop_after_pre_gkd is True
+    assert ns.gkd_live_rollouts_jsonl == str(out_p)
+
+

@@ -1641,5 +1641,111 @@ def add_gkd_cli_args(ap: Any) -> Any:
         default=0.35,
         help="Learning-rate multiplier relative to base QAT LR during GKD phase",
     )
+    ap.add_argument(
+        "--gkd-live-rollouts-jsonl",
+        default="",
+        help="Optional pre-collected awzeal-d live RolloutResult JSONL (enables offline --network=none GKD)",
+    )
+    ap.add_argument(
+        "--stop-after-pre-gkd",
+        action="store_true",
+        help="Export post-QAT pre_gkd_student.gguf and exit cleanly so host awzeal-d can collect GKD rollouts",
+    )
     return ap
+
+
+def save_rollout_results_jsonl(path: Path | str, results: Sequence[RolloutResult]) -> Path:
+    """Persist collected `RolloutResult` trajectories atomically as JSONL."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for r in results:
+            rec = {
+                "messages": list(r.messages),
+                "tools": list(r.tools),
+                "finish_reasons": list(r.finish_reasons),
+                "source": str(r.source),
+                "task_id": str(r.task_id),
+                "turns": int(r.turns),
+                "loop_captured": bool(r.loop_captured),
+            }
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(str(tmp), str(dst))
+    return dst
+
+
+def load_rollout_results_jsonl(path: Path | str) -> list[RolloutResult]:
+    """Load pre-collected `RolloutResult` trajectories from JSONL."""
+    src = Path(path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Pre-collected GKD rollouts JSONL not found: {src}")
+    out: list[RolloutResult] = []
+    with open(src, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            if not isinstance(rec, Mapping):
+                continue
+            msgs = rec.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                continue
+            out.append(
+                RolloutResult(
+                    messages=list(msgs),
+                    tools=list(rec.get("tools") or []),
+                    finish_reasons=[str(x) for x in (rec.get("finish_reasons") or [])],
+                    source=str(rec.get("source") or "precollected"),
+                    task_id=str(rec.get("task_id") or ""),
+                    turns=int(rec.get("turns") or 1),
+                    loop_captured=bool(rec.get("loop_captured", False)),
+                )
+            )
+    return out
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    """Standalone pure-stdlib host CLI to collect raw-weight awzeal-d GKD rollouts."""
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Collect raw-weight awzeal-d GKD rollouts to JSONL")
+    ap.add_argument("--awzeal-url", required=True, help="Base URL of live awzeal-d (AWZEAL_LOOP_STEER=0)")
+    ap.add_argument("--model", default="aitherzeal-35b", help="Served model ID")
+    ap.add_argument("--prompt-suite", default="thinking_and_agent_turn_loops")
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--multi-turn", action="store_true")
+    ap.add_argument("--max-turns", type=int, default=6)
+    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--out-jsonl", required=True)
+    ap.add_argument("--stats-json", default="")
+    ns = ap.parse_args(argv)
+
+    client = AwzealDRolloutClient(ns.awzeal_url, ns.model, timeout=int(ns.timeout))
+    health = client.check_health()
+    print(f"[GKD-COLLECT] awzeal-d healthy: gguf={health.get('gguf')!r}", flush=True)
+    live, _harvest, stats = collect_awzeal_d_rollout_results(
+        client,
+        prompt_suite=str(ns.prompt_suite),
+        rollout_max_tokens=int(ns.max_tokens),
+        multi_turn_enabled=bool(ns.multi_turn),
+        max_turns=int(ns.max_turns),
+        harvest_log_path=None,
+    )
+    if not live:
+        raise RuntimeError("[GKD-COLLECT] Collected 0 live rollouts from awzeal-d")
+    out_p = save_rollout_results_jsonl(ns.out_jsonl, live)
+    stats_doc = {"out_jsonl": str(out_p), "live_count": len(live), **stats}
+    if ns.stats_json:
+        sp = Path(ns.stats_json)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps(stats_doc, indent=2) + "\n", encoding="utf-8")
+    print(f"[GKD-COLLECT] Saved {len(live)} rollouts -> {out_p}: {json.dumps(stats)}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
+
 

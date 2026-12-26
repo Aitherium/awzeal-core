@@ -2337,8 +2337,36 @@ def run_on_policy_gkd_phase(
     live_results: list[Any] = []
     harvest_results: list[Any] = []
     rollout_stats: dict[str, Any] = {"backend": backend, "seq_cap": seq_cap}
+    precollected_path = str(getattr(args, "gkd_live_rollouts_jsonl", "") or "").strip()
 
-    if backend == "awzeal_d":
+    if precollected_path:
+        live_results = gkd_mod.load_rollout_results_jsonl(Path(precollected_path))
+        rollout_stats["sidecar_mode"] = "precollected_host_awzeal_d"
+        rollout_stats["live_rollouts_jsonl"] = precollected_path
+        rollout_stats["live_rollouts_loaded"] = len(live_results)
+        if harvest_path is not None and harvest_path.is_file():
+            harvested, h_stats = gkd_mod.load_loop_steer_harvest_with_stats(harvest_path)
+            rollout_stats["harvest_raw_rows"] = h_stats["raw_rows"]
+            rollout_stats["harvest_dedup_dropped"] = h_stats["dedup_dropped"]
+            for rec in harvested:
+                harvest_results.append(
+                    gkd_mod.RolloutResult(
+                        messages=rec["messages"],
+                        tools=list(rec.get("tools") or []),
+                        finish_reasons=list(rec.get("finish_reasons") or []),
+                        source=str(rec.get("source") or "harvest"),
+                        task_id=str(rec.get("req_id") or ""),
+                        turns=sum(1 for m in rec["messages"] if m.get("role") == "assistant") or 1,
+                        loop_captured=True,
+                    )
+                )
+            rollout_stats["harvest_records"] = len(harvest_results)
+        print(
+            f"[GKD] Loaded {len(live_results)} pre-collected host awzeal-d rollouts from "
+            f"{precollected_path} (+{len(harvest_results)} harvest records)",
+            flush=True,
+        )
+    elif backend == "awzeal_d":
         _, _, norm_awzeal_url = parse_awzeal_url(args.gkd_awzeal_url)
         client = gkd_mod.AwzealDRolloutClient(
             norm_awzeal_url,
@@ -3110,49 +3138,74 @@ def main() -> int:
             )
             print(f"[BLOCK-QAT] Teacher hidden cache ready: {json.dumps(h_stats)}", flush=True)
 
-    teacher_isolation: dict[str, Any] = {"enabled": False}
-    if args.isolate_teacher_before_qat:
-        teacher_isolation = run_teacher_isolation_check(
+    baseline_path = work / "step0_baseline.json"
+    resumed_baseline: dict[str, Any] = {}
+    if bool(getattr(args, "resume", False)) and baseline_path.is_file():
+        try:
+            resumed_baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            resumed_baseline = {}
+
+    if resumed_baseline and isinstance(resumed_baseline.get("step0_eval"), dict):
+        teacher_isolation = dict(resumed_baseline.get("teacher_isolation") or {"enabled": False})
+        m0 = dict(resumed_baseline["step0_eval"])
+        smoke0 = dict(resumed_baseline.get("step0_smoke") or {})
+        print(f"[RESUME] Loaded persisted step-0 baseline: {json.dumps(m0)}", flush=True)
+    else:
+        teacher_isolation = {"enabled": False}
+        if args.isolate_teacher_before_qat:
+            teacher_isolation = run_teacher_isolation_check(
+                model,
+                tok,
+                hooks,
+                val_data,
+                device_in,
+                teacher_cache=teacher_cache,
+                lm_head=lm_head_mod,
+            )
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(
+                    json.dumps(
+                        {
+                            "phase": "teacher_isolation",
+                            "elapsed_s": round(time.monotonic() - t_start, 1),
+                            **teacher_isolation,
+                        }
+                    )
+                    + "\n"
+                )
+
+        # Step 0 baseline evaluation (BF16 teacher vs un-trained Hadamard PTQ1_0 student)
+        m0 = evaluate_kl_and_ppl(
             model,
-            tok,
             hooks,
             val_data,
             device_in,
             teacher_cache=teacher_cache,
             lm_head=lm_head_mod,
         )
+        smoke0 = smoke_generate(model, tok, hooks, device_in)
+        rec0 = {
+            "step": 0,
+            "elapsed_s": round(time.monotonic() - t_start, 1),
+            "teacher_lora_release": str(args.teacher_lora_release or ""),
+            **m0,
+            "smoke": smoke0,
+        }
+        print(f"[STEP 0 BASELINE] {json.dumps(m0)}", flush=True)
         with open(log_path, "a", encoding="utf-8") as lf:
-            lf.write(
-                json.dumps(
-                    {
-                        "phase": "teacher_isolation",
-                        "elapsed_s": round(time.monotonic() - t_start, 1),
-                        **teacher_isolation,
-                    }
-                )
-                + "\n"
-            )
-
-    # Step 0 baseline evaluation (BF16 teacher vs un-trained Hadamard PTQ1_0 student)
-    m0 = evaluate_kl_and_ppl(
-        model,
-        hooks,
-        val_data,
-        device_in,
-        teacher_cache=teacher_cache,
-        lm_head=lm_head_mod,
-    )
-    smoke0 = smoke_generate(model, tok, hooks, device_in)
-    rec0 = {
-        "step": 0,
-        "elapsed_s": round(time.monotonic() - t_start, 1),
-        "teacher_lora_release": str(args.teacher_lora_release or ""),
-        **m0,
-        "smoke": smoke0,
-    }
-    print(f"[STEP 0 BASELINE] {json.dumps(m0)}", flush=True)
-    with open(log_path, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps(rec0) + "\n")
+            lf.write(json.dumps(rec0) + "\n")
+        baseline_path.write_text(
+            json.dumps(
+                {
+                    "teacher_isolation": teacher_isolation,
+                    "step0_eval": m0,
+                    "step0_smoke": smoke0,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     warmup = min(40, max(5, args.steps // 12))
 
@@ -3490,40 +3543,91 @@ def main() -> int:
     pre_gkd_man_path: Path | None = None
     pre_gkd_gguf: Path | None = None
     gkd_summary: dict[str, Any] = {"enabled": False}
+    stop_after_pre_gkd = bool(getattr(args, "stop_after_pre_gkd", False))
+    precollected_gkd = str(getattr(args, "gkd_live_rollouts_jsonl", "") or "").strip()
 
-    if args.on_policy_gkd and int(args.gkd_steps) > 0:
+    if stop_after_pre_gkd and block_mgr is not None and block_store is not None:
+        st_now = block_store.read_state()
+        c_win = int(st_now.get("completed_qat_windows", 0))
+        t_win = int(st_now.get("total_qat_windows", 0))
+        if t_win > 0 and c_win < t_win:
+            print(
+                f"[PRE-GKD PAUSE] QAT checkpoint saved at window {c_win}/{t_win}; "
+                "re-run with --resume to finish remaining QAT windows before GKD.",
+                flush=True,
+            )
+            return 0
+
+    if (args.on_policy_gkd and int(args.gkd_steps) > 0) or stop_after_pre_gkd:
         if block_mgr is not None:
             block_mgr.deactivate_block(save_opt=False)
         pre_gkd_dir = work / "export_pre_gkd"
-        print("[QAT] Exporting post-QAT student weights -> export_pre_gkd before on-policy GKD...", flush=True)
-        pre_gkd_man_path = export_experts_safetensors(
-            model,
-            hooks,
-            meta_records,
-            pre_gkd_dir,
-            quant_policy=f"{args.quant_policy}-kl-qat",
-            hadamard_block=args.hadamard_block,
-            prune_experts=args.prune_experts,
-            scale_mode=args.scale_mode,
+        existing_pre_man = pre_gkd_dir / "qwen4_ptq1_experts.json"
+        existing_pre_gguf = work / "pre_gkd_student.gguf"
+        reuse_pre = (
+            bool(getattr(args, "resume", False))
+            and bool(precollected_gkd)
+            and existing_pre_man.is_file()
+            and (not args.local_base_gguf or existing_pre_gguf.is_file())
         )
-        (pre_gkd_dir / "PRE_GKD_EXPORT_OK.json").write_text(
-            json.dumps(
-                {
-                    "status": "ok",
-                    "qat_steps_completed": qat_steps_done,
-                    "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
-                    "manifest": str(pre_gkd_man_path),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        if args.local_base_gguf and Path(args.local_base_gguf).exists():
-            pre_gkd_gguf = work / "pre_gkd_student.gguf"
-            patch_base_gguf_with_ptq1(Path(args.local_base_gguf), pre_gkd_man_path, pre_gkd_gguf)
+        if reuse_pre:
+            pre_gkd_man_path = existing_pre_man
+            pre_gkd_gguf = existing_pre_gguf if existing_pre_gguf.is_file() else None
+            print(
+                f"[QAT] Reusing persisted pre-GKD export ({pre_gkd_man_path}) for Phase 3 GKD.",
+                flush=True,
+            )
+        else:
+            print("[QAT] Exporting post-QAT student weights -> export_pre_gkd before on-policy GKD...", flush=True)
+            pre_gkd_man_path = export_experts_safetensors(
+                model,
+                hooks,
+                meta_records,
+                pre_gkd_dir,
+                quant_policy=f"{args.quant_policy}-kl-qat",
+                hadamard_block=args.hadamard_block,
+                prune_experts=args.prune_experts,
+                scale_mode=args.scale_mode,
+            )
+            (pre_gkd_dir / "PRE_GKD_EXPORT_OK.json").write_text(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "qat_steps_completed": qat_steps_done,
+                        "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+                        "manifest": str(pre_gkd_man_path),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            if args.local_base_gguf and Path(args.local_base_gguf).exists():
+                pre_gkd_gguf = work / "pre_gkd_student.gguf"
+                patch_base_gguf_with_ptq1(Path(args.local_base_gguf), pre_gkd_man_path, pre_gkd_gguf)
+
+        if stop_after_pre_gkd:
+            (work / "PRE_GKD_READY.json").write_text(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "qat_steps_completed": qat_steps_done,
+                        "pre_gkd_manifest": str(pre_gkd_man_path),
+                        "pre_gkd_gguf": str(pre_gkd_gguf) if pre_gkd_gguf else "",
+                        "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            print(
+                f"[PRE-GKD STOP] Exported {pre_gkd_gguf or pre_gkd_man_path}; exiting cleanly for host awzeal-d rollouts.",
+                flush=True,
+            )
+            return 0
 
         if (
-            str(args.gkd_rollout_backend).lower() == "awzeal_d"
+            not precollected_gkd
+            and str(args.gkd_rollout_backend).lower() == "awzeal_d"
             and str(getattr(args, "gkd_awzeal_bin", "") or "").strip()
             and (pre_gkd_gguf is None or not pre_gkd_gguf.is_file())
         ):
