@@ -217,6 +217,8 @@ class AwzealPTQ1ExpertParam(_NN_MODULE_BASE):
         return out.to(orig_dtype)
 
     def forward(self, W: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_block_qat", False):
+            return _import_block_qat().block_hook_forward(self, W)
         if not self.quant_enabled:
             if self.frozen_teacher:
                 if self._cpu_teacher_w is not None:
@@ -238,6 +240,10 @@ class AwzealPTQ1ExpertParam(_NN_MODULE_BASE):
         scale_mode: str = "refit",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return (trits int8 [-1,0,+1], scales float16) in Hadamard-rotated [..., K] layout."""
+        if getattr(self, "_block_qat", False) and getattr(self, "_block_mgr", None) is not None:
+            return self._block_mgr.export_hook_rotated_ternary_and_scales(
+                self, W, scale_mode=scale_mode
+            )
         transposed = (self.k_axis != -1 and self.k_axis != (W.ndim - 1))
         w = W.detach().float()
         if transposed:
@@ -2203,6 +2209,14 @@ def _import_gkd_rollout():
     return gkd_mod
 
 
+def _import_block_qat():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import awzeal_block_qat as bq_mod
+    return bq_mod
+
+
 def run_on_policy_gkd_phase(
     model,
     tokenizer,
@@ -2218,6 +2232,7 @@ def run_on_policy_gkd_phase(
     pre_gkd_gguf: Path | None = None,
     train_data: list[list[int]] | None = None,
     n_gpus: int | None = None,
+    block_mgr: Any = None,
 ) -> dict[str, Any]:
     """Run post-QAT on-policy student-rollout reverse-KL GKD (single-turn >=2048 + multi-turn).
 
@@ -2422,9 +2437,10 @@ def run_on_policy_gkd_phase(
         raise RuntimeError("[GKD] No valid assistant-masked rollout sequences produced for GKD!")
 
     gkd_lr_w, gkd_lr_s = compute_gkd_lrs(args.lr_weights, args.lr_scales, args.gkd_lr_scale)
-    opt.param_groups[0]["lr"] = gkd_lr_w
-    if len(opt.param_groups) > 1:
-        opt.param_groups[1]["lr"] = gkd_lr_s
+    if opt is not None:
+        opt.param_groups[0]["lr"] = gkd_lr_w
+        if len(opt.param_groups) > 1:
+            opt.param_groups[1]["lr"] = gkd_lr_s
 
     plan = build_gkd_microbatch_plan(
         n_live=len(live_encoded),
@@ -2437,109 +2453,134 @@ def run_on_policy_gkd_phase(
         seed=42,
     )
 
+    step_to_win: list[Any] = []
+    if block_mgr is not None:
+        bq_mod = _import_block_qat()
+        gkd_wins = bq_mod.plan_layer_blocks(
+            block_mgr.layer_entries.keys(),
+            block_size=max(1, int(getattr(args, "block_qat_layers", 8))),
+            total_steps=len(plan),
+        )
+        for win in gkd_wins:
+            step_to_win.extend([win] * win.steps)
+
     gkd_stop_minutes = float(args.max_minutes) - min(5.0, float(args.max_minutes) * 0.1)
     model.train()
-    opt.zero_grad(set_to_none=True)
+    if opt is not None:
+        opt.zero_grad(set_to_none=True)
     steps_done = 0
     kl_history: list[float] = []
     micro_counts = {"live": 0, "harvest": 0, "corpus": 0}
 
-    for g_step, micro_items in enumerate(plan, start=1):
-        if (time.monotonic() - t_start) / 60.0 >= gkd_stop_minutes:
-            print(
-                f"[GKD] Reached stop margin ({gkd_stop_minutes:.1f}m / {args.max_minutes:.1f}m) "
-                f"at gkd_step={g_step}; reserving time for final export.",
-                flush=True,
-            )
-            break
+    try:
+        for g_step, micro_items in enumerate(plan, start=1):
+            if (time.monotonic() - t_start) / 60.0 >= gkd_stop_minutes:
+                print(
+                    f"[GKD] Reached stop margin ({gkd_stop_minutes:.1f}m / {args.max_minutes:.1f}m) "
+                    f"at gkd_step={g_step}; reserving time for final export.",
+                    flush=True,
+                )
+                break
 
-        step_t0 = time.monotonic()
-        mult = gkd_step_lr_mult(g_step, len(plan))
-        opt.param_groups[0]["lr"] = gkd_lr_w * mult
-        if len(opt.param_groups) > 1:
-            opt.param_groups[1]["lr"] = gkd_lr_s * mult
-
-        n_micro = max(1, len(micro_items))
-        step_kl = 0.0
-        step_seq_toks = 0
-        step_asst_toks = 0
-
-        for pool_kind, pool_idx in micro_items:
-            micro_counts[pool_kind] = micro_counts.get(pool_kind, 0) + 1
-            if pool_kind == "corpus":
-                seq_ids = corpus_pool[pool_idx]
-                inp = torch.tensor([seq_ids], dtype=torch.long, device=device_in)
-                lmask = None
-                step_seq_toks += len(seq_ids)
-                step_asst_toks += len(seq_ids)
-                m_kl_mode = "symmetric"
-                m_ce_weight = float(args.ce_weight)
+            step_t0 = time.monotonic()
+            mult = gkd_step_lr_mult(g_step, len(plan))
+            if block_mgr is not None and g_step - 1 < len(step_to_win):
+                win = step_to_win[g_step - 1]
+                w_params, s_params, opt = block_mgr.activate_block(
+                    win.block_idx,
+                    win.layer_ids,
+                    lr_scale=float(args.gkd_lr_scale) * mult,
+                )
+                opt.zero_grad(set_to_none=True)
             else:
-                src_pool = live_encoded if pool_kind == "live" else harvest_encoded
-                seq_ids, seq_mask = src_pool[pool_idx]
-                inp = torch.tensor([seq_ids], dtype=torch.long, device=device_in)
-                lmask = torch.tensor([seq_mask], dtype=torch.float32, device=device_in)
-                step_seq_toks += len(seq_ids)
-                step_asst_toks += int(sum(seq_mask))
-                m_kl_mode = str(args.gkd_kl_mode)
-                m_ce_weight = 0.0
+                opt.param_groups[0]["lr"] = gkd_lr_w * mult
+                if len(opt.param_groups) > 1:
+                    opt.param_groups[1]["lr"] = gkd_lr_s * mult
 
-            with torch.no_grad():
-                set_quant_mode(hooks, False, router_dropout=False)
-                t_logits = model(inp).logits.detach()
-            try:
-                set_quant_mode(hooks, True)
-                s_logits = model(inp).logits
-                dev = s_logits.device
-                loss, kl_val, _ = chunked_kl_ce_loss(
-                    s_logits,
-                    t_logits.to(dev),
-                    inp.to(dev),
-                    chunk_tokens=64,
-                    ce_weight=m_ce_weight,
-                    kl_mode=m_kl_mode,
-                    loss_mask=lmask.to(dev) if lmask is not None else None,
-                )
-                (loss / n_micro).backward()
-            finally:
-                ROUTER_DROPOUT["active"] = False
-            step_kl += kl_val / n_micro
-            del t_logits, s_logits, loss
+            n_micro = max(1, len(micro_items))
+            step_kl = 0.0
+            step_seq_toks = 0
+            step_asst_toks = 0
 
-        gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
-        if getattr(opt, "_awzeal_paged", False):
-            torch.cuda.empty_cache()
-        opt.step()
-        opt.zero_grad(set_to_none=True)
+            for pool_kind, pool_idx in micro_items:
+                micro_counts[pool_kind] = micro_counts.get(pool_kind, 0) + 1
+                if pool_kind == "corpus":
+                    seq_ids = corpus_pool[pool_idx]
+                    inp = torch.tensor([seq_ids], dtype=torch.long, device=device_in)
+                    lmask = None
+                    step_seq_toks += len(seq_ids)
+                    step_asst_toks += len(seq_ids)
+                    m_kl_mode = "symmetric"
+                    m_ce_weight = float(args.ce_weight)
+                else:
+                    src_pool = live_encoded if pool_kind == "live" else harvest_encoded
+                    seq_ids, seq_mask = src_pool[pool_idx]
+                    inp = torch.tensor([seq_ids], dtype=torch.long, device=device_in)
+                    lmask = torch.tensor([seq_mask], dtype=torch.float32, device=device_in)
+                    step_seq_toks += len(seq_ids)
+                    step_asst_toks += int(sum(seq_mask))
+                    m_kl_mode = str(args.gkd_kl_mode)
+                    m_ce_weight = 0.0
 
-        steps_done += 1
-        kl_history.append(step_kl)
-        dt = time.monotonic() - step_t0
-
-        if g_step <= 5 or g_step % 10 == 0 or g_step == len(plan):
-            print(
-                f"[GKD {g_step:4d}/{len(plan)}] kl_{args.gkd_kl_mode}={step_kl:.5f} "
-                f"lr={opt.param_groups[0]['lr']:.2e} seq_toks={step_seq_toks} "
-                f"asst_toks={step_asst_toks} gnorm={gnorm:.2f} dt={dt:.2f}s "
-                f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
-                flush=True,
-            )
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(
-                    json.dumps(
-                        {
-                            "phase": "on_policy_gkd",
-                            "gkd_step": g_step,
-                            "kl_mode": args.gkd_kl_mode,
-                            "gkd_kl": round(step_kl, 6),
-                            "lr_weights": round(float(opt.param_groups[0]["lr"]), 10),
-                            "seq_toks": step_seq_toks,
-                            "asst_toks": step_asst_toks,
-                            "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
-                        }
+                with torch.no_grad():
+                    set_quant_mode(hooks, False, router_dropout=False)
+                    t_logits = model(inp).logits.detach()
+                try:
+                    set_quant_mode(hooks, True)
+                    s_logits = model(inp).logits
+                    dev = s_logits.device
+                    loss, kl_val, _ = chunked_kl_ce_loss(
+                        s_logits,
+                        t_logits.to(dev),
+                        inp.to(dev),
+                        chunk_tokens=64,
+                        ce_weight=m_ce_weight,
+                        kl_mode=m_kl_mode,
+                        loss_mask=lmask.to(dev) if lmask is not None else None,
                     )
-                    + "\n"
+                    (loss / n_micro).backward()
+                finally:
+                    ROUTER_DROPOUT["active"] = False
+                step_kl += kl_val / n_micro
+                del t_logits, s_logits, loss
+
+            gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+            if getattr(opt, "_awzeal_paged", False):
+                torch.cuda.empty_cache()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+
+            steps_done += 1
+            kl_history.append(step_kl)
+            dt = time.monotonic() - step_t0
+
+            if g_step <= 5 or g_step % 10 == 0 or g_step == len(plan):
+                print(
+                    f"[GKD {g_step:4d}/{len(plan)}] kl_{args.gkd_kl_mode}={step_kl:.5f} "
+                    f"lr={opt.param_groups[0]['lr']:.2e} seq_toks={step_seq_toks} "
+                    f"asst_toks={step_asst_toks} gnorm={gnorm:.2f} dt={dt:.2f}s "
+                    f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
+                    flush=True,
                 )
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(
+                        json.dumps(
+                            {
+                                "phase": "on_policy_gkd",
+                                "gkd_step": g_step,
+                                "kl_mode": args.gkd_kl_mode,
+                                "gkd_kl": round(step_kl, 6),
+                                "lr_weights": round(float(opt.param_groups[0]["lr"]), 10),
+                                "seq_toks": step_seq_toks,
+                                "asst_toks": step_asst_toks,
+                                "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+                            }
+                        )
+                        + "\n"
+                    )
+    finally:
+        if block_mgr is not None:
+            block_mgr.deactivate_block(save_opt=False)
 
     return {
         "enabled": True,
@@ -2640,6 +2681,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--frozen-teacher", action="store_true", help="Keep frozen BF16 teacher weights (default ON unless --no-frozen-teacher)")
     ap.add_argument("--no-frozen-teacher", action="store_true", help="Disable frozen BF16 teacher buffer on smaller VRAM boxes")
     ap.add_argument("--paged-adamw", action="store_true", help="Use bitsandbytes PagedAdamW8bit (auto-enabled on multi-GPU boxes with <64 GiB/GPU)")
+    ap.add_argument(
+        "--block-qat-layers",
+        type=int,
+        default=0,
+        help="Enable NVMe-backed block-coordinate QAT with N active layers/block (0=disabled; e.g. 8 on 121 GiB GB10, 2 on 32 GiB 5090)",
+    )
+    ap.add_argument(
+        "--block-qat-steps-per-block",
+        type=int,
+        default=0,
+        help="Steps per active layer block before rotating (0=auto balanced 2-cycle schedule)",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume NVMe block-coordinate QAT/GKD from work_dir/block_qat/block_qat_state.json",
+    )
     ap.add_argument("--dry-inspect", action="store_true", help="Inspect wrapped expert modules and exit")
     _import_gkd_rollout().add_gkd_cli_args(ap)
     return ap
@@ -2734,116 +2792,164 @@ def main() -> int:
     cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=True, local_files_only=True)
     auto_cls, meta_model = _resolve_auto_cls_and_meta(cfg)
 
-    single_gpu_gb10 = (
-        n_gpus == 1
-        and (torch.cuda.get_device_properties(0).total_memory / 1024**3) >= 110.0
-    )
-    if single_gpu_gb10:
-        del meta_model
-        # Load onto CPU single-threaded (avoids transformers 5.x multi-thread CUDA copy
-        # deadlock on GB10 unified memory), then move parameters to cuda:0 in <=16 MB
-        # chunks so co-resident live inference (the serving process) never starves H2D copies.
-        os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
-        model = auto_cls.from_pretrained(
-            args.model,
-            dtype=torch.bfloat16,
-            device_map=None,
-            low_cpu_mem_usage=True,
-            trust_remote_code=True,
-            local_files_only=True,
-            use_kernels=False,
-        )
-        t_mv = time.monotonic()
-        chunk_bytes = max(1, int(args.chunked_h2d_mb)) * 1024 * 1024
-        with torch.no_grad():
-            for _pname, _p in model.named_parameters():
-                if _p.device.type == "cuda":
-                    continue
-                if _p.nbytes <= chunk_bytes or _p.ndim == 0:
-                    _p.data = _p.data.to("cuda:0")
-                else:
-                    dst = torch.empty(_p.shape, dtype=_p.dtype, device="cuda:0")
-                    row_bytes = max(1, _p.nbytes // max(1, _p.shape[0]))
-                    step_rows = max(1, chunk_bytes // row_bytes)
-                    for s in range(0, _p.shape[0], step_rows):
-                        e = min(s + step_rows, _p.shape[0])
-                        dst[s:e].copy_(_p.data[s:e])
-                    _p.data = dst
-            for _bname, _b in model.named_buffers():
-                if _b.device.type != "cuda":
-                    _b.data = _b.data.to("cuda:0")
-        torch.cuda.synchronize()
-        print(
-            f"[QAT] Moved single-GPU model to cuda:0 in {time.monotonic()-t_mv:.1f}s "
-            f"(chunked 16MB H2D, VRAM={round(torch.cuda.memory_allocated(0) / 1024**3, 2)} GiB)",
-            flush=True,
-        )
-    else:
-        use_balanced_shards = bool(gpu_vram_gib) and min(gpu_vram_gib) < 45.0
-        dmap = build_device_map_from_meta(
-            meta_model,
-            max(1, n_gpus),
-            pin_cpu_modules=True,
-            balanced=use_balanced_shards,
-        )
-        del meta_model
-        cpu_entries = [k for k, v in dmap.items() if v == "cpu"]
-        print(
-            f"[QAT] Meta-discovered {n_gpus}-GPU shard map ({len(dmap)} entries, "
-            f"CPU-pinned={cpu_entries[:6]})",
-            flush=True,
-        )
-        model = auto_cls.from_pretrained(
-            args.model,
-            dtype=torch.bfloat16,
-            device_map=dmap,
-            trust_remote_code=True,
-            local_files_only=True,
-            use_kernels=False,
-        )
-        pin_ple_embedding_to_cpu(model, buffer_device=_resolve_input_device(model))
-        if n_gpus > 0:
-            print(
-                "[QAT] Post-load VRAM (GiB):",
-                [round(torch.cuda.memory_allocated(i) / 1024**3, 2) for i in range(n_gpus)],
-                flush=True,
-            )
+    block_qat_layers = max(0, int(getattr(args, "block_qat_layers", 0) or 0))
+    block_mgr: Any = None
+    block_store: Any = None
 
-    model.config.use_cache = False
-    use_gc = bool(args.gradient_checkpointing) or n_gpus > 1 or int(args.seq_len) >= 1024
-    if use_gc:
+    if block_qat_layers > 0:
+        del meta_model
+        bq_mod = _import_block_qat()
+        sf_idx = bq_mod.SafetensorsIndex.from_model_dir(args.model)
+        block_store = bq_mod.NvmeShadowStore(work, sf_idx)
+        target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        model, hooks, meta_records, layer_entries = bq_mod.load_model_block_qat_streaming(
+            auto_cls,
+            cfg,
+            args.model,
+            block_store,
+            hadamard_block=args.hadamard_block,
+            group_size=int(args.group_size),
+            fwht_fn=fwht_last_dim,
+            ste_apply_fn=_HadamardPTQ1STE.apply,
+            hook_cls=AwzealPTQ1ExpertParam,
+            target_device=target_dev,
+            resume=bool(getattr(args, "resume", False)),
+        )
+        block_mgr = bq_mod.BlockQatManager(
+            layer_entries,
+            block_store,
+            lr_weights=args.lr_weights,
+            lr_scales=args.lr_scales,
+            use_paged_adamw=True,
+        )
+        for h in hooks:
+            h._block_mgr = block_mgr
+        mem_est = bq_mod.estimate_block_qat_memory_gib(
+            n_layers=max(1, len(layer_entries)),
+            block_size=block_qat_layers,
+        )
+        print(
+            f"[BLOCK-QAT] Enabled (layers/block={block_qat_layers}, total_layers={len(layer_entries)}, "
+            f"est_peak_gib={mem_est['peak_total_gib']}): {json.dumps(mem_est)}",
+            flush=True,
+        )
+        model.config.use_cache = False
         if hasattr(model, "gradient_checkpointing_enable"):
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
-
-    device_in = _resolve_input_device(model)
-    if args.prune_experts > 0:
-        calibrate_and_prune_moe_experts(
-            model,
-            train_data,
-            device_in,
-            keep_experts=args.prune_experts,
-            max_calib_seqs=args.prune_calibration_seqs,
-            work_dir=work,
-        )
-
-    if args.quant_policy == "dense-ptq1":
-        hooks, meta_records = wrap_dense_ffn_ptq1(
-            model,
-            hadamard_block=args.hadamard_block,
-            group_size=int(args.group_size),
-            frozen_teacher=(not args.no_frozen_teacher),
-            cpu_frozen_teacher=bool(args.cpu_frozen_teacher),
-        )
+        device_in = _resolve_input_device(model)
     else:
-        hooks, meta_records = wrap_qwen4_moe_experts(
-            model,
-            hadamard_block=args.hadamard_block,
-            group_size=int(args.group_size),
-            frozen_teacher=(not args.no_frozen_teacher),
-            cpu_frozen_teacher=bool(args.cpu_frozen_teacher),
+        single_gpu_gb10 = (
+            n_gpus == 1
+            and (torch.cuda.get_device_properties(0).total_memory / 1024**3) >= 110.0
         )
+        if single_gpu_gb10:
+            del meta_model
+            # Load onto CPU single-threaded (avoids transformers 5.x multi-thread CUDA copy
+            # deadlock on GB10 unified memory), then move parameters to cuda:0 in <=16 MB
+            # chunks so co-resident live inference (the serving process) never starves H2D copies.
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+            model = auto_cls.from_pretrained(
+                args.model,
+                dtype=torch.bfloat16,
+                device_map=None,
+                low_cpu_mem_usage=True,
+                trust_remote_code=True,
+                local_files_only=True,
+                use_kernels=False,
+            )
+            t_mv = time.monotonic()
+            chunk_bytes = max(1, int(args.chunked_h2d_mb)) * 1024 * 1024
+            with torch.no_grad():
+                for _pname, _p in model.named_parameters():
+                    if _p.device.type == "cuda":
+                        continue
+                    if _p.nbytes <= chunk_bytes or _p.ndim == 0:
+                        _p.data = _p.data.to("cuda:0")
+                    else:
+                        dst = torch.empty(_p.shape, dtype=_p.dtype, device="cuda:0")
+                        row_bytes = max(1, _p.nbytes // max(1, _p.shape[0]))
+                        step_rows = max(1, chunk_bytes // row_bytes)
+                        for s in range(0, _p.shape[0], step_rows):
+                            e = min(s + step_rows, _p.shape[0])
+                            dst[s:e].copy_(_p.data[s:e])
+                        _p.data = dst
+                for _bname, _b in model.named_buffers():
+                    if _b.device.type != "cuda":
+                        _b.data = _b.data.to("cuda:0")
+            torch.cuda.synchronize()
+            print(
+                f"[QAT] Moved single-GPU model to cuda:0 in {time.monotonic()-t_mv:.1f}s "
+                f"(chunked 16MB H2D, VRAM={round(torch.cuda.memory_allocated(0) / 1024**3, 2)} GiB)",
+                flush=True,
+            )
+        else:
+            use_balanced_shards = bool(gpu_vram_gib) and min(gpu_vram_gib) < 45.0
+            dmap = build_device_map_from_meta(
+                meta_model,
+                max(1, n_gpus),
+                pin_cpu_modules=True,
+                balanced=use_balanced_shards,
+            )
+            del meta_model
+            cpu_entries = [k for k, v in dmap.items() if v == "cpu"]
+            print(
+                f"[QAT] Meta-discovered {n_gpus}-GPU shard map ({len(dmap)} entries, "
+                f"CPU-pinned={cpu_entries[:6]})",
+                flush=True,
+            )
+            model = auto_cls.from_pretrained(
+                args.model,
+                dtype=torch.bfloat16,
+                device_map=dmap,
+                trust_remote_code=True,
+                local_files_only=True,
+                use_kernels=False,
+            )
+            pin_ple_embedding_to_cpu(model, buffer_device=_resolve_input_device(model))
+            if n_gpus > 0:
+                print(
+                    "[QAT] Post-load VRAM (GiB):",
+                    [round(torch.cuda.memory_allocated(i) / 1024**3, 2) for i in range(n_gpus)],
+                    flush=True,
+                )
+
+        model.config.use_cache = False
+        use_gc = bool(args.gradient_checkpointing) or n_gpus > 1 or int(args.seq_len) >= 1024
+        if use_gc:
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+
+        device_in = _resolve_input_device(model)
+        if args.prune_experts > 0:
+            calibrate_and_prune_moe_experts(
+                model,
+                train_data,
+                device_in,
+                keep_experts=args.prune_experts,
+                max_calib_seqs=args.prune_calibration_seqs,
+                work_dir=work,
+            )
+
+        if args.quant_policy == "dense-ptq1":
+            hooks, meta_records = wrap_dense_ffn_ptq1(
+                model,
+                hadamard_block=args.hadamard_block,
+                group_size=int(args.group_size),
+                frozen_teacher=(not args.no_frozen_teacher),
+                cpu_frozen_teacher=bool(args.cpu_frozen_teacher),
+            )
+        else:
+            hooks, meta_records = wrap_qwen4_moe_experts(
+                model,
+                hadamard_block=args.hadamard_block,
+                group_size=int(args.group_size),
+                frozen_teacher=(not args.no_frozen_teacher),
+                cpu_frozen_teacher=bool(args.cpu_frozen_teacher),
+            )
     assert len(hooks) > 0, f"No tensors were wrapped for policy={args.quant_policy}! Inspect model.named_modules()."
     if args.router_dropout > 0.0:
         attach_router_dropout(model, args.router_dropout)
@@ -2851,8 +2957,9 @@ def main() -> int:
         print(
             f"[DRY-INSPECT] OK — wrapped {len(hooks)} expert tensors "
             f"(scale_mode={args.scale_mode}, router_dropout={args.router_dropout}, "
-            f"cpu_frozen_teacher={args.cpu_frozen_teacher}, on_policy_gkd={args.on_policy_gkd}, "
-            f"gkd_backend={args.gkd_rollout_backend}). Sample: {meta_records[:6]}",
+            f"cpu_frozen_teacher={args.cpu_frozen_teacher}, block_qat_layers={block_qat_layers}, "
+            f"on_policy_gkd={args.on_policy_gkd}, gkd_backend={args.gkd_rollout_backend}). "
+            f"Sample: {meta_records[:6]}",
             flush=True,
         )
         return 0
@@ -2886,40 +2993,6 @@ def main() -> int:
     with open(log_path, "a", encoding="utf-8") as lf:
         lf.write(json.dumps(rec0) + "\n")
 
-    # Separate weight params vs scale params for AdamW8bit
-    w_params = []
-    s_params = []
-    for mod in model.modules():
-        if parametrize.is_parametrized(mod):
-            for plist in mod.parametrizations.values():
-                if isinstance(plist[0], AwzealPTQ1ExpertParam):
-                    w_params.append(plist.original)
-                    s_params.append(plist[0].scale)
-
-    try:
-        import bitsandbytes as bnb
-        if use_paged_adamw and hasattr(bnb.optim, "PagedAdamW8bit"):
-            opt = bnb.optim.PagedAdamW8bit(
-                [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
-                weight_decay=0.0,
-            )
-            opt._awzeal_paged = True
-            print(f"[QAT] Using bitsandbytes PagedAdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
-        else:
-            opt = bnb.optim.AdamW8bit(
-                [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
-                weight_decay=0.0,
-            )
-            opt._awzeal_paged = False
-            print(f"[QAT] Using bitsandbytes AdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
-    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
-        print(f"[QAT] AdamW8bit unavailable ({exc}), falling back to AdamW", flush=True)
-        opt = torch.optim.AdamW(
-            [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
-            weight_decay=0.0,
-        )
-        opt._awzeal_paged = False
-
     warmup = min(40, max(5, args.steps // 12))
 
     def lr_mult(step: int) -> float:
@@ -2927,8 +3000,6 @@ def main() -> int:
             return float(step + 1) / float(warmup)
         prog = (step - warmup) / float(max(1, args.steps - warmup))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_mult)
 
     qat_stop_minutes = compute_qat_stop_minutes(
         args.max_minutes,
@@ -2939,109 +3010,301 @@ def main() -> int:
     best_kl = m0["val_kl_fwd"]
     idx = 0
     qat_steps_done = 0
-    model.train()
-    opt.zero_grad(set_to_none=True)
+    w_params: list[Any] = []
+    s_params: list[Any] = []
+    opt: Any = None
 
-    for step in range(1, args.steps + 1):
-        if (time.monotonic() - t_start) / 60.0 >= qat_stop_minutes:
+    if block_mgr is not None and block_store is not None:
+        bq_mod = _import_block_qat()
+        qat_wins = bq_mod.plan_layer_blocks(
+            block_mgr.layer_entries.keys(),
+            block_size=block_qat_layers,
+            total_steps=int(args.steps),
+            steps_per_block=int(getattr(args, "block_qat_steps_per_block", 0) or 0),
+        )
+        resumed = block_store.read_state() if bool(getattr(args, "resume", False)) else {}
+        start_win = int(resumed.get("completed_qat_windows", 0)) if resumed else 0
+        if resumed:
+            qat_steps_done = int(resumed.get("qat_steps_done", 0))
+            idx = int(resumed.get("data_idx", 0))
+            if resumed.get("best_kl") is not None:
+                best_kl = min(best_kl, float(resumed["best_kl"]))
             print(
-                f"[QAT] Reached QAT wall-clock budget ({qat_stop_minutes:.1f}m / "
-                f"--max-minutes={args.max_minutes:.1f}m); stopping cleanly for pre-GKD/final export!",
+                f"[BLOCK-QAT] Resuming from window {start_win}/{len(qat_wins)} "
+                f"(qat_steps_done={qat_steps_done}, data_idx={idx}, best_kl={best_kl:.6f})",
                 flush=True,
             )
-            break
 
-        step_t0 = time.monotonic()
-        acc_loss = 0.0
-        acc_kl = 0.0
-        for _micro in range(args.grad_accum):
-            batch_seqs = [train_data[(idx + b) % len(train_data)] for b in range(args.micro_batch)]
-            idx += args.micro_batch
-            inp = torch.tensor(batch_seqs, dtype=torch.long, device=device_in)
-            with torch.no_grad():
-                set_quant_mode(hooks, False, router_dropout=False)
-                t_logits = model(inp).logits.detach()
-            try:
-                set_quant_mode(hooks, True)
-                s_logits = model(inp).logits
-                dev = s_logits.device
-                loss, kl_fwd, _ = chunked_kl_ce_loss(
-                    s_logits,
-                    t_logits.to(dev),
-                    inp.to(dev),
-                    chunk_tokens=64,
-                    ce_weight=args.ce_weight,
-                    kl_mode=qat_kl_mode,
+        model.train()
+        hit_budget = False
+        for win_idx, win in enumerate(qat_wins):
+            if win_idx < start_win:
+                continue
+            if (time.monotonic() - t_start) / 60.0 >= qat_stop_minutes:
+                print(
+                    f"[BLOCK-QAT] Reached QAT wall-clock budget ({qat_stop_minutes:.1f}m / "
+                    f"--max-minutes={args.max_minutes:.1f}m) before window {win_idx}; stopping cleanly!",
+                    flush=True,
                 )
-                (loss / args.grad_accum).backward()
-            finally:
-                ROUTER_DROPOUT["active"] = False
-            acc_loss += float(loss.detach()) / args.grad_accum
-            acc_kl += kl_fwd / args.grad_accum
-            del t_logits, s_logits, loss
+                hit_budget = True
+                break
 
-        gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
-        if getattr(opt, "_awzeal_paged", False):
-            torch.cuda.empty_cache()
-        opt.step()
-        sched.step()
-        opt.zero_grad(set_to_none=True)
-        qat_steps_done = step
-
-        dt = time.monotonic() - step_t0
-        toks_per_s = (args.micro_batch * args.grad_accum * args.seq_len) / max(dt, 1e-6)
-        if step <= 5 or step % 5 == 0:
-            print(
-                f"[STEP {step:4d}/{args.steps}] loss={acc_loss:.5f} kl_fwd={acc_kl:.5f} "
-                f"gnorm={gnorm:.2f} lr={sched.get_last_lr()[0]:.2e} dt={dt:.2f}s ({toks_per_s:.0f} tok/s) "
-                f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
-                flush=True,
+            w_params, s_params, opt = block_mgr.activate_block(
+                win.block_idx,
+                win.layer_ids,
+                lr_scale=lr_mult(qat_steps_done),
             )
+            opt.zero_grad(set_to_none=True)
+            for _local_s in range(win.steps):
+                if (time.monotonic() - t_start) / 60.0 >= qat_stop_minutes:
+                    hit_budget = True
+                    break
+                step = qat_steps_done + 1
+                step_t0 = time.monotonic()
+                mult = lr_mult(step - 1)
+                opt.param_groups[0]["lr"] = args.lr_weights * mult
+                if len(opt.param_groups) > 1:
+                    opt.param_groups[1]["lr"] = args.lr_scales * mult
 
-        if step % args.eval_every == 0 or step == args.steps:
+                acc_loss = 0.0
+                acc_kl = 0.0
+                for _micro in range(args.grad_accum):
+                    batch_seqs = [train_data[(idx + b) % len(train_data)] for b in range(args.micro_batch)]
+                    idx += args.micro_batch
+                    inp = torch.tensor(batch_seqs, dtype=torch.long, device=device_in)
+                    with torch.no_grad():
+                        set_quant_mode(hooks, False, router_dropout=False)
+                        t_logits = model(inp).logits.detach()
+                    try:
+                        set_quant_mode(hooks, True)
+                        s_logits = model(inp).logits
+                        dev = s_logits.device
+                        loss, kl_fwd, _ = chunked_kl_ce_loss(
+                            s_logits,
+                            t_logits.to(dev),
+                            inp.to(dev),
+                            chunk_tokens=64,
+                            ce_weight=args.ce_weight,
+                            kl_mode=qat_kl_mode,
+                        )
+                        (loss / args.grad_accum).backward()
+                    finally:
+                        ROUTER_DROPOUT["active"] = False
+                    acc_loss += float(loss.detach()) / args.grad_accum
+                    acc_kl += kl_fwd / args.grad_accum
+                    del t_logits, s_logits, loss
+
+                gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+                if getattr(opt, "_awzeal_paged", False):
+                    torch.cuda.empty_cache()
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                qat_steps_done = step
+                dt = time.monotonic() - step_t0
+                toks_per_s = (args.micro_batch * args.grad_accum * args.seq_len) / max(dt, 1e-6)
+                if step <= 5 or step % 5 == 0:
+                    print(
+                        f"[STEP {step:4d}/{args.steps} B{win.block_idx}] loss={acc_loss:.5f} "
+                        f"kl_fwd={acc_kl:.5f} gnorm={gnorm:.2f} lr={opt.param_groups[0]['lr']:.2e} "
+                        f"dt={dt:.2f}s ({toks_per_s:.0f} tok/s) "
+                        f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
+                        flush=True,
+                    )
+
+            block_mgr.deactivate_block(save_opt=True)
+            block_store.write_state(
+                {
+                    "phase": "qat",
+                    "completed_qat_windows": win_idx + (0 if hit_budget else 1),
+                    "total_qat_windows": len(qat_wins),
+                    "qat_steps_done": qat_steps_done,
+                    "data_idx": idx,
+                    "best_kl": best_kl,
+                }
+            )
             ev = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
             rec = {
-                "step": step,
-                "train_loss": round(acc_loss, 6),
-                "train_kl_fwd": round(acc_kl, 6),
+                "step": qat_steps_done,
+                "block_window": win_idx + 1,
                 "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
                 **ev,
             }
-            if step % (args.eval_every * 2) == 0 or step == args.steps:
-                rec["smoke"] = smoke_generate(model, tok, hooks, device_in)
-            print(f"[EVAL step={step}] {json.dumps(ev)} (vs step0 kl={m0['val_kl_fwd']})", flush=True)
+            print(
+                f"[EVAL step={qat_steps_done} win={win_idx+1}/{len(qat_wins)}] "
+                f"{json.dumps(ev)} (vs step0 kl={m0['val_kl_fwd']})",
+                flush=True,
+            )
             with open(log_path, "a", encoding="utf-8") as lf:
                 lf.write(json.dumps(rec) + "\n")
             if ev["val_kl_fwd"] < best_kl:
                 best_kl = ev["val_kl_fwd"]
-                print(f"[BEST KL] New best val_kl_fwd={best_kl:.6f} at step={step} — exporting export_best!", flush=True)
+                print(
+                    f"[BEST KL] New best val_kl_fwd={best_kl:.6f} at step={qat_steps_done} — exporting export_best!",
+                    flush=True,
+                )
                 export_experts_safetensors(
-                    model, hooks, meta_records, work / "export_best",
+                    model,
+                    hooks,
+                    meta_records,
+                    work / "export_best",
                     quant_policy=f"{args.quant_policy}-kl-qat",
                     hadamard_block=args.hadamard_block,
                     prune_experts=args.prune_experts,
                     scale_mode=args.scale_mode,
                 )
+                block_store.write_state(
+                    {
+                        "phase": "qat",
+                        "completed_qat_windows": win_idx + (0 if hit_budget else 1),
+                        "total_qat_windows": len(qat_wins),
+                        "qat_steps_done": qat_steps_done,
+                        "data_idx": idx,
+                        "best_kl": best_kl,
+                    }
+                )
             model.train()
+            if hit_budget:
+                break
+        w_params, s_params, opt = [], [], None
+    else:
+        # Separate weight params vs scale params for AdamW8bit
+        for mod in model.modules():
+            if parametrize.is_parametrized(mod):
+                for plist in mod.parametrizations.values():
+                    if isinstance(plist[0], AwzealPTQ1ExpertParam):
+                        w_params.append(plist.original)
+                        s_params.append(plist[0].scale)
 
-        if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < args.steps:
-            print(f"[SAVE step={step}] Exporting periodic checkpoint -> export_step_{step}", flush=True)
-            export_experts_safetensors(
-                model,
-                hooks,
-                meta_records,
-                work / f"export_step_{step}",
-                quant_policy=f"{args.quant_policy}-kl-qat",
-                hadamard_block=args.hadamard_block,
-                prune_experts=args.prune_experts,
-                scale_mode=args.scale_mode,
+        try:
+            import bitsandbytes as bnb
+            if use_paged_adamw and hasattr(bnb.optim, "PagedAdamW8bit"):
+                opt = bnb.optim.PagedAdamW8bit(
+                    [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
+                    weight_decay=0.0,
+                )
+                opt._awzeal_paged = True
+                print(f"[QAT] Using bitsandbytes PagedAdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
+            else:
+                opt = bnb.optim.AdamW8bit(
+                    [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
+                    weight_decay=0.0,
+                )
+                opt._awzeal_paged = False
+                print(f"[QAT] Using bitsandbytes AdamW8bit ({len(w_params)} expert tensors, {len(s_params)} scale tensors)", flush=True)
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+            print(f"[QAT] AdamW8bit unavailable ({exc}), falling back to AdamW", flush=True)
+            opt = torch.optim.AdamW(
+                [{"params": w_params, "lr": args.lr_weights}, {"params": s_params, "lr": args.lr_scales}],
+                weight_decay=0.0,
             )
+            opt._awzeal_paged = False
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_mult)
+        model.train()
+        opt.zero_grad(set_to_none=True)
+
+        for step in range(1, args.steps + 1):
+            if (time.monotonic() - t_start) / 60.0 >= qat_stop_minutes:
+                print(
+                    f"[QAT] Reached QAT wall-clock budget ({qat_stop_minutes:.1f}m / "
+                    f"--max-minutes={args.max_minutes:.1f}m); stopping cleanly for pre-GKD/final export!",
+                    flush=True,
+                )
+                break
+
+            step_t0 = time.monotonic()
+            acc_loss = 0.0
+            acc_kl = 0.0
+            for _micro in range(args.grad_accum):
+                batch_seqs = [train_data[(idx + b) % len(train_data)] for b in range(args.micro_batch)]
+                idx += args.micro_batch
+                inp = torch.tensor(batch_seqs, dtype=torch.long, device=device_in)
+                with torch.no_grad():
+                    set_quant_mode(hooks, False, router_dropout=False)
+                    t_logits = model(inp).logits.detach()
+                try:
+                    set_quant_mode(hooks, True)
+                    s_logits = model(inp).logits
+                    dev = s_logits.device
+                    loss, kl_fwd, _ = chunked_kl_ce_loss(
+                        s_logits,
+                        t_logits.to(dev),
+                        inp.to(dev),
+                        chunk_tokens=64,
+                        ce_weight=args.ce_weight,
+                        kl_mode=qat_kl_mode,
+                    )
+                    (loss / args.grad_accum).backward()
+                finally:
+                    ROUTER_DROPOUT["active"] = False
+                acc_loss += float(loss.detach()) / args.grad_accum
+                acc_kl += kl_fwd / args.grad_accum
+                del t_logits, s_logits, loss
+
+            gnorm = clip_grad_norm_multigpu(w_params + s_params, 1.0)
+            if getattr(opt, "_awzeal_paged", False):
+                torch.cuda.empty_cache()
+            opt.step()
+            sched.step()
+            opt.zero_grad(set_to_none=True)
+            qat_steps_done = step
+
+            dt = time.monotonic() - step_t0
+            toks_per_s = (args.micro_batch * args.grad_accum * args.seq_len) / max(dt, 1e-6)
+            if step <= 5 or step % 5 == 0:
+                print(
+                    f"[STEP {step:4d}/{args.steps}] loss={acc_loss:.5f} kl_fwd={acc_kl:.5f} "
+                    f"gnorm={gnorm:.2f} lr={sched.get_last_lr()[0]:.2e} dt={dt:.2f}s ({toks_per_s:.0f} tok/s) "
+                    f"elapsed={(time.monotonic()-t_start)/60:.1f}m",
+                    flush=True,
+                )
+
+            if step % args.eval_every == 0 or step == args.steps:
+                ev = evaluate_kl_and_ppl(model, hooks, val_data, device_in)
+                rec = {
+                    "step": step,
+                    "train_loss": round(acc_loss, 6),
+                    "train_kl_fwd": round(acc_kl, 6),
+                    "elapsed_min": round((time.monotonic() - t_start) / 60.0, 2),
+                    **ev,
+                }
+                if step % (args.eval_every * 2) == 0 or step == args.steps:
+                    rec["smoke"] = smoke_generate(model, tok, hooks, device_in)
+                print(f"[EVAL step={step}] {json.dumps(ev)} (vs step0 kl={m0['val_kl_fwd']})", flush=True)
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(rec) + "\n")
+                if ev["val_kl_fwd"] < best_kl:
+                    best_kl = ev["val_kl_fwd"]
+                    print(f"[BEST KL] New best val_kl_fwd={best_kl:.6f} at step={step} — exporting export_best!", flush=True)
+                    export_experts_safetensors(
+                        model, hooks, meta_records, work / "export_best",
+                        quant_policy=f"{args.quant_policy}-kl-qat",
+                        hadamard_block=args.hadamard_block,
+                        prune_experts=args.prune_experts,
+                        scale_mode=args.scale_mode,
+                    )
+                model.train()
+
+            if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < args.steps:
+                print(f"[SAVE step={step}] Exporting periodic checkpoint -> export_step_{step}", flush=True)
+                export_experts_safetensors(
+                    model,
+                    hooks,
+                    meta_records,
+                    work / f"export_step_{step}",
+                    quant_policy=f"{args.quant_policy}-kl-qat",
+                    hadamard_block=args.hadamard_block,
+                    prune_experts=args.prune_experts,
+                    scale_mode=args.scale_mode,
+                )
 
     pre_gkd_man_path: Path | None = None
     pre_gkd_gguf: Path | None = None
     gkd_summary: dict[str, Any] = {"enabled": False}
 
     if args.on_policy_gkd and int(args.gkd_steps) > 0:
+        if block_mgr is not None:
+            block_mgr.deactivate_block(save_opt=False)
         pre_gkd_dir = work / "export_pre_gkd"
         print("[QAT] Exporting post-QAT student weights -> export_pre_gkd before on-policy GKD...", flush=True)
         pre_gkd_man_path = export_experts_safetensors(
@@ -3096,6 +3359,7 @@ def main() -> int:
                     pre_gkd_gguf=pre_gkd_gguf,
                     train_data=train_data,
                     n_gpus=n_gpus,
+                    block_mgr=block_mgr,
                 )
             except Exception:
                 print(

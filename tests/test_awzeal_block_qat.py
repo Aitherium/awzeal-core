@@ -1,0 +1,111 @@
+"""Unit tests for awzeal_block_qat (2-bit trit packing, block scheduling, memory budget, CLI)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+PY_DIR = Path(__file__).resolve().parent.parent / "python"
+if str(PY_DIR) not in sys.path:
+    sys.path.insert(0, str(PY_DIR))
+
+import awzeal_block_qat as bq
+import awzeal_qwen4_qat_cluster as cluster
+
+
+def test_pack_unpack_trits_2bit_exact_roundtrip_3d() -> None:
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(42)
+    trits = rng.integers(-1, 2, size=(8, 16, 128), dtype=np.int8)
+    packed = bq.pack_trits_2bit_np(trits)
+    assert packed.dtype == np.uint8
+    assert packed.shape == (8, 16, 32)
+    assert packed.nbytes * 4 == trits.nbytes
+    restored = bq.unpack_trits_2bit_np(packed, trits.shape)
+    assert restored.dtype == np.int8
+    assert np.array_equal(restored, trits)
+
+
+def test_plan_layer_blocks_balanced_and_exact_total_steps() -> None:
+    # 40 layers, block_size=8 (5 blocks), 360 steps -> 2 cycles of 36 steps/block = 360 total
+    wins = bq.plan_layer_blocks(range(40), block_size=8, total_steps=360)
+    assert sum(w.steps for w in wins) == 360
+    covered = set()
+    per_layer_steps: dict[int, int] = {}
+    for w in wins:
+        assert len(w.layer_ids) == 8
+        for lid in w.layer_ids:
+            covered.add(lid)
+            per_layer_steps[lid] = per_layer_steps.get(lid, 0) + w.steps
+    assert covered == set(range(40))
+    assert len(set(per_layer_steps.values())) == 1
+    assert next(iter(per_layer_steps.values())) == 72
+
+    # GKD 100 steps, block_size=8 -> 2 cycles of 10 steps/block = 100 total, 20 steps per layer
+    gkd_wins = bq.plan_layer_blocks(range(40), block_size=8, total_steps=100)
+    assert sum(w.steps for w in gkd_wins) == 100
+    assert len(gkd_wins) == 10
+    assert all(w.steps == 10 for w in gkd_wins)
+
+
+def test_recommend_block_size_and_memory_budget_gb10_and_5090() -> None:
+    # DGX Spark GB10 (100 GiB cgroup cap on 121.7 GiB unified)
+    bs_gb10 = bq.recommend_block_size(100.0)
+    assert 8 <= bs_gb10 <= 16
+    est_gb10 = bq.estimate_block_qat_memory_gib(n_layers=40, block_size=8)
+    assert est_gb10["peak_total_gib"] < 65.0
+    assert est_gb10["packed_trits_gib"] == 7.5
+
+    # RTX 5090 (32 GiB VRAM)
+    bs_5090 = bq.recommend_block_size(32.0, safety_headroom_gib=2.0, activations_gib=3.0)
+    assert 1 <= bs_5090 <= 3
+    est_5090 = bq.estimate_block_qat_memory_gib(n_layers=40, block_size=1, activations_gib=3.0)
+    assert est_5090["peak_total_gib"] < 26.0
+
+
+def test_safetensors_index_and_key_helpers(tmp_path: Path) -> None:
+    idx_doc = {
+        "metadata": {"total_size": 70000000000},
+        "weight_map": {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.0.mlp.experts.down_proj": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.embed_tokens.weight": "model-00001-of-00014.safetensors",
+        },
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(idx_doc), encoding="utf-8")
+    idx = bq.SafetensorsIndex.from_model_dir(tmp_path)
+    assert idx.resolve_key("model.language_model.layers.0.mlp.experts.gate_up_proj") == (
+        "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    )
+    assert idx.resolve_key("model.layers.0.mlp.experts.gate_up_proj") == (
+        "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    )
+    assert bq.is_routed_moe_expert_key("model.language_model.layers.0.mlp.experts.gate_up_proj") is True
+    assert bq.is_routed_moe_expert_key("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight") is False
+    assert bq.extract_layer_id("model.language_model.layers.39.mlp.experts.down_proj") == 39
+    assert bq.is_cpu_pinned_key("model.language_model.layers.1.ple_embedding.weight") is True
+    assert bq.is_cpu_pinned_key("model.language_model.layers.1.self_attn.q_proj.weight") is False
+
+    store = bq.NvmeShadowStore(tmp_path / "work", idx)
+    store.write_state({"phase": "qat", "completed_block": 2, "global_step": 108})
+    assert store.read_state() == {"phase": "qat", "completed_block": 2, "global_step": 108}
+
+
+def test_cluster_cli_accepts_block_qat_and_resume_flags() -> None:
+    ns = cluster.build_arg_parser().parse_args([
+        "--model", "/workspace/models/Qwen4-35B-A3B",
+        "--corpus-jsonl", "/workspace/corpus/active_corpus.jsonl",
+        "--block-qat-layers", "8",
+        "--block-qat-steps-per-block", "36",
+        "--resume",
+        "--on-policy-gkd",
+        "--gkd-rollout-backend", "awzeal_d",
+        "--gkd-multi-turn",
+    ])
+    assert ns.block_qat_layers == 8
+    assert ns.block_qat_steps_per_block == 36
+    assert ns.resume is True
+    assert ns.gkd_multi_turn is True
