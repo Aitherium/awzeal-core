@@ -74,8 +74,11 @@ def extract_layer_id(module_or_param_name: str) -> int:
 
 
 def is_routed_moe_expert_key(param_name: str) -> bool:
-    """True for routed MoE expert weight tensors (excludes shared experts & routers)."""
+    """True for text routed MoE expert weight tensors (excludes shared experts, routers, visual, mtp)."""
     s = str(param_name or "")
+    parts = set(s.split("."))
+    if parts & {"mtp", "visual", "vision_tower"}:
+        return False
     if "experts" not in s or "shared" in s or "parametrizations" in s:
         return False
     return any(tok in s for tok in ("gate_up", "gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"))
@@ -84,6 +87,12 @@ def is_routed_moe_expert_key(param_name: str) -> bool:
 def is_cpu_pinned_key(param_name: str) -> bool:
     parts = set(str(param_name or "").split("."))
     return any(tok in parts for tok in _CPU_PIN_TOKENS)
+
+
+def is_ple_buffer_key(buf_name: str) -> bool:
+    """PLE hash/offset buffers must reside on GPU alongside input_ids even while ngram_embedding sits on CPU."""
+    parts = set(str(buf_name or "").split("."))
+    return "ple_embedding" in parts
 
 
 # =========================== Bit-Exact 2-Bit Trit Packing (4 trits / uint8) ===========================
@@ -312,13 +321,52 @@ class SafetensorsIndex:
         # Handle optional model.language_model.* vs model.* prefix differences
         alt_candidates = [
             f"model.{param_name}" if not param_name.startswith("model.") else param_name[6:],
+            f"model.language_model.{param_name}" if not param_name.startswith("model.") else "",
             param_name.replace("model.language_model.", "model.", 1),
             param_name.replace("model.", "model.language_model.", 1),
         ]
         for cand in alt_candidates:
-            if cand in self.weight_map:
+            if cand and cand in self.weight_map:
                 return cand
         return None
+
+    def resolve_sharded_keys(self, param_name: str) -> list[str]:
+        """Resolve HF sharded tensor keys (`<prefix>.shard_0.<leaf> .. shard_{N-1}.<leaf>`)
+        in strict numeric order when a checkpoint stores split PLE/embedding tables."""
+        s = str(param_name or "")
+        if "." not in s:
+            return []
+        prefix, leaf = s.rsplit(".", 1)
+        cand_prefixes = [prefix]
+        if not prefix.startswith("model."):
+            cand_prefixes.append(f"model.{prefix}")
+            cand_prefixes.append(f"model.language_model.{prefix}")
+        else:
+            cand_prefixes.append(prefix[6:])
+            cand_prefixes.append(prefix.replace("model.language_model.", "model.", 1))
+            cand_prefixes.append(prefix.replace("model.", "model.language_model.", 1))
+
+        seen_prefixes: set[str] = set()
+        for cp in cand_prefixes:
+            if not cp or cp in seen_prefixes:
+                continue
+            seen_prefixes.add(cp)
+            pat = re.compile(rf"^{re.escape(cp)}\.shard_(\d+)\.{re.escape(leaf)}$")
+            matches: list[tuple[int, str]] = []
+            for k in self.weight_map:
+                m = pat.match(k)
+                if m:
+                    matches.append((int(m.group(1)), k))
+            if matches:
+                matches.sort(key=lambda pair: pair[0])
+                indices = [idx for idx, _ in matches]
+                if indices != list(range(len(indices))):
+                    raise RuntimeError(
+                        f"Non-contiguous shard indices for {param_name}: "
+                        f"got {indices[:5]}..{indices[-3:]} (len={len(indices)})"
+                    )
+                return [k for _, k in matches]
+        return []
 
     def load_tensor(self, key: str, *, device: str = "cpu", dtype: Any = None) -> torch.Tensor:
         _require_torch("SafetensorsIndex.load_tensor")
@@ -346,10 +394,94 @@ class NvmeShadowStore:
         self.shadow_dir = self.root / "shadow_bf16"
         self.trits_dir = self.root / "packed_trits"
         self.opt_dir = self.root / "opt_state"
+        self.mmap_dir = self.root / "mmap_tensors"
         self.state_file = self.root / "block_qat_state.json"
         self.sf_index = sf_index
-        for d in (self.shadow_dir, self.trits_dir, self.opt_dir):
+        for d in (self.shadow_dir, self.trits_dir, self.opt_dir, self.mmap_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+    def mmap_path(self, key: str) -> Path:
+        return self.mmap_dir / f"{self._safe_stem(key)}.raw"
+
+    def materialize_sharded_mmap_tensor(
+        self,
+        key: str,
+        shard_keys: Sequence[str],
+        expected_shape: Sequence[int],
+        *,
+        dtype: Any = None,
+    ) -> torch.Tensor:
+        """Stream-concatenate sharded (or single huge) CPU-pinned tensors into a clean
+        NVMe file-backed `torch.from_file` mapping (~0 GiB non-reclaimable anonymous RAM)."""
+        _require_torch("NvmeShadowStore.materialize_sharded_mmap_tensor")
+        if not shard_keys:
+            raise ValueError(f"No shard_keys provided for {key}")
+        target_dtype = torch.bfloat16 if dtype is None else dtype
+        shape = tuple(int(d) for d in expected_shape)
+        elem_bytes = int(torch.empty((), dtype=target_dtype).element_size())
+        numel = 1
+        for d in shape:
+            numel *= d
+        expected_bytes = numel * elem_bytes
+
+        raw_path = self.mmap_path(key)
+        meta_path = raw_path.with_suffix(".meta.json")
+        want_meta = {
+            "key": str(key),
+            "shape": list(shape),
+            "dtype": str(target_dtype),
+            "shard_count": len(shard_keys),
+            "first_shard": str(shard_keys[0]),
+            "last_shard": str(shard_keys[-1]),
+            "expected_bytes": expected_bytes,
+        }
+        reusable = False
+        if raw_path.is_file() and meta_path.is_file() and raw_path.stat().st_size == expected_bytes:
+            try:
+                cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                reusable = cur_meta == want_meta
+            except (OSError, ValueError):
+                reusable = False
+
+        if not reusable:
+            tmp_raw = raw_path.with_suffix(".raw.tmp")
+            written_bytes = 0
+            written_rows = 0
+            print(
+                f"[BLOCK-QAT] Streaming {len(shard_keys)} shards into NVMe mmap "
+                f"{raw_path.name} ({expected_bytes / 1024**3:.2f} GiB)...",
+                flush=True,
+            )
+            with open(tmp_raw, "wb") as fh:
+                for sh_key in shard_keys:
+                    t = self.sf_index.load_tensor(sh_key, device="cpu", dtype=target_dtype).contiguous()
+                    if t.ndim >= 1:
+                        written_rows += int(t.shape[0])
+                    u8 = t.reshape(-1).view(torch.uint8)
+                    buf = memoryview(u8.numpy())
+                    fh.write(buf)
+                    written_bytes += len(buf)
+                    del buf, u8, t
+                fh.flush()
+                os.fsync(fh.fileno())
+            if written_bytes != expected_bytes:
+                tmp_raw.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Sharded mmap byte mismatch for {key}: wrote {written_bytes} bytes "
+                    f"(rows={written_rows}), expected {expected_bytes} bytes for shape={shape}"
+                )
+            os.replace(str(tmp_raw), str(raw_path))
+            tmp_meta = meta_path.with_suffix(".meta.json.tmp")
+            tmp_meta.write_text(json.dumps(want_meta, indent=2), encoding="utf-8")
+            os.replace(str(tmp_meta), str(meta_path))
+        else:
+            print(
+                f"[BLOCK-QAT] Reusing NVMe mmap {raw_path.name} ({expected_bytes / 1024**3:.2f} GiB)",
+                flush=True,
+            )
+
+        raw_u8 = torch.from_file(str(raw_path), shared=True, size=expected_bytes, dtype=torch.uint8)
+        return raw_u8.view(target_dtype).view(*shape)
 
     @staticmethod
     def _safe_stem(key: str) -> str:
@@ -525,9 +657,12 @@ def load_model_block_qat_streaming(
         except TypeError:
             model = auto_cls.from_config(cfg)
 
-    # First pass: materialize non-expert parameters and non-persistent buffers
+    # First pass: materialize non-expert parameters and persistent checkpoint buffers
     expert_specs: list[tuple[str, Any, str, tuple[int, ...], str, int]] = []
     loaded_dense_bytes = 0
+    mmap_cpu_bytes = 0
+    loaded_ckpt_buffers = 0
+    unresolved_meta_params: list[str] = []
     for mod_name, mod in list(model.named_modules()):
         for pname in list(getattr(mod, "_parameters", {}).keys()):
             p = mod._parameters.get(pname)
@@ -549,16 +684,69 @@ def load_model_block_qat_streaming(
                     continue
 
             dest_dev = "cpu" if is_cpu_pinned_key(full_name) else target_device
-            if sf_key is not None:
-                t = sf_index.load_tensor(sf_key, device=dest_dev, dtype=torch.bfloat16)
-                loaded_dense_bytes += t.nbytes
+            load_dtype = torch.bfloat16 if p.is_floating_point() else None
+            shard_keys = [] if sf_key is not None else sf_index.resolve_sharded_keys(full_name)
+            est_bytes = int(p.numel()) * (2 if load_dtype == torch.bfloat16 else int(p.element_size()))
+
+            if shard_keys:
+                # Sharded large table (e.g. Qwen4 38.15 GiB PLE ngram_embedding.shard_0..127)
+                t = store.materialize_sharded_mmap_tensor(
+                    full_name,
+                    shard_keys,
+                    p.shape,
+                    dtype=load_dtype,
+                )
+                if dest_dev != "cpu":
+                    t = t.to(device=dest_dev)
+                    loaded_dense_bytes += t.nbytes
+                else:
+                    mmap_cpu_bytes += t.nbytes
+                mod._parameters[pname] = nn.Parameter(t, requires_grad=False)
+            elif sf_key is not None:
+                if dest_dev == "cpu" and est_bytes >= 512 * 1024 * 1024:
+                    t = store.materialize_sharded_mmap_tensor(
+                        full_name,
+                        [sf_key],
+                        p.shape,
+                        dtype=load_dtype,
+                    )
+                    mmap_cpu_bytes += t.nbytes
+                else:
+                    t = sf_index.load_tensor(sf_key, device=dest_dev, dtype=load_dtype)
+                    loaded_dense_bytes += t.nbytes
                 mod._parameters[pname] = nn.Parameter(t, requires_grad=False)
             elif p.device.type == "meta":
                 # Tied weight (e.g. lm_head.weight) or optional unstored param
-                t = torch.empty(p.shape, dtype=torch.bfloat16, device=dest_dev)
+                unresolved_meta_params.append(full_name)
+                t = torch.empty(p.shape, dtype=(load_dtype or p.dtype), device=dest_dev)
                 mod._parameters[pname] = nn.Parameter(t, requires_grad=False)
 
-    # Re-initialize any meta buffers (e.g., rotary inv_freq) safely on target_device
+        # Load persistent checkpoint buffers (e.g. PLE int64 layer_multipliers/offsets/vocab_sizes)
+        # with exact dtype (NEVER cast int64 buffers to bf16!) and keep PLE hash buffers on GPU.
+        for bname in list(getattr(mod, "_buffers", {}).keys()):
+            buf = mod._buffers.get(bname)
+            if buf is None:
+                continue
+            full_buf = f"{mod_name}.{bname}" if mod_name else bname
+            if is_ple_buffer_key(full_buf):
+                buf_dev = target_device
+            else:
+                buf_dev = "cpu" if is_cpu_pinned_key(full_buf) else target_device
+            sf_bkey = sf_index.resolve_key(full_buf)
+            if sf_bkey is not None:
+                mod._buffers[bname] = sf_index.load_tensor(sf_bkey, device=buf_dev, dtype=None)
+                loaded_ckpt_buffers += 1
+            elif buf.device.type != "meta":
+                mod._buffers[bname] = buf.to(device=buf_dev)
+
+    if unresolved_meta_params:
+        print(
+            f"[BLOCK-QAT] Note: {len(unresolved_meta_params)} meta param(s) absent from safetensors "
+            f"(tied/optional): {unresolved_meta_params[:6]}",
+            flush=True,
+        )
+
+    # Re-initialize any remaining non-persistent meta buffers (e.g., rotary inv_freq) safely
     _materialize_meta_buffers(model, cfg, target_device=target_device)
 
     if hasattr(model, "tie_weights"):
@@ -683,7 +871,9 @@ def load_model_block_qat_streaming(
 
     print(
         f"[BLOCK-QAT] Streamed model ready: dense={loaded_dense_bytes / 1024**3:.2f} GiB, "
-        f"packed_2bit_experts={packed_total_bytes / 1024**3:.2f} GiB "
+        f"mmap_cpu={mmap_cpu_bytes / 1024**3:.2f} GiB, "
+        f"packed_2bit_experts={packed_total_bytes / 1024**3:.2f} GiB, "
+        f"ckpt_buffers={loaded_ckpt_buffers} "
         f"({len(hooks)} tensors across {len(layer_entries)} layers, resume={resume})",
         flush=True,
     )
@@ -694,8 +884,13 @@ def _materialize_meta_buffers(model: Any, cfg: Any, *, target_device: str) -> No
     """Re-initialize non-persistent buffers left on `meta` (notably RotaryEmbedding inv_freq)."""
     _require_torch("_materialize_meta_buffers")
     text_cfg = getattr(cfg, "text_config", cfg)
+    vis_cfg = getattr(cfg, "vision_config", text_cfg)
+    zero_fallbacks: list[str] = []
     for mod_name, mod in model.named_modules():
-        dest_dev = "cpu" if is_cpu_pinned_key(mod_name) else target_device
+        if is_ple_buffer_key(mod_name):
+            dest_dev = target_device
+        else:
+            dest_dev = "cpu" if is_cpu_pinned_key(mod_name) else target_device
         meta_bufs = [
             bname for bname, buf in list(getattr(mod, "_buffers", {}).items())
             if buf is not None and buf.device.type == "meta"
@@ -705,11 +900,12 @@ def _materialize_meta_buffers(model: Any, cfg: Any, *, target_device: str) -> No
         # Re-instantiate rotary embedding modules cleanly on dest_dev so inv_freq is exact
         cls_name = type(mod).__name__
         if "RotaryEmbedding" in cls_name:
+            rot_cfg = vis_cfg if ("visual" in mod_name or "vision" in mod_name) else text_cfg
             try:
-                fresh = type(mod)(config=text_cfg, device=dest_dev)
+                fresh = type(mod)(config=rot_cfg, device=dest_dev)
             except TypeError:
                 try:
-                    fresh = type(mod)(text_cfg)
+                    fresh = type(mod)(rot_cfg)
                     fresh = fresh.to(dest_dev)
                 except (AttributeError, RuntimeError, TypeError, ValueError):
                     fresh = None
@@ -720,7 +916,14 @@ def _materialize_meta_buffers(model: Any, cfg: Any, *, target_device: str) -> No
                 continue
         for bname in meta_bufs:
             old = mod._buffers[bname]
+            zero_fallbacks.append(f"{mod_name}.{bname}")
             mod._buffers[bname] = torch.zeros(old.shape, dtype=old.dtype, device=dest_dev)
+    if zero_fallbacks:
+        print(
+            f"[BLOCK-QAT] Warning: zero-initialized {len(zero_fallbacks)} non-checkpoint meta buffer(s): "
+            f"{zero_fallbacks[:8]}",
+            flush=True,
+        )
 
 
 def block_hook_forward(hook: Any, W: torch.Tensor) -> torch.Tensor:
@@ -831,7 +1034,7 @@ class BlockQatManager:
             )
         return w_params, s_params, opt
 
-    def deactivate_block(self, *, save_opt: bool = True) -> None:
+    def deactivate_block(self, *, save_opt: bool = True, save_weights: bool = True) -> None:
         if not self.active_layers:
             return
         if save_opt and self.active_opt is not None and self.active_block_idx >= 0:
@@ -845,7 +1048,7 @@ class BlockQatManager:
                 hook = ent["hook"]
                 plist = ent["mod"].parametrizations[ent["pname"]]
                 w_cur = plist.original.detach()
-                if w_cur.numel() > 0:
+                if save_weights and w_cur.numel() > 0:
                     hook._packed_trits = _quantize_to_packed_trits(
                         w_cur,
                         hook.scale,

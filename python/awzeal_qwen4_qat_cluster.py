@@ -330,6 +330,8 @@ def wrap_qwen4_moe_experts(
     # Snapshot named_modules() BEFORE registering parametrizations so we NEVER recurse into
     # newly-added `mod.parametrizations.*` child modules!
     for mod_name, mod in list(model.named_modules()):
+        if set(mod_name.split(".")) & {"mtp", "visual", "vision_tower"}:
+            continue
         if "experts" not in mod_name or "shared" in mod_name or "parametrizations" in mod_name:
             continue
         # Case A: 3D fused parameter module (gate_up_proj [256, 1024, 2048] / down_proj [256, 2048, 512])
@@ -3106,6 +3108,61 @@ def main() -> int:
     if args.router_dropout > 0.0:
         attach_router_dropout(model, args.router_dropout)
     if args.dry_inspect:
+        if block_mgr is not None:
+            bq_mod = _import_block_qat()
+            meta_left = [
+                n for n, p in model.named_parameters()
+                if p.device.type == "meta" and not any(tok in n.split(".") for tok in ("visual", "vision_tower", "mtp"))
+            ] + [
+                n for n, b in model.named_buffers()
+                if b.device.type == "meta" and not any(tok in n.split(".") for tok in ("visual", "vision_tower", "mtp"))
+            ]
+            assert not meta_left, f"Text model still has meta tensors after streaming load: {meta_left[:8]}"
+
+            smoke_lm_head = bq_mod.resolve_lm_head(model)
+            assert smoke_lm_head is not None, "resolve_lm_head(model) returned None in dry-inspect"
+            smoke_seq = val_data[0][:8] if (val_data and len(val_data[0]) >= 8) else [1, 2, 3, 4, 5, 6, 7, 8]
+            smoke_inp = torch.tensor([smoke_seq], dtype=torch.long, device=device_in)
+
+            # 1) Exact teacher forward (verifies PLE mmap + GPU int64 hash buffers + RotaryEmbedding + NVMe streaming)
+            model.eval()
+            set_quant_mode(hooks, False, router_dropout=False)
+            with torch.no_grad():
+                t_h = bq_mod.capture_pre_lm_head_hidden(model, smoke_inp, smoke_lm_head)
+                assert torch.isfinite(t_h).all(), "Non-finite teacher pre-lm_head hidden in dry-inspect!"
+
+            # 2) Activate block 0 + student forward + chunked full-vocab KL+CE backward
+            b0_layers = sorted(block_mgr.layer_entries.keys())[: max(1, block_qat_layers)]
+            w_p, s_p, _ = block_mgr.activate_block(0, b0_layers, lr_scale=1.0)
+            model.train()
+            set_quant_mode(hooks, True, router_dropout=False)
+            s_h = bq_mod.capture_pre_lm_head_hidden(model, smoke_inp, smoke_lm_head)
+            assert torch.isfinite(s_h).all(), "Non-finite student pre-lm_head hidden in dry-inspect!"
+            s_loss, s_kl, s_ce, _ = bq_mod.chunked_kl_ce_from_hidden_backward(
+                s_h,
+                t_h,
+                smoke_lm_head,
+                smoke_inp,
+                chunk_tokens=64,
+                ce_weight=0.05,
+                kl_mode="symmetric",
+            )
+            assert math.isfinite(s_loss) and math.isfinite(s_kl) and math.isfinite(s_ce), (
+                f"Non-finite dry-inspect loss: loss={s_loss} kl={s_kl} ce={s_ce}"
+            )
+            w_grads = sum(1 for p in w_p if p.grad is not None and torch.isfinite(p.grad).all())
+            s_grads = sum(1 for p in s_p if p.grad is not None and torch.isfinite(p.grad).all())
+            assert w_grads > 0 and s_grads > 0, f"Missing/non-finite grads in dry-inspect: w={w_grads} s={s_grads}"
+            vram_gib = round(torch.cuda.memory_allocated(0) / 1024**3, 2) if torch.cuda.is_available() else 0.0
+            peak_gib = round(torch.cuda.max_memory_allocated(0) / 1024**3, 2) if torch.cuda.is_available() else 0.0
+            block_mgr.deactivate_block(save_opt=False, save_weights=False)
+            print(
+                f"[DRY-INSPECT] SMOKE_FORWARD_BACKWARD_OK "
+                f"(loss={s_loss:.4f}, kl={s_kl:.4f}, ce={s_ce:.4f}, "
+                f"w_grads={w_grads}/{len(w_p)}, s_grads={s_grads}/{len(s_p)}, "
+                f"vram_gib={vram_gib}, peak_vram_gib={peak_gib})",
+                flush=True,
+            )
         print(
             f"[DRY-INSPECT] OK — wrapped {len(hooks)} expert tensors "
             f"(scale_mode={args.scale_mode}, router_dropout={args.router_dropout}, "

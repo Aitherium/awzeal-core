@@ -73,6 +73,19 @@ def test_safetensors_index_and_key_helpers(tmp_path: Path) -> None:
             "model.language_model.layers.0.mlp.experts.down_proj": "model-00001-of-00014.safetensors",
             "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": "model-00001-of-00014.safetensors",
             "model.language_model.embed_tokens.weight": "model-00001-of-00014.safetensors",
+            "mtp.layers.0.mlp.experts.down_proj": "model-00014-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": "model-00014-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_10.weight": "model-00002-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_4.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_5.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_6.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_7.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_8.weight": "model-00001-of-00014.safetensors",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_9.weight": "model-00001-of-00014.safetensors",
         },
     }
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(idx_doc), encoding="utf-8")
@@ -83,11 +96,19 @@ def test_safetensors_index_and_key_helpers(tmp_path: Path) -> None:
     assert idx.resolve_key("model.layers.0.mlp.experts.gate_up_proj") == (
         "model.language_model.layers.0.mlp.experts.gate_up_proj"
     )
+    sharded = idx.resolve_sharded_keys("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight")
+    assert len(sharded) == 11
+    assert sharded[0].endswith(".shard_0.weight")
+    assert sharded[2].endswith(".shard_2.weight")
+    assert sharded[10].endswith(".shard_10.weight")
     assert bq.is_routed_moe_expert_key("model.language_model.layers.0.mlp.experts.gate_up_proj") is True
     assert bq.is_routed_moe_expert_key("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight") is False
+    assert bq.is_routed_moe_expert_key("mtp.layers.0.mlp.experts.down_proj") is False
     assert bq.extract_layer_id("model.language_model.layers.39.mlp.experts.down_proj") == 39
-    assert bq.is_cpu_pinned_key("model.language_model.layers.1.ple_embedding.weight") is True
+    assert bq.is_cpu_pinned_key("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight") is True
     assert bq.is_cpu_pinned_key("model.language_model.layers.1.self_attn.q_proj.weight") is False
+    assert bq.is_ple_buffer_key("model.language_model.layers.1.ple.ple_embedding.layer_multipliers") is True
+    assert bq.is_ple_buffer_key("model.language_model.layers.1.self_attn.rotary_emb.inv_freq") is False
 
     store = bq.NvmeShadowStore(tmp_path / "work", idx)
     store.write_state({"phase": "qat", "completed_block": 2, "global_step": 108})
