@@ -834,10 +834,11 @@ def evaluate_kl_and_ppl(
     _require_torch("evaluate_kl_and_ppl")
     model.eval()
     t_ce_list, s_ce_list, kl_list = [], [], []
+    is_block_qat = any(getattr(h, "_block_qat", False) for h in hooks)
     if teacher_cache is not None and lm_head is not None:
         bq_mod = _import_block_qat()
         set_quant_mode(hooks, True, router_dropout=False)
-        with parametrize.cached():
+        with contextlib.nullcontext() if is_block_qat else parametrize.cached():
             for seq in val_data:
                 inp = torch.tensor([seq], dtype=torch.long, device=device_in)
                 s_h = bq_mod.capture_pre_lm_head_hidden(model, inp, lm_head)
@@ -858,9 +859,8 @@ def evaluate_kl_and_ppl(
                 del s_h, t_h
     else:
         # Never cache all 40 layers' teacher_w across the outer loop when cpu/block teacher is active!
-        use_outer_teacher_cache = not any(
-            getattr(h, "cpu_frozen_teacher", False) or getattr(h, "_block_qat", False)
-            for h in hooks
+        use_outer_teacher_cache = not is_block_qat and not any(
+            getattr(h, "cpu_frozen_teacher", False) for h in hooks
         )
         set_quant_mode(hooks, False, router_dropout=False)
         with parametrize.cached() if use_outer_teacher_cache else contextlib.nullcontext():
@@ -869,7 +869,7 @@ def evaluate_kl_and_ppl(
                 inp = torch.tensor([seq], dtype=torch.long, device=device_in)
                 t_logits_all.append(model(inp).logits.cpu())
         set_quant_mode(hooks, True, router_dropout=False)
-        with parametrize.cached():
+        with contextlib.nullcontext() if is_block_qat else parametrize.cached():
             for seq, t_logits_cpu in zip(val_data, t_logits_all):
                 inp = torch.tensor([seq], dtype=torch.long, device=device_in)
                 s_logits = model(inp).logits
@@ -910,10 +910,11 @@ def smoke_generate(
     _require_torch("smoke_generate")
     model.eval()
     set_quant_mode(hooks, quant_enabled, router_dropout=False)
-    use_outer_cache = quant_enabled or not any(
-        getattr(h, "cpu_frozen_teacher", False) or getattr(h, "_block_qat", False)
-        for h in hooks
+    is_block_qat = any(getattr(h, "_block_qat", False) for h in hooks)
+    use_outer_cache = (not is_block_qat) and (
+        quant_enabled or not any(getattr(h, "cpu_frozen_teacher", False) for h in hooks)
     )
+    eff_max_new = min(int(max_new_tokens), 48) if is_block_qat else int(max_new_tokens)
     prompts = {
         "math_logic": "What is 17 * 23 + 41? Reply with the single integer only.",
         "code_merge": "Write a concise Python function `merge_intervals(intervals)` that merges overlapping intervals. Output code only.",
@@ -927,7 +928,7 @@ def smoke_generate(
         for key, p in prompts.items():
             chat = f"<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             ids = tokenizer.encode(chat, return_tensors="pt").to(device_in)
-            gen = model.generate(ids, max_new_tokens=int(max_new_tokens), do_sample=False, use_cache=True)
+            gen = model.generate(ids, max_new_tokens=eff_max_new, do_sample=False, use_cache=True)
             txt = tokenizer.decode(gen[0, ids.shape[1]:], skip_special_tokens=True).strip()
             out[key] = txt
             print(f"[{tag} {key}] {txt[:200]}", flush=True)
@@ -2454,7 +2455,8 @@ def run_on_policy_gkd_phase(
         model.eval()
         set_quant_mode(hooks, True, router_dropout=False)
         max_new = int(args.gkd_rollout_max_tokens)
-        with torch.no_grad(), parametrize.cached():
+        gkd_cache_ctx = contextlib.nullcontext() if block_mgr is not None else parametrize.cached()
+        with torch.no_grad(), gkd_cache_ctx:
             for item in single_prompts:
                 if (time.monotonic() - t_start) / 60.0 >= args.max_minutes:
                     break
@@ -3190,7 +3192,7 @@ def main() -> int:
                 lm_head=lm_head_mod,
                 device_in=device_in,
                 set_quant_mode_fn=set_quant_mode,
-                batch_size=8,
+                batch_size=24,
                 label="qat",
             )
             print(f"[BLOCK-QAT] Teacher hidden cache ready: {json.dumps(h_stats)}", flush=True)
