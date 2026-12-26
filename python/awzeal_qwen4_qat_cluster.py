@@ -2631,6 +2631,8 @@ def run_on_policy_gkd_phase(
             mult = gkd_step_lr_mult(g_step, len(plan))
             if block_mgr is not None and g_step - 1 < len(step_to_win):
                 win = step_to_win[g_step - 1]
+                if block_mgr.active_layers != tuple(sorted(int(x) for x in win.layer_ids)):
+                    w_params, s_params, opt = [], [], None
                 w_params, s_params, opt = block_mgr.activate_block(
                     win.block_idx,
                     win.layer_ids,
@@ -2993,7 +2995,7 @@ def main() -> int:
             block_store,
             lr_weights=args.lr_weights,
             lr_scales=args.lr_scales,
-            use_paged_adamw=True,
+            use_paged_adamw=False,
         )
         for h in hooks:
             h._block_mgr = block_mgr
@@ -3422,6 +3424,7 @@ def main() -> int:
                         flush=True,
                     )
 
+            w_params, s_params, opt = [], [], None
             block_mgr.deactivate_block(save_opt=True)
             block_store.write_state(
                 {

@@ -169,6 +169,19 @@ def cgroup_memory_gib() -> float:
     return 0.0
 
 
+def malloc_trim_best_effort() -> bool:
+    """Return freed glibc heap arenas to the Linux OS after large block checkpoints."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        libc.malloc_trim.restype = ctypes.c_int
+        return int(libc.malloc_trim(0)) >= 0
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+
+
 # =========================== Bit-Exact 2-Bit Trit Packing (4 trits / uint8) ===========================
 
 
@@ -1165,7 +1178,7 @@ class BlockQatManager:
         *,
         lr_weights: float,
         lr_scales: float,
-        use_paged_adamw: bool = True,
+        use_paged_adamw: bool = False,
     ):
         _require_torch("BlockQatManager")
         self.layer_entries = layer_entries
@@ -1234,7 +1247,8 @@ class BlockQatManager:
             vram = torch.cuda.memory_allocated(0) / 1024**3
             print(
                 f"[BLOCK-QAT] Activated block {block_idx} layers={list(target)} "
-                f"(VRAM={vram:.2f} GiB, rss={process_rss_gib():.1f}G, cg={cgroup_memory_gib():.1f}G, lr_scale={lr_scale:.3f})",
+                f"(VRAM={vram:.2f} GiB, rss={process_rss_gib():.1f}G, cg={cgroup_memory_gib():.1f}G, "
+                f"opt={type(opt).__name__}, lr_scale={lr_scale:.3f})",
                 flush=True,
             )
         return w_params, s_params, opt
@@ -1250,6 +1264,13 @@ class BlockQatManager:
                 del opt_sd
             except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 print(f"[BLOCK-QAT] Warning: could not persist opt state for block {self.active_block_idx}: {exc}", flush=True)
+
+        if self.active_opt is not None:
+            try:
+                self.active_opt.state.clear()
+                self.active_opt.param_groups.clear()
+            except (AttributeError, RuntimeError):
+                pass
 
         for lid in self.active_layers:
             for ent in self.layer_entries.get(lid, ()):
@@ -1287,6 +1308,8 @@ class BlockQatManager:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        malloc_trim_best_effort()
+        if torch.cuda.is_available():
             vram = torch.cuda.memory_allocated(0) / 1024**3
             print(
                 f"[BLOCK-QAT] Deactivated block {prev_idx} "
