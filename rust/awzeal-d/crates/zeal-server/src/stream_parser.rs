@@ -379,8 +379,9 @@ impl StreamDeltaParser {
                 }
             }
 
-            // Look for earliest opening tag: <think>, or (if tools) <tool_call> / <function=
+            // Look for earliest opening/orphan tag: <think>, </think>, or (if tools) <tool_call> / <function=
             let idx_think = find_ascii_ci(&self.buf, "<think>");
+            let idx_close_think = find_ascii_ci(&self.buf, "</think>");
             let idx_tc = if self.parse_tools {
                 find_ascii_ci(&self.buf, "<tool_call>")
             } else {
@@ -394,6 +395,7 @@ impl StreamDeltaParser {
 
             let earliest = [
                 idx_think.map(|p| (p, 0u8)),
+                idx_close_think.map(|p| (p, 3u8)),
                 idx_tc.map(|p| (p, 1u8)),
                 idx_fn.map(|p| (p, 2u8)),
             ]
@@ -411,6 +413,12 @@ impl StreamDeltaParser {
                     0 => {
                         self.buf = self.buf[pos + "<think>".len()..].to_string();
                         self.in_think = true;
+                    }
+                    3 => {
+                        self.buf = self.buf[pos + "</think>".len()..].to_string();
+                        if !self.emitted_content {
+                            self.trim_post_think_nl = true;
+                        }
                     }
                     1 => {
                         self.buf = self.buf[pos..].to_string();
@@ -512,6 +520,22 @@ impl StreamDeltaParser {
             }
             return events;
         }
+        let rem = if find_ascii_ci(&rem, "</think>").is_some() {
+            let mut stripped = String::with_capacity(rem.len());
+            let mut cur = rem.as_str();
+            while let Some(pos) = find_ascii_ci(cur, "</think>") {
+                stripped.push_str(&cur[..pos]);
+                cur = &cur[pos + "</think>".len()..];
+            }
+            stripped.push_str(cur);
+            if !self.emitted_content {
+                stripped.trim_start_matches(['\r', '\n']).to_string()
+            } else {
+                stripped
+            }
+        } else {
+            rem
+        };
         if self.parse_tools {
             let (cleaned, _r, calls) = extract_reasoning_and_tool_calls(&rem, true);
             if !calls.is_empty() {
@@ -629,5 +653,52 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "transfer_to_identity");
         assert_eq!(calls[0].function.arguments, "{\"next_intent\":\"billing\"}");
+    }
+
+    #[test]
+    fn streaming_parser_strips_orphan_close_think_when_not_in_think() {
+        // Case 1: orphan </think> mid-stream across tiny chunks
+        let mut p = StreamDeltaParser::new(false, false);
+        let input = "2 + 2 is 4.\n</th".to_string() + "ink>\n\n4";
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        for ch in input.chars() {
+            for ev in p.feed(&ch.to_string()) {
+                match ev {
+                    ParsedDelta::Content(s) => content.push_str(&s),
+                    ParsedDelta::Reasoning(s) => reasoning.push_str(&s),
+                    ParsedDelta::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+        }
+        for ev in p.finalize() {
+            match ev {
+                ParsedDelta::Content(s) => content.push_str(&s),
+                ParsedDelta::Reasoning(s) => reasoning.push_str(&s),
+                ParsedDelta::ToolCall(_) => panic!("unexpected tool call"),
+            }
+        }
+        assert!(!content.contains("</think>"), "leaked </think> in content: {content:?}");
+        assert!(!content.contains("</THINK>"));
+        assert_eq!(content, "2 + 2 is 4.\n\n\n4");
+        assert!(reasoning.is_empty());
+
+        // Case 2: leading whitespace + orphan </think> + answer -> trims leading post-think newlines
+        let mut p2 = StreamDeltaParser::new(false, false);
+        let mut content2 = String::new();
+        for chunk in ["  </TH", "INK>\n\n4"] {
+            for ev in p2.feed(chunk) {
+                if let ParsedDelta::Content(s) = ev {
+                    content2.push_str(&s);
+                }
+            }
+        }
+        for ev in p2.finalize() {
+            if let ParsedDelta::Content(s) = ev {
+                content2.push_str(&s);
+            }
+        }
+        assert!(!content2.to_ascii_lowercase().contains("</think>"));
+        assert_eq!(content2, "4");
     }
 }
