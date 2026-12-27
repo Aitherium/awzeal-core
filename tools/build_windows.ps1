@@ -97,5 +97,14 @@ Write-Host "[awzeal-win] Building libawzeal_cuda.dll (CUDA_ARCHS=$CudaArchs)..."
     "$RepoRoot\src\cuda\awzeal_cuda_hooks.cu" -lcublas
 if ($LASTEXITCODE -ne 0) { throw "nvcc failed building libawzeal_cuda.dll" }
 
+# R6: Copy required CUDA runtime DLLs alongside built libraries so Python ctypes.CDLL
+# works out of the box on Windows even without PATH scanning.
+$cudaBinDir = Split-Path -Parent $nvcc.Source
+foreach ($dllPattern in @("cublas64_*.dll", "cublasLt64_*.dll", "cudart64_*.dll")) {
+    Get-ChildItem -Path $cudaBinDir -Filter $dllPattern -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $OutPath $_.Name) -Force
+    }
+}
+
 Get-ChildItem $OutPath -Include *.dll,*.lib | Format-Table Name, Length -AutoSize
 Write-Host "[awzeal-win] Native Windows build complete: $OutPath"

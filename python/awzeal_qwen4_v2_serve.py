@@ -32,7 +32,57 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, List, Optional
+
+_WIN_DLL_HANDLES: list[Any] = []
+
+
+def register_windows_dll_dirs(*lib_paths: str | None) -> list[str]:
+    """Register DLL search paths on Windows so ctypes.CDLL resolves CUDA runtime DLLs (R6)."""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return []
+    candidates: list[Path] = []
+    for lp in lib_paths:
+        if lp:
+            try:
+                p = Path(lp).expanduser().resolve()
+                candidates.append(p.parent if p.suffix else p)
+            except OSError:
+                pass
+    for env_k in sorted(os.environ.keys(), reverse=True):
+        if env_k == "CUDA_PATH" or env_k.startswith("CUDA_PATH_V"):
+            val = os.environ.get(env_k, "").strip()
+            if val:
+                candidates.append(Path(val) / "bin")
+    nv_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    if nv_root.is_dir():
+        for ver_dir in sorted(nv_root.iterdir(), reverse=True):
+            if (ver_dir / "bin").is_dir():
+                candidates.append(ver_dir / "bin")
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.is_dir() and (any(p.glob("cublas64_*.dll")) or any(p.glob("cudart64_*.dll"))):
+            candidates.append(p)
+    added: list[str] = []
+    seen: set[str] = set()
+    for d in candidates:
+        try:
+            key = str(d.resolve())
+        except OSError:
+            key = str(d)
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        try:
+            _WIN_DLL_HANDLES.append(os.add_dll_directory(key))
+            added.append(key)
+        except OSError:
+            pass
+    return added
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from awzeal_qwen4_engine import (
@@ -504,6 +554,7 @@ class AwzealQwen4V2Engine:
         self.ple_vocabs = tuple(int(x) for x in self.meta["qwen4exp.ple.head_vocab_sizes"])
         self.ple_n_heads = len(self.ple_offsets)
 
+        register_windows_dll_dirs(lib_path)
         self.lib = ctypes.CDLL(lib_path)
         self.lib.q4_create_v2.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
         self.lib.q4_create_v2.restype = ctypes.c_void_p

@@ -2712,9 +2712,124 @@ def query_free_ram_bytes() -> tuple[int, int]:
         return 0, 0
 
 
+_WIN_DLL_HANDLES: list[Any] = []
+
+
+def register_windows_dll_dirs(*lib_paths: str | None) -> list[str]:
+    """Ensure Python 3.8+ on Windows can resolve sibling and CUDA Toolkit DLLs (R6).
+
+    Python on Windows ignores ``PATH`` when calling ``ctypes.CDLL()``, so
+    ``libawzeal_cuda.dll`` fails to load ``cublas64_12.dll`` / ``cublasLt64_12.dll`` /
+    ``cudart64_12.dll`` unless those directories are registered via
+    ``os.add_dll_directory``.
+    """
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return []
+    candidates: list[Path] = []
+    for lp in lib_paths:
+        if lp:
+            try:
+                p = Path(lp).expanduser().resolve()
+                candidates.append(p.parent if p.suffix else p)
+            except OSError:
+                pass
+    for env_k in sorted(os.environ.keys(), reverse=True):
+        if env_k == "CUDA_PATH" or env_k.startswith("CUDA_PATH_V"):
+            val = os.environ.get(env_k, "").strip()
+            if val:
+                candidates.append(Path(val) / "bin")
+    nv_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    if nv_root.is_dir():
+        for ver_dir in sorted(nv_root.iterdir(), reverse=True):
+            if (ver_dir / "bin").is_dir():
+                candidates.append(ver_dir / "bin")
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.is_dir() and (
+            any(p.glob("cublas64_*.dll"))
+            or any(p.glob("cudart64_*.dll"))
+            or any(p.glob("libawzeal_*.dll"))
+        ):
+            candidates.append(p)
+    added: list[str] = []
+    seen: set[str] = set()
+    for d in candidates:
+        try:
+            key = str(d.resolve())
+        except OSError:
+            key = str(d)
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        try:
+            _WIN_DLL_HANDLES.append(os.add_dll_directory(key))
+            added.append(key)
+        except OSError:
+            pass
+    return added
+
+
+def default_cpu_threads() -> int:
+    """Auto-size CPU worker threads to available cores (N49).
+
+    Never oversubscribes a small CPU (e.g. 4-core VM -> 4 threads, not 8).
+    Honors explicit ``AWZEAL_THREADS`` (> 0).
+    """
+    env_raw = os.environ.get("AWZEAL_THREADS", "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            if val > 0:
+                return max(1, min(val, 64))
+        except ValueError:
+            pass
+    avail = 0
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except OSError:
+            avail = 0
+    if avail <= 0:
+        avail = int(os.cpu_count() or 1)
+    # Cap default at available cores (and 8 max so high-core hosts don't spin idle workers)
+    return max(1, min(avail, 8))
+
+
+def default_model_alias(model_path: str, explicit_alias: str | None = None) -> str:
+    """Resolve model alias: explicit --alias wins, otherwise model filename stem (N52)."""
+    alias = (explicit_alias or "").strip()
+    if alias:
+        return alias
+    stem = Path(model_path).stem.strip()
+    return stem or "awzeal-model"
+
+
+def auto_discover_cuda_lib(lib_path: str) -> str | None:
+    """Locate sibling ``libawzeal_cuda.{dll,so}`` next to ``lib_path`` when GPU is available."""
+    if os.environ.get("AWZEAL_CPU_ONLY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    base = Path(lib_path).expanduser().resolve().parent
+    names = ("libawzeal_cuda.dll", "libawzeal_cuda.so") if sys.platform == "win32" else ("libawzeal_cuda.so", "libawzeal_cuda.dll")
+    for name in names:
+        cand = base / name
+        if cand.is_file():
+            # Verify an NVIDIA GPU is actually present before attaching CUDA
+            try:
+                r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=3, check=False)
+                if r.returncode == 0 and "GPU" in (r.stdout or ""):
+                    return str(cand)
+            except OSError:
+                pass
+    return None
+
+
 def query_free_vram_bytes(cuda_lib_path: str | None = None) -> tuple[int, int]:
     """Return ``(free_vram_bytes, total_vram_bytes)`` via libawzeal_cuda.so or nvidia-smi fallback."""
     if cuda_lib_path and os.path.isfile(cuda_lib_path):
+        register_windows_dll_dirs(cuda_lib_path)
         try:
             clib = ctypes.CDLL(cuda_lib_path)
             if hasattr(clib, "awzeal_cuda_get_vram"):
@@ -3375,11 +3490,12 @@ class AwzealBonsaiEngine:
                 file=sys.stderr,
                 flush=True,
             )
-        self.threads = max(1, threads)
+        self.threads = int(threads) if int(threads or 0) > 0 else default_cpu_threads()
         self._lock = threading.RLock()
         self._stop = False
         self._workers: list[threading.Thread] = []
 
+        register_windows_dll_dirs(lib_path, cuda_lib_path)
         self.lib = ctypes.CDLL(lib_path)
         self.lib.bz_init.argtypes = [
             ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
@@ -3498,6 +3614,7 @@ class AwzealBonsaiEngine:
         self._model_mm = None
         model_ptr = 0
         if cuda_lib_path:
+            register_windows_dll_dirs(cuda_lib_path)
             clib = ctypes.CDLL(cuda_lib_path)
             if hasattr(clib, "awzeal_cuda_load_unified"):
                 clib.awzeal_cuda_load_unified.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
@@ -3608,6 +3725,7 @@ class AwzealBonsaiEngine:
         kv_quant: str | None = None,
         slots: int | None = None,
     ) -> None:
+        register_windows_dll_dirs(cuda_lib_path)
         self._cuda_lib = self._cuda_lib or ctypes.CDLL(cuda_lib_path)
         req_kv = (kv_quant or getattr(self, "_kv_quant_req", "fp16") or "fp16").strip().lower()
         if req_kv == "tq2":
@@ -11901,7 +12019,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="awzeal-serve OpenAI shadow server")
     ap.add_argument("--lib", default="/opt/awzeal/out-bonsai/libawzeal_bonsai.so")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--alias", default="bonsai-2-4b-awzeal")
+    ap.add_argument("--alias", default="", help="OpenAI model alias (default: GGUF filename stem)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8093)
     ap.add_argument(
@@ -11921,7 +12039,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--arena-mb", type=int, default=0, help="CPU arena size in MiB (0 = auto-size for ctx + KV cache)")
     ap.add_argument("--vram-headroom-gib", type=float, default=float(os.environ.get("AWZEAL_VRAM_HEADROOM_GIB", "0.75")), help="VRAM headroom in GiB reserved during --ctx auto sizing")
     ap.add_argument("--ram-headroom-gib", type=float, default=float(os.environ.get("AWZEAL_RAM_HEADROOM_GIB", "1.0")), help="RAM headroom in GiB reserved during CPU --ctx auto sizing")
-    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--threads", type=int, default=0, help="CPU worker threads (0 = auto-size to available CPU cores, avoiding oversubscription)")
+    ap.add_argument("--cpu-only", action="store_true", default=False, help="Force CPU-only execution even if libawzeal_cuda is present alongside --lib")
     ap.add_argument("--slots", type=int, default=4, help="Number of AitherKVCache slots")
     ap.add_argument("--interactive-slots", type=int, default=None, help="Reserved interactive slot count (default: AWZEAL_INTERACTIVE_SLOTS or 1 when --slots >= 2)")
     ap.add_argument("--interactive-preempt", dest="interactive_preempt", action="store_true", default=None, help="Pause background GPU decode/prefill steps while interactive slots are active (env: AWZEAL_INTERACTIVE_PREEMPT, default ON when interactive_slots >= 1)")
@@ -12339,6 +12458,14 @@ def _prewarm_backchannel_bank(
 def main() -> int:
     ap = build_arg_parser()
     a = ap.parse_args()
+    a.alias = default_model_alias(a.model, a.alias)
+    if not a.threads or int(a.threads) <= 0:
+        a.threads = default_cpu_threads()
+    if not a.cuda_lib and not getattr(a, "cpu_only", False):
+        auto_cuda = auto_discover_cuda_lib(a.lib)
+        if auto_cuda:
+            a.cuda_lib = auto_cuda
+    register_windows_dll_dirs(a.lib, a.cuda_lib)
 
     lora_hotswap_enabled = bool(
         getattr(a, "lora", None)
