@@ -53,11 +53,16 @@ impl KvQuant {
     }
 
     pub fn from_env_default() -> Self {
-        match env::var("AWZEAL_KV_BITS").unwrap_or_default().trim() {
-            "16" | "fp16" => Self::Fp16,
+        match env::var("AWZEAL_KV_BITS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "2" | "tq2" => Self::Tq2,
             "3" | "tq3" => Self::Tq3,
             "k16v3" => Self::K16v3,
-            _ => Self::Tq2,
+            _ => Self::Fp16,
         }
     }
 }
@@ -144,7 +149,7 @@ pub struct Cli {
     #[arg(long = "max-pages", default_value_t = 0)]
     pub max_pages: usize,
 
-    /// KV cache quantization format
+    /// KV cache quantization format (default: fp16 exact for full answer/tool-call accuracy; opt-in tq2 for low-VRAM mode)
     #[arg(long = "kv-quant", alias = "kv-cache", value_enum)]
     pub kv_quant: Option<KvQuant>,
 

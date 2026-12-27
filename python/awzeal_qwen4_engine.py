@@ -16,9 +16,83 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+_PREAD_LOCK = threading.Lock()
+
+
+class _PyBuffer(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.py_object),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+def open_binary_ro(path: str | os.PathLike[str]) -> int:
+    """Open a file read-only in binary mode on both POSIX and Windows (O_BINARY)."""
+    return os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+
+def pread_portable(fd: int, length: int, offset: int) -> bytes:
+    """Positioned read using os.pread on POSIX or a thread-safe seek+read fallback on Windows."""
+    if length <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        chunks: list[bytes] = []
+        rem = length
+        off = offset
+        while rem > 0:
+            blk = os.pread(fd, rem, off)
+            if not blk:
+                break
+            chunks.append(blk)
+            rem -= len(blk)
+            off += len(blk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    with _PREAD_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunks = []
+        rem = length
+        while rem > 0:
+            blk = os.read(fd, rem)
+            if not blk:
+                break
+            chunks.append(blk)
+            rem -= len(blk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def mmap_readonly(fd: int, length: int = 0) -> mmap.mmap:
+    """Create a read-only file mapping portably across POSIX and Windows."""
+    return mmap.mmap(fd, length, access=mmap.ACCESS_READ)
+
+
+def mmap_base_addr(mm: mmap.mmap) -> int:
+    """Return the raw virtual address of an mmap buffer (including read-only ACCESS_READ mappings)."""
+    try:
+        return ctypes.addressof(ctypes.c_char.from_buffer(mm))
+    except TypeError:
+        pb = _PyBuffer()
+        rc = ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(mm), ctypes.byref(pb), 0)
+        if rc != 0:
+            raise
+        try:
+            return int(pb.buf)
+        finally:
+            ctypes.pythonapi.PyBuffer_Release(ctypes.byref(pb))
+
 
 GGML_BLOCK = {
     0: (1, 4),      # F32
@@ -32,6 +106,9 @@ GGML_BLOCK = {
     30: (1, 2),     # BF16
     142: (128, 34), # PQ2_0
     143: (128, 28), # PTQ1_0
+    144: (128, 34), # PTQ2_0
+    145: (128, 40), # PTQ2_A32
+    150: (1, 1),    # TYPE_LB2_BIN (AitherZeal LB2)
 }
 
 # Supported per_layer_token_embd.weight dtypes -> exact bytes per 128-dim PLE head row
@@ -369,11 +446,11 @@ class AwzealQwen4Engine:
         self.max_ctx = max_ctx
         self.handle = self.lib.q4_create(max_ctx, eps, rope_base)
 
-        # Memory-map GGUF zero-copy (ACCESS_COPY = MAP_PRIVATE so ctypes.from_buffer succeeds without modifying file)
-        self._fd = os.open(gguf_path, os.O_RDONLY)
+        # Memory-map GGUF zero-copy (read-only ACCESS_READ works portably on POSIX & Windows)
+        self._fd = open_binary_ro(gguf_path)
         self._fsize = os.path.getsize(gguf_path)
-        self._mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_COPY)
-        self._base_addr = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
+        self._mm = mmap_readonly(self._fd, 0)
+        self._base_addr = mmap_base_addr(self._mm)
 
         # Auto-budget GPU MoE layers using ACTUAL tensor sizes (supports both 176 MB/layer PTQ1_0 & 522 MB/layer Q4_K!)
         free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
@@ -405,7 +482,7 @@ class AwzealQwen4Engine:
 
         # Keep PLE table strictly 0 B VRAM — preload into DDR5 RAM when ple_in_ram=True (eliminates 9p DrvFS page faults!)
         bind_ple_type(self.lib, self.handle, self.ple_type, os.path.basename(lib_path))
-        self._ple_fd = os.open(self.ple_path, os.O_RDONLY) if self.ple_is_sidecar else self._fd
+        self._ple_fd = open_binary_ro(self.ple_path) if self.ple_is_sidecar else self._fd
         self._ple_mm = None
         ple_nbytes = self.ple_nbytes
         self._ple_buf = None
@@ -416,7 +493,7 @@ class AwzealQwen4Engine:
             done = 0
             chunk = 64 * 1024 * 1024
             while done < ple_nbytes:
-                blk = os.pread(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
+                blk = pread_portable(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
                 if not blk:
                     break
                 mv[done:done + len(blk)] = blk
@@ -432,13 +509,13 @@ class AwzealQwen4Engine:
             )
         else:
             if self.ple_is_sidecar:
-                self._ple_mm = mmap.mmap(self._ple_fd, 0, access=mmap.ACCESS_COPY)
-                ple_base = ctypes.addressof(ctypes.c_char.from_buffer(self._ple_mm))
+                self._ple_mm = mmap_readonly(self._ple_fd, 0)
+                ple_base = mmap_base_addr(self._ple_mm)
                 self.ple_ptr = ctypes.c_void_p(ple_base + self.ple_file_off)
             else:
                 self.ple_ptr = ctypes.c_void_p(self._base_addr + self.ple_file_off)
 
-        # Upload globals + 40 layers via sequential os.pread (avoids slow 4KB 9p mmap page faults!)
+        # Upload globals + 40 layers via sequential pread (avoids slow 4KB 9p mmap page faults!)
         gpu_bytes = 0
         host_bytes = 0
         self._host_bufs = []
@@ -447,7 +524,7 @@ class AwzealQwen4Engine:
             if name == "per_layer_token_embd.weight":
                 continue
             if not name.startswith("blk."):
-                buf = os.pread(self._fd, nbytes, self.data_off + off)
+                buf = pread_portable(self._fd, nbytes, self.data_off + off)
                 ptr = ctypes.c_char_p(buf)
                 rc = self.lib.q4_load_global(self.handle, name.encode(), ptr, nbytes, tt)
                 if rc < 0:
@@ -459,7 +536,7 @@ class AwzealQwen4Engine:
                 il = int(parts[1])
                 suf = parts[2]
                 keep_host = 1 if (suf in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight") and il >= gpu_exp_layers) else 0
-                buf = os.pread(self._fd, nbytes, self.data_off + off)
+                buf = pread_portable(self._fd, nbytes, self.data_off + off)
                 if keep_host:
                     self._host_bufs.append(buf)
                     ptr = ctypes.c_char_p(buf)

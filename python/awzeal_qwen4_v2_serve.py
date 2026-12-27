@@ -40,7 +40,11 @@ from awzeal_qwen4_engine import (
     Qwen4Tokenizer,
     bind_ple_type,
     format_qwen4_messages,
+    mmap_base_addr,
+    mmap_readonly,
+    open_binary_ro,
     parse_gguf,
+    pread_portable,
     resolve_ple_source,
 )
 try:
@@ -86,6 +90,14 @@ from awzeal_prefix_kv import PrefixKV, compute_model_sig
 
 _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
+_FUNC_BLOCK_RE = re.compile(r"<function=([^>\s]+)\s*>([\s\S]*?)</function>", re.IGNORECASE)
+_FUNC_UNCLOSED_RE = re.compile(r"<function=([^>\s]+)\s*>([\s\S]*)$", re.IGNORECASE)
+_PARAM_SAFE_RE = re.compile(
+    r"<parameter=([^>\s]+)\s*>([\s\S]*?)</parameter>(?=\s*(?:<parameter=|</function>|</tool_call>|\Z))",
+    re.IGNORECASE,
+)
+_PARAM_FALLBACK_RE = re.compile(r"<parameter=([^>\s]+)\s*>([\s\S]*?)</parameter>", re.IGNORECASE)
+_BRACKET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _VOCAB = 248320
 _MASK64 = (1 << 64) - 1
 
@@ -108,6 +120,88 @@ def _engine_features(engine: Any) -> dict[str, Any]:
         out["n_experts"] = int(getattr(engine, "n_experts", 256))
         return out
     return {"unified": False, "prefix_kv_api": hasattr(lib, "q4_pkv_enabled"), "spec_api": hasattr(lib, "q4_spec_step")}
+
+
+def _coerce_xml_param_value(raw_val: str) -> Any:
+    """Coerce an XML <parameter=k>v</parameter> payload via JSON (int/float/bool/null/array/object) or keep str."""
+    trimmed = raw_val.strip()
+    if not trimmed:
+        return ""
+    try:
+        return json.loads(trimmed)
+    except Exception:
+        return trimmed
+
+
+def _make_tool_call(name: str, args_val: Any) -> dict[str, Any]:
+    args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
+    return {
+        "id": f"call_{uuid.uuid4().hex[:12]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+
+
+def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
+    """Parse one or more `<function=name><parameter=k>v</parameter></function>` blocks into OpenAI tool_calls."""
+    matches = list(_FUNC_BLOCK_RE.finditer(text))
+    if not matches and "<function=" in text and "</parameter>" in text:
+        m_unclosed = _FUNC_UNCLOSED_RE.search(text)
+        if m_unclosed:
+            matches = [m_unclosed]
+    calls: list[dict[str, Any]] = []
+    for fm in matches:
+        fn_name = fm.group(1).strip()
+        if not fn_name:
+            continue
+        body = fm.group(2)
+        p_matches = list(_PARAM_SAFE_RE.finditer(body))
+        if not p_matches and "<parameter=" in body:
+            p_matches = list(_PARAM_FALLBACK_RE.finditer(body))
+        params: dict[str, Any] = {}
+        for pm in p_matches:
+            key = pm.group(1).strip()
+            if not key:
+                continue
+            params[key] = _coerce_xml_param_value(pm.group(2))
+        calls.append(_make_tool_call(fn_name, params))
+    return calls
+
+
+def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
+    """Parse a single `<tool_call>` body: JSON, bracketed `[name]\\n{json}`, or XML `<function=...>`."""
+    trimmed = inner.strip()
+    if not trimmed:
+        return []
+
+    # 1. JSON format: {"name": "...", "arguments": {...}}
+    try:
+        obj = json.loads(trimmed)
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
+            return [_make_tool_call(obj["name"].strip(), obj.get("arguments", {}))]
+    except Exception:
+        pass
+
+    # 2. Bracketed format: [tool_name]\n{"arg": ...}
+    if trimmed.startswith("[") and "]" in trimmed:
+        close_br = trimmed.find("]")
+        fn_name = trimmed[1:close_br].strip()
+        if fn_name and _BRACKET_NAME_RE.match(fn_name):
+            after = trimmed[close_br + 1:].strip()
+            if not after:
+                return [_make_tool_call(fn_name, {})]
+            try:
+                av = json.loads(after)
+                if isinstance(av, dict):
+                    return [_make_tool_call(fn_name, av)]
+            except Exception:
+                pass
+
+    # 3. Qwen / AitherZeal v2.1 XML format: <function=name><parameter=k>val</parameter></function>
+    if "<function=" in trimmed.lower():
+        return _parse_xml_function_blocks(trimmed)
+
+    return []
 
 
 def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
@@ -138,25 +232,54 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
 
     tool_calls: list[dict[str, Any]] = []
     if parse_tools:
+        # 1. Paired <tool_call>...</tool_call> blocks (JSON, bracketed, or XML <function=...>)
         def _keep_tc(m: re.Match) -> str:
-            raw = m.group(1).strip()
-            try:
-                obj = json.loads(raw)
-                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-                    args_val = obj.get("arguments", {})
-                    args_str = args_val if isinstance(args_val, str) else json.dumps(args_val, ensure_ascii=False)
-                    tool_calls.append(
-                        {
-                            "id": f"call_{uuid.uuid4().hex[:12]}",
-                            "type": "function",
-                            "function": {"name": obj["name"], "arguments": args_str},
-                        }
-                    )
-                    return ""
-            except Exception:
-                pass
+            parsed = _parse_single_tool_block(m.group(1))
+            if parsed:
+                tool_calls.extend(parsed)
+                return ""
             return m.group(0)
+
         cleaned = _TOOL_CALL_RE.sub(_keep_tc, cleaned)
+
+        # 2. Bare `<function=name>...</function>` blocks outside `<tool_call>` wrappers (AitherZeal v2.1)
+        if not tool_calls and "<function=" in cleaned.lower():
+            def _keep_fn(m: re.Match) -> str:
+                parsed = _parse_xml_function_blocks(m.group(0))
+                if parsed:
+                    tool_calls.extend(parsed)
+                    return ""
+                return m.group(0)
+
+            cleaned = _FUNC_BLOCK_RE.sub(_keep_fn, cleaned)
+
+        # 3. Bare `[tool_name]\n{json}\n</tool_call>` when opening `<tool_call>` tag was dropped
+        if not tool_calls and "[" in cleaned and "</tool_call>" in cleaned.lower():
+            out_parts: list[str] = []
+            cur = cleaned
+            while True:
+                close_idx = cur.lower().find("</tool_call>")
+                if close_idx == -1:
+                    break
+                prefix = cur[:close_idx]
+                matched = False
+                open_br = prefix.rfind("[")
+                if open_br != -1:
+                    parsed = _parse_single_tool_block(prefix[open_br:])
+                    if parsed:
+                        out_parts.append(prefix[:open_br])
+                        tool_calls.extend(parsed)
+                        matched = True
+                if not matched:
+                    out_parts.append(cur[:close_idx + len("</tool_call>")])
+                cur = cur[close_idx + len("</tool_call>"):]
+            out_parts.append(cur)
+            cleaned = "".join(out_parts)
+
+        # 4. Strip any orphaned closing `</tool_call>` tags when tool calls were extracted
+        if tool_calls and "</tool_call>" in cleaned.lower():
+            cleaned = re.sub(r"</tool_call>", "", cleaned, flags=re.IGNORECASE)
+
     return cleaned.strip() if (reasoning_parts or tool_calls) else cleaned, "\n\n".join(reasoning_parts).strip(), tool_calls
 
 
@@ -254,11 +377,11 @@ def compute_qwen4_kv_budget(
     max_ctx: int | str = "auto",
     n_slots: int = 4,
     max_pages: int = 0,
-    kv_quant: str = "tq2",
+    kv_quant: str = "fp16",
     n_ctx_train: int = Q4_ENGINE_MAX_CTX,
 ) -> dict[str, Any]:
     """Compute honest VRAM-bounded paged KV pool size and effective_max_ctx for Qwen4-v2 (up to 1M)."""
-    kv_str = kv_quant.lower() if str(kv_quant).lower() in KV_FORMATS else "tq2"
+    kv_str = kv_quant.lower() if str(kv_quant).lower() in KV_FORMATS else "fp16"
     kv_int = KV_FORMATS[kv_str]
     bytes_per_page = KV_PAGE_BYTES[kv_int]
     train_ctx = int(n_ctx_train) if int(n_ctx_train or 0) > 0 else Q4_ENGINE_MAX_CTX
@@ -291,9 +414,9 @@ def compute_qwen4_kv_budget(
 
 
 def _qwen4_aitherkvcache_info(eng: Any, used_p: int, tot_p: int) -> dict[str, Any]:
-    kv_str = str(getattr(eng, "kv_quant_str", "tq2") or "tq2").lower()
+    kv_str = str(getattr(eng, "kv_quant_str", "fp16") or "fp16").lower()
     if kv_str not in KV_FORMATS:
-        kv_str = "tq2"
+        kv_str = "fp16"
     bpp = int(getattr(eng, "kv_bytes_per_page", KV_PAGE_BYTES[KV_FORMATS[kv_str]]) or KV_PAGE_BYTES[KV_FORMATS[kv_str]])
     k_fmt, v_fmt = KV_KV_FORMATS[kv_str]
     return {
@@ -324,7 +447,7 @@ class AwzealQwen4V2Engine:
         max_ctx: int | str = "auto",
         n_slots: int = 4,
         max_pages: int = 0,
-        kv_quant: str = "tq2",
+        kv_quant: str = "fp16",
         vram_headroom_gib: float = 0.45,
         ple_in_ram: bool = True,
         ple_file: str = "",
@@ -498,18 +621,18 @@ class AwzealQwen4V2Engine:
                     "(rebuild libawzeal_qwen4_v2_unified.so)"
                 )
 
-        self._fd = os.open(gguf_path, os.O_RDONLY)
-        self._mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_COPY)
-        self._base_addr = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
+        self._fd = open_binary_ro(gguf_path)
+        self._mm = mmap_readonly(self._fd, 0)
+        self._base_addr = mmap_base_addr(self._mm)
 
         # Auto-size KV pages cleanly from live free VRAM so we NEVER OOM co-resident OR solo!
         free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
         self.lib.q4_get_vram(ctypes.byref(free_b), ctypes.byref(total_b))
         weights_bytes = sum(nb for name, (_, _, _, nb) in self.tensors.items() if name != "per_layer_token_embd.weight")
         self.exp_type = int(self.tensors.get("blk.0.ffn_gate_exps.weight", (None, 12, 0, 0))[1])
-        # KV format: fp16 (0) | tq2 = Hadamarized 1.58-bit (1) | tq3 = Hadamarized 3-bit register-fused (2)
-        #            | k16v3 = exact FP16 K + Hadamarized 3-bit V (3)
-        self.kv_quant_str = kv_quant.lower() if kv_quant.lower() in KV_FORMATS else "tq2"
+        # KV format: fp16 (0, exact default) | tq2 = Hadamarized 1.58-bit (1, opt-in low-VRAM)
+        #            | tq3 = Hadamarized 3-bit register-fused (2) | k16v3 = exact FP16 K + 3-bit V (3)
+        self.kv_quant_str = kv_quant.lower() if kv_quant.lower() in KV_FORMATS else "fp16"
         kv_quant_int = KV_FORMATS[self.kv_quant_str]
         if kv_quant_int >= 2 and not hasattr(self.lib, "q4_kv_format"):
             raise RuntimeError(f"{os.path.basename(lib_path)} has no {self.kv_quant_str} KV kernels (use libawzeal_qwen4_v2_kv3*.so)")
@@ -612,7 +735,7 @@ class AwzealQwen4V2Engine:
         bind_ple_type(self.lib, self.handle, self.ple_type, os.path.basename(lib_path))
 
         # Resolve PLE residency mode (ram / ssd-lru / mmap) and open sidecar fd if needed
-        self._ple_fd = os.open(self.ple_path, os.O_RDONLY) if self.ple_is_sidecar else self._fd
+        self._ple_fd = open_binary_ro(self.ple_path) if self.ple_is_sidecar else self._fd
         self._ple_buf = None
         self._ple_cache = None
         self._ple_mmap_obj = None
@@ -628,34 +751,57 @@ class AwzealQwen4V2Engine:
             else:
                 self.ple_mode = "ram" if req_ple_mode == "auto" else req_ple_mode
         else:
-            self.ple_mode = "ram" if ple_in_ram else "mmap"
+            self.ple_mode = "ram" if (ple_in_ram or sys.platform == "win32") else "mmap"
 
         ple_dtype_name = PLE_TYPE_NAMES.get(self.ple_type, str(self.ple_type))
         src_tag = f"sidecar {os.path.basename(self.ple_path)}" if self.ple_is_sidecar else "embedded"
         if self.ple_mode == "ssd-lru":
             if AwzealSsdPleCache is None:
-                raise RuntimeError("ple_mode=ssd-lru requires awzeal_ple_cache.py")
-            self._ple_cache = AwzealSsdPleCache(
-                self._ple_fd,
-                self.ple_file_off,
-                ple_nbytes,
-                row_bytes=self.ple_row_bytes,
-                cache_mb=eff_cache_mb,
-            )
-            self.ple_ptr = self._ple_cache.ple_ptr
-            print(
-                f"[awzeal-qwen4-v2] PLE SSD-LRU cache ({eff_cache_mb} MiB, {ple_dtype_name} "
-                f"{self.ple_row_bytes} B/row, {self._ple_cache.total_slots:,} slots, {src_tag}, 0 B VRAM)",
-                flush=True,
-            )
-        elif self.ple_mode == "ram":
+                if sys.platform == "win32":
+                    print(
+                        "[awzeal-qwen4-v2] WARNING: --ple-mode ssd-lru requires awzeal_ple_cache.py; "
+                        "falling back to --ple-mode ram on Windows",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self.ple_mode = "ram"
+                else:
+                    raise RuntimeError("ple_mode=ssd-lru requires awzeal_ple_cache.py")
+            else:
+                try:
+                    self._ple_cache = AwzealSsdPleCache(
+                        self._ple_fd,
+                        self.ple_file_off,
+                        ple_nbytes,
+                        row_bytes=self.ple_row_bytes,
+                        cache_mb=eff_cache_mb,
+                    )
+                    self.ple_ptr = self._ple_cache.ple_ptr
+                    print(
+                        f"[awzeal-qwen4-v2] PLE SSD-LRU cache ({eff_cache_mb} MiB, {ple_dtype_name} "
+                        f"{self.ple_row_bytes} B/row, {self._ple_cache.total_slots:,} slots, {src_tag}, 0 B VRAM)",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    if sys.platform == "win32":
+                        print(
+                            f"[awzeal-qwen4-v2] WARNING: --ple-mode ssd-lru is unavailable on Windows ({exc}); "
+                            "falling back to --ple-mode ram",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        self._ple_cache = None
+                        self.ple_mode = "ram"
+                    else:
+                        raise
+        if self.ple_mode == "ram":
             t_ple0 = time.perf_counter()
             buf = bytearray(ple_nbytes)
             mv = memoryview(buf)
             done = 0
             chunk = 64 * 1024 * 1024
             while done < ple_nbytes:
-                blk = os.pread(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
+                blk = pread_portable(self._ple_fd, min(chunk, ple_nbytes - done), self.ple_file_off + done)
                 if not blk:
                     break
                 mv[done:done + len(blk)] = blk
@@ -667,9 +813,9 @@ class AwzealQwen4V2Engine:
                 f"{ple_dtype_name} {self.ple_row_bytes} B/row, {src_tag}, 0 B VRAM) in {time.perf_counter()-t_ple0:.1f}s",
                 flush=True,
             )
-        else:
+        elif self.ple_mode != "ssd-lru":
             self.ple_mode = "mmap"
-            if AwzealMmapPle is not None:
+            if AwzealMmapPle is not None and sys.platform != "win32":
                 try:
                     self._ple_mmap_obj = AwzealMmapPle(
                         self._ple_fd,
@@ -687,8 +833,8 @@ class AwzealQwen4V2Engine:
                     self._ple_mmap_obj = None
             if self._ple_mmap_obj is None:
                 if self.ple_is_sidecar:
-                    self._ple_mm = mmap.mmap(self._ple_fd, 0, access=mmap.ACCESS_COPY)
-                    ple_base = ctypes.addressof(ctypes.c_char.from_buffer(self._ple_mm))
+                    self._ple_mm = mmap_readonly(self._ple_fd, 0)
+                    ple_base = mmap_base_addr(self._ple_mm)
                     self.ple_ptr = ctypes.c_void_p(ple_base + self.ple_file_off)
                 else:
                     self.ple_ptr = ctypes.c_void_p(self._base_addr + self.ple_file_off)
@@ -698,7 +844,7 @@ class AwzealQwen4V2Engine:
         for name, (dims, tt, off, nbytes) in self.tensors.items():
             if name == "per_layer_token_embd.weight":
                 continue
-            buf = os.pread(self._fd, nbytes, self.data_off + off)
+            buf = pread_portable(self._fd, nbytes, self.data_off + off)
             ptr = ctypes.c_char_p(buf)
             if not name.startswith("blk."):
                 rc = self.lib.q4_load_global(self.handle, name.encode(), ptr, nbytes, tt)
@@ -1036,6 +1182,7 @@ class _GenRequest:
     stop_strs: List[str]
     out_q: queue.Queue = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    cancel_check: Optional[Any] = None
     t_submit: float = 0.0
 
     # Runtime slot state (owned exclusively by scheduler thread)
@@ -1218,7 +1365,7 @@ class _ContinuousBatchScheduler:
         pkv_kwargs: dict[str, Any] = {
             "model_sig": compute_model_sig(
                 getattr(engine, "gguf_path", ""),
-                getattr(engine, "kv_quant_str", "tq2"),
+                getattr(engine, "kv_quant_str", "fp16"),
                 int(getattr(engine, "max_ctx", 0)),
             ),
             "model_fp": f"{model_id}:{engine.kv_quant_str}",
@@ -1243,6 +1390,7 @@ class _ContinuousBatchScheduler:
         lora_scales: Optional[dict[int, float]] = None,
         want_logprobs: bool = False,
         top_logprobs: int = 0,
+        cancel_check: Optional[Any] = None,
     ) -> _GenRequest:
         prompt_ids = self.engine.tok.encode(prompt_text)
         if not prompt_ids:
@@ -1262,6 +1410,7 @@ class _ContinuousBatchScheduler:
                 temperature=temperature,
                 top_p=top_p,
                 stop_strs=stop_strs,
+                cancel_check=cancel_check,
                 t_submit=time.perf_counter(),
                 lora_scales=dict(lora_scales or {}),
                 want_logprobs=bool(want_logprobs),
@@ -1279,6 +1428,7 @@ class _ContinuousBatchScheduler:
         top_p: float,
         stop: Optional[List[str]],
         priority: int = 1,
+        cancel_check: Optional[Any] = None,
     ) -> _GenRequest:
         prompt_ids = list(mm_prefill.prompt_ids)
         max_new = min(max_new_tokens, max(1, self.engine.max_ctx - len(prompt_ids) - 1))
@@ -1294,6 +1444,7 @@ class _ContinuousBatchScheduler:
                 temperature=temperature,
                 top_p=top_p,
                 stop_strs=stop_strs,
+                cancel_check=cancel_check,
                 t_submit=time.perf_counter(),
                 has_vision=bool(mm_prefill.vision_tokens > 0),
                 vis_embd_buf=mm_prefill.vis_embd_buf,
@@ -1646,7 +1797,7 @@ class _ContinuousBatchScheduler:
         with self._cv:
             while self._pending:
                 prio, _, req = self._pending[0]
-                if req.cancelled.is_set():
+                if self._is_req_cancelled(req):
                     heapq.heappop(self._pending)
                     self.stats["cancelled_pending"] += 1
                     req.out_q.put(("done", {"prompt_tokens": len(req.prompt_ids), "completion_tokens": 0, "finish_reason": "cancelled", "text": ""}))
@@ -1687,11 +1838,25 @@ class _ContinuousBatchScheduler:
                         req.out_q.put(("progress", build_prefill_progress_payload(req, self.last_prefill_tps)))
                 self._prefilling.append(req)
 
+    @staticmethod
+    def _is_req_cancelled(r: _GenRequest) -> bool:
+        if r.cancelled.is_set():
+            return True
+        cc = r.cancel_check
+        if cc is not None:
+            try:
+                if cc():
+                    r.cancelled.set()
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _prune_cancelled(self) -> None:
         if self._prefilling:
             keep: List[_GenRequest] = []
             for r in self._prefilling:
-                if r.cancelled.is_set():
+                if self._is_req_cancelled(r):
                     self.stats["cancelled_prefill"] += 1
                     self._finish_req(r, "cancelled")
                 else:
@@ -1700,7 +1865,7 @@ class _ContinuousBatchScheduler:
         if self._decoding:
             alive: List[_GenRequest] = []
             for r in self._decoding:
-                if r.cancelled.is_set():
+                if self._is_req_cancelled(r):
                     self.stats["cancelled_decode"] += 1
                     self._finish_req(r, "cancelled")
                 else:
@@ -1961,12 +2126,21 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def _client_gone(self) -> bool:
             """True if the peer closed its socket (FIN/RST) -- probed without consuming any bytes."""
+            sock = getattr(self, "connection", None)
+            if sock is None:
+                return False
             try:
-                readable, _, _ = select.select([self.connection], [], [], 0)
+                fd = sock.fileno()
+                if fd < 0:
+                    return True
+                readable, _, exceptional = select.select([sock], [], [sock], 0)
+                if exceptional:
+                    return True
                 if not readable:
                     return False
-                return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-            except (BlockingIOError, InterruptedError):
+                flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+                return sock.recv(1, flags) == b""
+            except (BlockingIOError, InterruptedError, socket.timeout):
                 return False
             except OSError:
                 return True
@@ -1974,8 +2148,11 @@ def _make_handler(sched: _ContinuousBatchScheduler):
         def _next_event(self, req: _GenRequest) -> Optional[tuple[str, Any]]:
             """Wait for the next scheduler event; cancel the request (and return None) if the client left."""
             while True:
+                if self._client_gone():
+                    req.cancelled.set()
+                    return None
                 try:
-                    return req.out_q.get(timeout=0.5)
+                    return req.out_q.get(timeout=0.25)
                 except queue.Empty:
                     if self._client_gone():
                         req.cancelled.set()
@@ -2367,7 +2544,10 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         },
                     )
                     return
-                req = sched.submit_multimodal(mm_prefill, max_tokens, temperature, top_p, stop, priority=prio)
+                req = sched.submit_multimodal(
+                    mm_prefill, max_tokens, temperature, top_p, stop,
+                    priority=prio, cancel_check=self._client_gone,
+                )
             else:
                 if is_raw_completion:
                     prompt_text = str(raw_prompt)
@@ -2402,6 +2582,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     prompt_text, max_tokens, temperature, top_p, stop,
                     priority=prio, lora_scales=lora_scales,
                     want_logprobs=want_logprobs, top_logprobs=top_logprobs,
+                    cancel_check=self._client_gone,
                 )
 
             if not stream:
@@ -2641,17 +2822,33 @@ def main() -> int:
     )
     ap.add_argument("--n-slots", type=int, default=4)
     ap.add_argument("--max-pages", type=int, default=0, help="0 = auto-size from live free VRAM")
-    _kv_bits_env = {"16": "fp16", "2": "tq2", "3": "tq3", "k16v3": "k16v3"}.get(os.environ.get("AWZEAL_KV_BITS", "").strip(), "tq2")
-    ap.add_argument("--kv-quant", "--kv-cache", dest="kv_quant", default=_kv_bits_env, choices=["tq2", "tq3", "k16v3", "fp16"],
-                    help="KV cache format (env AWZEAL_KV_BITS=16|2|3|k16v3 sets the default): tq3 = 3-bit register-fused K+V; "
-                         "k16v3 = exact FP16 K + 3-bit V (recovers fp16 look-alike-distractor recall; 820 KiB/page = 12.81 GiB @ 1M)")
+    _kv_bits_env = {
+        "16": "fp16",
+        "fp16": "fp16",
+        "2": "tq2",
+        "tq2": "tq2",
+        "3": "tq3",
+        "tq3": "tq3",
+        "k16v3": "k16v3",
+    }.get(os.environ.get("AWZEAL_KV_BITS", "").strip().lower(), "fp16")
+    ap.add_argument(
+        "--kv-quant",
+        "--kv-cache",
+        dest="kv_quant",
+        default=_kv_bits_env,
+        choices=["fp16", "tq2", "tq3", "k16v3"],
+        help="KV cache format (default: fp16 exact for full answer/tool-call accuracy; env AWZEAL_KV_BITS=16|2|3|k16v3). "
+             "Opt-in compressed low-VRAM modes: tq2 = 1.58-bit (~6.4x smaller KV, trades tool-call/answer accuracy for VRAM); "
+             "tq3 = 3-bit register-fused K+V; k16v3 = exact FP16 K + 3-bit V (820 KiB/page = 12.81 GiB @ 1M)",
+    )
     ap.add_argument("--vram-headroom-gib", type=float, default=0.45)
     ap.add_argument("--no-ple-ram", action="store_true")
     ap.add_argument("--ple-file", "--ple", dest="ple_file", default=os.environ.get("AWZEAL_PLE_FILE", ""),
                     help="Optional external PLE sidecar GGUF (env AWZEAL_PLE_FILE; required for body-only GGUFs)")
-    ap.add_argument("--ple-mode", default=os.environ.get("AWZEAL_PLE_MODE", ""),
+    _default_ple_mode = os.environ.get("AWZEAL_PLE_MODE", "ram" if sys.platform == "win32" else "")
+    ap.add_argument("--ple-mode", default=_default_ple_mode,
                     choices=["", "auto", "ram", "ssd-lru", "mmap"],
-                    help="PLE residency mode: ram, ssd-lru, mmap, or auto (env AWZEAL_PLE_MODE)")
+                    help="PLE residency mode: ram, ssd-lru, mmap, or auto (default: ram on Windows, auto/ram on POSIX; env AWZEAL_PLE_MODE)")
     ap.add_argument("--ple-cache-mb", type=int, default=int(os.environ.get("AWZEAL_PLE_CACHE_MB", "384")),
                     help="SSD-LRU PLE cache budget in MiB when --ple-mode=ssd-lru (env AWZEAL_PLE_CACHE_MB)")
     ap.add_argument("--kv-3fs-dir", dest="kv_3fs_dir", default=os.environ.get("AWZEAL_3FS_KV_DIR", ""),

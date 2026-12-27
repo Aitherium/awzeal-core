@@ -20,7 +20,8 @@ irm a30.run/zeal | iex
 curl -fsSL a30.sh/zeal | sh
 ```
 
-- **Auto GPU tiering:** selects **`128e`** (`5.49 GiB` GPU weights, fits 12–16 GB cards like RTX 4060 Ti 16GB / 4070 Ti Super / 4080 / 5070 Laptop) when VRAM `< 20 GB`, or **`256e`** (`8.81 GiB` GPU weights) on 24 GB+ GPUs (`RTX 4090` / `5090` / `DGX Spark`).
+- **Auto GPU tiering & 16 GB GPU recommendation:** **`256e`** (`AitherZeal-35B-v2-PTQ1_0-MoTE.gguf`, `8.81 GiB` GPU weights, `~10.5 GB` peak VRAM with lossless `fp16` KV at 32K context, `19/20` accuracy) is recommended for **16 GB+ GPUs** (`RTX 4060 Ti 16GB` / `RTX 4070 Ti Super` / `RTX 4080` / `RTX 4090` / `5090` / `DGX Spark`). Reserve **`128e`** (`5.49 GiB` GPU weights) for **8–12 GB GPUs** (`RTX 5070 Laptop 12GB`, `RTX 4070 12GB`).
+- **Default KV cache (`fp16` vs opt-in `tq2`):** Both servers and `awzeal-d` default to exact **`--kv-quant fp16`** for full answer and tool-calling accuracy. Pass **`--kv-quant tq2`** (opt-in low-VRAM mode) to save ~0.5–2.2 GB VRAM (or fit 1M context on smaller GPUs) at the cost of reduced tool-call and answer accuracy on dense/hybrid models.
 - **Overrides:** set `ZEAL_MODEL=128e|256e|v3`, `ZEAL_CUDA_ARCHS=89|120|121`, `ZEAL_PORT=8126`, or `ZEAL_DRY_RUN=1` before running.
 - **Full `awzeal-d` + WSL2 guide:** [`rust/awzeal-d/README.md`](rust/awzeal-d/README.md) · **Playbook source:** [`Aitherium/AitherZero` `awzeal-wsl.psd1`](https://github.com/Aitherium/AitherZero/blob/main/library/playbooks/awzeal-wsl.psd1).
 
@@ -28,9 +29,9 @@ curl -fsSL a30.sh/zeal | sh
 
 | Preset | File | GPU Weights | Full GGUF Size | SHA-256 | Public Download |
 |---|---|---|---|---|---|
-| **`128e`** *(12–16 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
-| **`256e`** *(24 GB+ GPUs)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
-| **`v3`** *(24 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
+| **`128e`** *(8–12 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
+| **`256e`** *(16 GB+ GPUs — recommended, `~10.5 GB` VRAM w/ `fp16` KV, 19/20)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
+| **`v3`** *(16 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
 
 > **Place GGUFs on native Linux ext4** (e.g., `/var/lib/aither/models/aitherzeal-35b/`), never on Windows `/mnt/c` (9p DrvFS stalls SSD-LRU PLE table reads).
 
@@ -245,11 +246,13 @@ Serve AitherZeal-35B (`128E` or `256E` — `expert_count` is auto-detected from 
 AWZEAL_LOOP_STEER=1 LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
   /opt/awzeal/bin/awzeal-d \
     --host 127.0.0.1 --port 8126 \
-    --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf \
+    --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf \
     --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so \
-    --kv-quant tq2 --max-ctx 32768 --n-slots 1 \
+    --kv-quant fp16 --max-ctx 32768 --n-slots 1 \
     --ple-mode ssd-lru --ple-cache-mb 512 --disable-nvml
 ```
+
+- **Why `--kv-quant fp16` (now the default):** Exact FP16 KV preserves full answer and tool-call accuracy (e.g., 19/20 answers & 9–10/10 tool calls on 256-expert AitherZeal 35B v2 at `~10.5 GB` VRAM on a 16 GB card). Pass `--kv-quant tq2` as an opt-in low-VRAM mode when you need 6–7× smaller KV pools (such as 1M-token context or 8–12 GB cards).
 
 - **Why explicit `--ple-mode ssd-lru --ple-cache-mb 512`:** `PleMode::Auto` picks `ssd-lru` under WSL2's default 16 GB RAM cap, but if `.wslconfig` raises WSL RAM above ~24 GB, `Auto` flips to full-RAM preload (~13 GB PLE). Pinning `ssd-lru` keeps host RAM deterministic.
 - **Clean VRAM unload on WSL2:** Killing `wsl.exe` from Windows does **not** reliably terminate `awzeal-d` inside Linux or release GPU memory. Always send `SIGTERM` explicitly inside the distro:
@@ -277,13 +280,13 @@ python3 /opt/awzeal/awzeal_serve.py \
   --host 127.0.0.1 --port 8098
 ```
 
-Qwen4-35B-A3B PTQ1_0 MoE with paged ternary KV, on :8126:
+Qwen4-35B-A3B PTQ1_0 MoE with paged KV (defaults to exact `fp16`; pass `--kv-quant tq2` for low-VRAM / 1M context), on :8126:
 
 ```bash
 python3 /opt/awzeal/awzeal_qwen4_v2_serve.py \
   --gguf /models/Qwen4-35B-A3B-PTQ1_0-MoTE.gguf \
   --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so \
-  --max-ctx 131072 --n-slots 4 --kv-quant tq2 --host 127.0.0.1 --port 8126
+  --max-ctx 32768 --n-slots 4 --kv-quant fp16 --host 127.0.0.1 --port 8126
 ```
 
 Then:

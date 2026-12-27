@@ -21,7 +21,7 @@ irm a30.run/zeal | iex
 curl -fsSL a30.sh/zeal | sh
 ```
 
-Auto-detects GPU VRAM (`< 20 GB` -> `128E` `5.49 GiB` GPU weights; `>= 20 GB` -> `256E` `8.81 GiB` GPU weights) and SM architecture (`89` RTX 40, `120` RTX 50, `121` DGX Spark). Override with `ZEAL_MODEL=128e|256e|v3`, `ZEAL_CUDA_ARCHS=89`, `ZEAL_PORT=8126`, or `ZEAL_DRY_RUN=1`.
+Recommends **`256E`** (`AitherZeal-35B-v2-PTQ1_0-MoTE.gguf`, `8.81 GiB` GPU weights / `~10.5 GB` peak VRAM with `fp16` KV at 32K context, `19/20` quality) on **16 GB+ GPUs** (`RTX 4060 Ti 16GB` / `RTX 4070 Ti Super` / `RTX 4080` / `4090` / `5090` / `DGX Spark`), and **`128E`** (`5.49 GiB` GPU weights) on **8–12 GB GPUs** (`RTX 5070 Laptop` / `RTX 4070 12GB`). Override with `ZEAL_MODEL=128e|256e|v3`, `ZEAL_CUDA_ARCHS=89`, `ZEAL_PORT=8126`, or `ZEAL_DRY_RUN=1`.
 
 ---
 
@@ -49,9 +49,9 @@ sudo install -m 0755 build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so /o
    ```powershell
    wsl.exe -d awnix -- env AWZEAL_LOOP_STEER=1 LD_LIBRARY_PATH=/usr/local/cuda/lib64 `
      /opt/awzeal/bin/awzeal-d --host 127.0.0.1 --port 8126 `
-     --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf `
+     --gguf /var/lib/aither/models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf `
      --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so `
-     --kv-quant tq2 --max-ctx 32768 --n-slots 1 `
+     --kv-quant fp16 --max-ctx 32768 --n-slots 1 `
      --ple-mode ssd-lru --ple-cache-mb 512 --disable-nvml
    ```
 4. **Windows UNC paths (for binary/library pinning):**
@@ -69,4 +69,4 @@ sudo install -m 0755 build/libawzeal_qwen4_v2.so build/libawzeal_ple_cache.so /o
 
 - **Standard turns:** `"temperature": 0.2, "presence_penalty": 1.0` (with `AWZEAL_LOOP_STEER=1` on the server).
 - **High-effort / verification turns (EMNLP 2026 Eq. 4):** add `"moe_top_k": 16, "moe_eq4_rescale": true`.
-- **KV cache sizing:** `--max-pages` defaults to `0`, which caps at `ceil(max_ctx / 64) * min(n_slots, 4)` (`512` TQ2 pages ≈ `102 MiB` for `32768` ctx / `1` slot) rather than hoarding free VRAM.
+- **KV cache default & sizing:** `--kv-quant` defaults to **`fp16`** (exact KV for full answer and tool-calling accuracy; ~10.5 GB total VRAM with 256E at 32K context on a 16 GB card). Pass **`--kv-quant tq2`** as an opt-in low-VRAM mode (~6.4× smaller KV pages at reduced accuracy/tool-call rate). `--max-pages` defaults to `0`, which caps at `ceil(max_ctx / 64) * min(n_slots, 4)` rather than hoarding free VRAM.
