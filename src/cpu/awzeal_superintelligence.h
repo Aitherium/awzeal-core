@@ -27,6 +27,12 @@
 extern "C" {
 #endif
 
+#ifdef _WIN32
+#define SI_API __declspec(dllexport)
+#else
+#define SI_API
+#endif
+
 typedef struct awzeal_si awzeal_si;
 
 /* Open and initialize a `superintelligence` GGUF model via read-only mmap.
@@ -37,7 +43,7 @@ typedef struct awzeal_si awzeal_si;
  * Returns NULL and writes a human-readable diagnostic into `err` on failure (including
  * fail-closed rejection when `superintelligence.mhc_streams > 0`).
  */
-awzeal_si *si_create(
+SI_API awzeal_si *si_create(
     const char *gguf_path,
     int         max_ctx,
     int         n_slots,
@@ -46,24 +52,24 @@ awzeal_si *si_create(
     int         err_cap
 );
 
-void    si_destroy(awzeal_si *m);
+SI_API void    si_destroy(awzeal_si *m);
 
 /* Model & runtime metadata queries */
-int64_t si_n_vocab(const awzeal_si *m);
-int64_t si_n_embd(const awzeal_si *m);
-int64_t si_n_layer(const awzeal_si *m);
-int64_t si_n_head(const awzeal_si *m);
-int64_t si_n_head_kv(const awzeal_si *m);
-int64_t si_max_ctx(const awzeal_si *m);
-int64_t si_n_slots(const awzeal_si *m);
-int64_t si_attn_res_block_size(const awzeal_si *m);
-int64_t si_sliding_window(const awzeal_si *m);
-float   si_logit_softcap(const awzeal_si *m);
+SI_API int64_t si_n_vocab(const awzeal_si *m);
+SI_API int64_t si_n_embd(const awzeal_si *m);
+SI_API int64_t si_n_layer(const awzeal_si *m);
+SI_API int64_t si_n_head(const awzeal_si *m);
+SI_API int64_t si_n_head_kv(const awzeal_si *m);
+SI_API int64_t si_max_ctx(const awzeal_si *m);
+SI_API int64_t si_n_slots(const awzeal_si *m);
+SI_API int64_t si_attn_res_block_size(const awzeal_si *m);
+SI_API int64_t si_sliding_window(const awzeal_si *m);
+SI_API float   si_logit_softcap(const awzeal_si *m);
 
 /* Slot KV cache management */
-void    si_slot_reset(awzeal_si *m, int slot);
-int     si_slot_pos(const awzeal_si *m, int slot);
-int     si_kv_stats(const awzeal_si *m, int *out_used_pages, int *out_total_pages);
+SI_API void    si_slot_reset(awzeal_si *m, int slot);
+SI_API int     si_slot_pos(const awzeal_si *m, int slot);
+SI_API int     si_kv_stats(const awzeal_si *m, int *out_used_pages, int *out_total_pages);
 
 /* Prefill / evaluate `n_toks` contiguous tokens starting at `start_pos` in `slot`.
  * If want_logits != 0, computes logits for the last token, caches them per-slot (and copies
@@ -71,7 +77,7 @@ int     si_kv_stats(const awzeal_si *m, int *out_used_pages, int *out_total_page
  * If want_logits == 0, updates KV caches and returns -1 on success.
  * Returns <= -200 on error, or -100 if `start_pos + n_toks > max_ctx`.
  */
-int     si_prefill_chunk(
+SI_API int     si_prefill_chunk(
     awzeal_si     *m,
     int            slot,
     const int32_t *tok_ids,
@@ -86,7 +92,7 @@ int     si_prefill_chunk(
  * If `out_logits != NULL`, writes `B * n_vocab` float32 logits row-major.
  * Returns 0 on success, < 0 on error.
  */
-int     si_batch_decode(
+SI_API int     si_batch_decode(
     awzeal_si     *m,
     int            B,
     const int32_t *slots,
@@ -99,10 +105,10 @@ int     si_batch_decode(
 /* Copy last computed logits for `slot` (or most recently evaluated slot if `slot < 0`)
  * into `out_logits[0..n_vocab-1]`. Returns 0 on success, < 0 on error.
  */
-int     si_get_logits(const awzeal_si *m, int slot, float *out_logits, int cap);
+SI_API int     si_get_logits(const awzeal_si *m, int slot, float *out_logits, int cap);
 
 /* Argmax helper over n_vocab logits. */
-int32_t si_argmax(const float *logits, int n_vocab);
+SI_API int32_t si_argmax(const float *logits, int n_vocab);
 
 #ifdef __cplusplus
 }

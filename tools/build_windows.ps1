@@ -33,6 +33,13 @@ if (-not $CudaOnly) {
         -o "$OutPath\libawzeal_bonsai.dll" `
         "$RepoRoot\src\portable\bonsai.c" -lm -lpthread
     if ($LASTEXITCODE -ne 0) { throw "gcc failed building libawzeal_bonsai.dll" }
+
+    Write-Host "[awzeal-win] Building Superintelligence CPU core (libawzeal_superintelligence.dll)..."
+    & $gcc.Source -O3 -mavx2 -mfma -mf16c -Wall -Wno-unused-function -fopenmp -shared `
+        -I"$RepoRoot\src" `
+        -o "$OutPath\libawzeal_superintelligence.dll" `
+        "$RepoRoot\src\cpu\awzeal_superintelligence.c" -fopenmp -lm
+    if ($LASTEXITCODE -ne 0) { throw "gcc failed building libawzeal_superintelligence.dll" }
 }
 
 if ($CpuOnly) {

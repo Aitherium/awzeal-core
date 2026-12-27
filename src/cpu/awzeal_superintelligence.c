@@ -10,16 +10,22 @@
 #include "cpu/awzeal_superintelligence.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -115,7 +121,12 @@ typedef struct {
 
 struct awzeal_si {
     /* mmap */
+#ifdef _WIN32
+    HANDLE         win_file;
+    HANDLE         win_map;
+#else
     int            fd;
+#endif
     const uint8_t *map;
     uint64_t       file_size;
 
@@ -1133,6 +1144,47 @@ awzeal_si *si_create(
         return NULL;
     }
 
+#ifdef _WIN32
+    HANDLE hfile = CreateFileA(
+        gguf_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+    if (hfile == INVALID_HANDLE_VALUE) {
+        set_err(err, err_cap, "CreateFileA(%s) failed (err=%lu)", gguf_path, (unsigned long)GetLastError());
+        return NULL;
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(hfile, &li) || li.QuadPart < 32) {
+        set_err(err, err_cap, "GetFileSizeEx(%s) failed or file too small", gguf_path);
+        CloseHandle(hfile);
+        return NULL;
+    }
+    uint64_t file_size = (uint64_t)li.QuadPart;
+    HANDLE hmap = CreateFileMappingA(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) {
+        set_err(err, err_cap, "CreateFileMappingA(%s) failed (err=%lu)", gguf_path, (unsigned long)GetLastError());
+        CloseHandle(hfile);
+        return NULL;
+    }
+    void *mapped = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+    if (!mapped) {
+        set_err(err, err_cap, "MapViewOfFile(%s) failed (err=%lu)", gguf_path, (unsigned long)GetLastError());
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        return NULL;
+    }
+
+    awzeal_si *m = (awzeal_si *)calloc(1, sizeof(*m));
+    if (!m) {
+        UnmapViewOfFile(mapped);
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        set_err(err, err_cap, "OOM allocating awzeal_si");
+        return NULL;
+    }
+    m->win_file = hfile;
+    m->win_map = hmap;
+#else
     int fd = open(gguf_path, O_RDONLY);
     if (fd < 0) {
         set_err(err, err_cap, "open(%s) failed: %s", gguf_path, strerror(errno));
@@ -1160,6 +1212,7 @@ awzeal_si *si_create(
         return NULL;
     }
     m->fd = fd;
+#endif
     m->map = (const uint8_t *)mapped;
     m->file_size = file_size;
     m->rms_eps = 1e-6f;
@@ -1734,10 +1787,16 @@ void si_destroy(awzeal_si *m) {
     free(m->sc_partial);
     free(m->sc_res_src);
     free(m->sc_res_logits);
+#ifdef _WIN32
+    if (m->map) UnmapViewOfFile((void *)m->map);
+    if (m->win_map) CloseHandle(m->win_map);
+    if (m->win_file && m->win_file != INVALID_HANDLE_VALUE) CloseHandle(m->win_file);
+#else
     if (m->map && m->map != MAP_FAILED && m->file_size > 0) {
         munmap((void *)m->map, (size_t)m->file_size);
     }
     if (m->fd >= 0) close(m->fd);
+#endif
     free(m);
 }
 
