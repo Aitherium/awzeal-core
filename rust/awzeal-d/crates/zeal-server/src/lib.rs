@@ -13,6 +13,7 @@ pub mod nvml;
 pub mod prefix_kv;
 pub mod priority;
 pub mod real_engine;
+pub mod reflex_vision;
 pub mod scheduler;
 pub mod speculative;
 pub mod stillness;

@@ -14,6 +14,7 @@ use crate::ephemeral_recall::{
 };
 use crate::lora_manager::{LoraLoadRequest, check_admin_auth};
 use crate::nvml::NvmlReader;
+use crate::reflex_vision::{EYE_PATCH_BYTES, ReflexVisionRuntime};
 use crate::stillness::StillnessRuntime;
 use crate::worldmodel::WorldModelRuntime;
 use crate::priority::parse_request_priority;
@@ -45,6 +46,7 @@ pub struct AppState {
     pub nvml: Arc<NvmlReader>,
     pub worldmodel: Option<Arc<WorldModelRuntime>>,
     pub stillness: Option<Arc<StillnessRuntime>>,
+    pub reflex_vision: Option<Arc<ReflexVisionRuntime>>,
 }
 
 /// Drops immediately on TCP disconnect / future cancellation -> frees GPU slot on next tick.
@@ -148,6 +150,13 @@ pub async fn handle_request(
         (Method::POST, "/v1/worldmodel/reload") => handle_worldmodel_reload(state).await,
         (Method::GET, "/v1/stillness/status") => handle_stillness_status(&state),
         (Method::POST, "/v1/stillness/eval") => handle_stillness_eval(req, state).await,
+        (Method::GET, "/v1/vision/reflex") => handle_reflex_status(&state),
+        (Method::POST, "/v1/vision/reflex") => handle_reflex_infer_json(req, state).await,
+        (Method::POST, "/v1/vision/reflex/raw") => {
+            handle_reflex_infer_raw(req, query.as_deref(), &headers, state).await
+        }
+        (Method::POST, "/v1/vision/reflex/adapt") => handle_reflex_adapt(req, state).await,
+        (Method::POST, "/v1/vision/reflex/reset") => handle_reflex_reset(&state),
         _ => json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("Unknown path: {path}") }),
@@ -199,6 +208,10 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
             "dflash2_quant_mode": info.dflash2_quant_mode,
             "worldmodel_ready": state.worldmodel.is_some(),
             "stillness_ready": state.stillness.is_some(),
+            "reflex_vision_ready": state.reflex_vision.is_some(),
+            "reflex_vision_adapted": state.reflex_vision.as_ref().map(|r| r.status().adapted).unwrap_or(false),
+            "reflex_vision_vram_mib": 0.0,
+            "reflex_fovea": state.reflex_vision.as_ref().map(|r| r.status().fovea),
             "worldmodel_loaded": state.worldmodel.as_ref().map(|w| w.status().loaded).unwrap_or(false),
             "worldmodel_vram_mib": state.worldmodel.as_ref().map(|w| w.status().vram_mb).unwrap_or(0.0),
             "worldmodel_arch": state.worldmodel.as_ref().map(|w| w.status().arch).unwrap_or("none"),
@@ -1092,7 +1105,7 @@ async fn handle_chat_completions(
     // Format, tokenize, and decode image/audio inputs OFF the GPU scheduler thread
     // (including native Qwen4-VL / Pixtral image preprocessing, Whisper log-mel spectrogram,
     // and Prefix-KV-safe ephemeral recall injection).
-    let (prompt_ids, vision_data, audio_data, pkv_max_snap_pos, recall_summary) =
+    let (prompt_ids, vision_data, audio_data, pkv_max_snap_pos, recall_summary, fovea_meta) =
         if has_vision || has_audio {
             let mut vcfg = crate::vision::VisionConfig::default();
             if let Some(dims) = state.scheduler.engine_info.mmproj_dims {
@@ -1132,12 +1145,64 @@ async fn handle_chat_completions(
                     d_out: d.d_out.max(1) as usize,
                 }
             });
+            let explicit_fovea: Option<(f32, f32, f32)> = parse_request_fovea(body);
+            let auto_fovea_flag = body
+                .get("auto_fovea")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    headers
+                        .get("x-awzeal-auto-fovea")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_bool_str)
+                })
+                .unwrap_or(false);
+            let fovea_max_age_ms = body
+                .get("fovea_max_age_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(3000)
+                .clamp(100, 60_000);
+            let fovea_crop_frac = body
+                .get("fovea_crop_fraction")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.38)
+                .clamp(0.20, 0.70);
+            let (fovea_spec, fovea_source): (Option<crate::vision::FoveaSpec>, &'static str) =
+                if let Some((nx, ny, frac)) = explicit_fovea {
+                    (
+                        Some(crate::vision::FoveaSpec {
+                            nx: nx.clamp(0.0, 1.0),
+                            ny: ny.clamp(0.0, 1.0),
+                            crop_fraction: frac.clamp(0.20, 0.70),
+                        }),
+                        "request",
+                    )
+                } else if auto_fovea_flag {
+                    if let Some((nx, ny)) = state
+                        .reflex_vision
+                        .as_ref()
+                        .and_then(|rv| rv.fresh_fovea(fovea_max_age_ms))
+                    {
+                        (
+                            Some(crate::vision::FoveaSpec {
+                                nx,
+                                ny,
+                                crop_fraction: fovea_crop_frac,
+                            }),
+                            "live_reflex",
+                        )
+                    } else {
+                        (None, "stale_or_unavailable")
+                    }
+                } else {
+                    (None, "disabled")
+                };
             let msgs_owned = messages.to_vec();
             let tok_arc = Arc::clone(&state.scheduler.tokenizer);
             let tools_owned = tools_opt.clone();
             let max_ctx = state.scheduler.engine_info.max_ctx;
             let prep_res = tokio::task::spawn_blocking(move || {
-                crate::vision::prepare_multimodal_request_with_audio(
+                crate::vision::prepare_multimodal_request_with_audio_and_fovea(
                     &msgs_owned,
                     tok_arc.as_ref(),
                     enable_thinking,
@@ -1145,12 +1210,23 @@ async fn handle_chat_completions(
                     max_ctx,
                     &vcfg,
                     acfg.as_ref(),
+                    fovea_spec,
                 )
             })
             .await;
             match prep_res {
                 Ok(Ok((ids, vd, ad))) => {
-                    (ids, Some(vd), ad, None, EphemeralRecallSummary::default())
+                    let fovea_meta = fovea_spec.map(|fs| {
+                        json!({
+                            "enabled": true,
+                            "source": fovea_source,
+                            "nx": (fs.nx * 10000.0).round() / 10000.0,
+                            "ny": (fs.ny * 10000.0).round() / 10000.0,
+                            "crop_fraction": fs.crop_fraction,
+                            "image_tiles": vd.raw_images.len(),
+                        })
+                    });
+                    (ids, Some(vd), ad, None, EphemeralRecallSummary::default(), fovea_meta)
                 }
                 Ok(Err(crate::vision::MultimodalError::InvalidAudioInput(msg))) => {
                     return json_response(
@@ -1197,7 +1273,7 @@ async fn handle_chat_completions(
                 tools_opt.as_deref(),
                 &recall_items,
             ) {
-                Ok((ids, cap, sum)) => (ids, None, None, cap, sum),
+                Ok((ids, cap, sum)) => (ids, None, None, cap, sum, None),
                 Err(msg) => {
                     return json_response(
                         StatusCode::BAD_REQUEST,
@@ -1326,10 +1402,20 @@ async fn handle_chat_completions(
                 "awzeal_loop_steer": stats.loop_steer,
                 "awzeal_ephemeral_recall": recall_summary,
                 "awzeal_surprisal_spans": surprisal_spans,
+                "awzeal_fovea": fovea_meta,
             }),
         );
         if let Ok(hv) = http::HeaderValue::from_str(&stats.loop_steer.steers.to_string()) {
             resp.headers_mut().insert("x-awzeal-loop-steers", hv);
+        }
+        if let Some(ref fm) = fovea_meta {
+            if let Ok(hv) = http::HeaderValue::from_str(&format!(
+                "{:.4},{:.4}",
+                fm.get("nx").and_then(Value::as_f64).unwrap_or(0.5),
+                fm.get("ny").and_then(Value::as_f64).unwrap_or(0.5)
+            )) {
+                resp.headers_mut().insert("x-awzeal-fovea", hv);
+            }
         }
         return resp;
     }
@@ -1864,6 +1950,341 @@ async fn handle_stillness_eval(
         Err(e) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "ok": false, "error": format!("stillness eval task panicked: {e}") }),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1 Reflex Vision endpoints (`/v1/vision/reflex*`, 0 MiB VRAM CPU lane)
+// ---------------------------------------------------------------------------
+
+fn parse_request_fovea(body: &Map<String, Value>) -> Option<(f32, f32, f32)> {
+    let v = body.get("fovea")?;
+    let default_frac = body
+        .get("fovea_crop_fraction")
+        .and_then(Value::as_f64)
+        .map(|f| f as f32)
+        .unwrap_or(0.38);
+    if let Some(arr) = v.as_array() {
+        if arr.len() >= 2 {
+            let x = arr[0].as_f64()? as f32;
+            let y = arr[1].as_f64()? as f32;
+            let frac = arr
+                .get(2)
+                .and_then(Value::as_f64)
+                .map(|f| f as f32)
+                .unwrap_or(default_frac);
+            return Some((x, y, frac));
+        }
+    } else if let Some(obj) = v.as_object() {
+        let x = obj
+            .get("x")
+            .or_else(|| obj.get("nx"))
+            .and_then(Value::as_f64)? as f32;
+        let y = obj
+            .get("y")
+            .or_else(|| obj.get("ny"))
+            .and_then(Value::as_f64)? as f32;
+        let frac = obj
+            .get("crop_fraction")
+            .and_then(Value::as_f64)
+            .map(|f| f as f32)
+            .unwrap_or(default_frac);
+        return Some((x, y, frac));
+    }
+    None
+}
+
+fn handle_reflex_status(state: &AppState) -> Response<RespBody> {
+    match &state.reflex_vision {
+        Some(rv) => json_response(StatusCode::OK, &json!({ "ok": true, "reflex": rv.status() })),
+        None => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "error": "reflex vision not loaded (place blazegaze.awrv at ~/.local/share/awxr/models/blazegaze.awrv or pass --reflex-vision-model)"
+            }),
+        ),
+    }
+}
+
+async fn handle_reflex_infer_raw(
+    req: Request<Incoming>,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let Some(rv) = state.reflex_vision.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "reflex vision not loaded" }),
+        );
+    };
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read raw body: {e}") }),
+            );
+        }
+    };
+    const HEADER_LEN: usize = 24;
+    if raw.len() != HEADER_LEN + EYE_PATCH_BYTES {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "error": format!("expected {} bytes (24B pose header + {}B 128x512x3 pixels), got {}", HEADER_LEN + EYE_PATCH_BYTES, EYE_PATCH_BYTES, raw.len())
+            }),
+        );
+    }
+    let f32_at = |i: usize| f32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+    let head_vec = [f32_at(0), f32_at(1), f32_at(2)];
+    let face_o3d = [f32_at(3), f32_at(4), f32_at(5)];
+
+    let is_bgr = !headers
+        .get("x-pixel-format")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().eq_ignore_ascii_case("rgb"))
+        .unwrap_or(false);
+    let qmap = parse_query(query);
+    let include_emb = qmap
+        .get("no_embedding")
+        .map(|v| !matches!(v.as_str(), "1" | "true"))
+        .unwrap_or(true)
+        && headers
+            .get("x-return-embedding")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_bool_str)
+            .unwrap_or(true);
+    let commit_fovea = qmap
+        .get("commit_fovea")
+        .and_then(|v| parse_bool_str(v))
+        .unwrap_or(true);
+
+    let pixels = raw.slice(HEADER_LEN..);
+    match tokio::task::spawn_blocking(move || {
+        rv.infer_eye_patch(&pixels, is_bgr, head_vec, face_o3d, commit_fovea, include_emb)
+    })
+    .await
+    {
+        Ok(Ok(res)) => json_response(StatusCode::OK, &json!({ "ok": true, "result": res })),
+        Ok(Err(e)) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": e })),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("reflex vision task panicked: {e}") }),
+        ),
+    }
+}
+
+async fn handle_reflex_infer_json(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let Some(rv) = state.reflex_vision.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "reflex vision not loaded" }),
+        );
+    };
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+            );
+        }
+    };
+    let Some(b64) = parsed.get("image_b64").and_then(Value::as_str) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing string field 'image_b64'" }),
+        );
+    };
+    use base64::Engine as _;
+    let decoded = match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid base64: {e}") }),
+            );
+        }
+    };
+    let fmt = parsed
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("bgr")
+        .to_ascii_lowercase();
+    let (pixels, is_bgr) = if fmt == "bgr" || fmt == "rgb" {
+        (decoded, fmt == "bgr")
+    } else {
+        match image::load_from_memory(&decoded) {
+            Ok(img) => {
+                let rgb = img.to_rgb8();
+                let rgb = if rgb.width() != 512 || rgb.height() != 128 {
+                    image::imageops::resize(&rgb, 512, 128, image::imageops::FilterType::Triangle)
+                } else {
+                    rgb
+                };
+                (rgb.into_raw(), false)
+            }
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("failed to decode image: {e}") }),
+                );
+            }
+        }
+    };
+    let parse_vec3 = |k: &str, default: [f32; 3]| -> [f32; 3] {
+        parsed
+            .get(k)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 3)
+            .map(|a| {
+                [
+                    a[0].as_f64().unwrap_or(default[0] as f64) as f32,
+                    a[1].as_f64().unwrap_or(default[1] as f64) as f32,
+                    a[2].as_f64().unwrap_or(default[2] as f64) as f32,
+                ]
+            })
+            .unwrap_or(default)
+    };
+    let head_vec = parse_vec3("head_vector", [0.0, 0.0, -1.0]);
+    let face_o3d = parse_vec3("face_origin_3d", [0.0, 0.0, 50.0]);
+    let commit_fovea = parsed
+        .get("commit_fovea")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_emb = parsed
+        .get("include_embedding")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    match tokio::task::spawn_blocking(move || {
+        rv.infer_eye_patch(&pixels, is_bgr, head_vec, face_o3d, commit_fovea, include_emb)
+    })
+    .await
+    {
+        Ok(Ok(res)) => json_response(StatusCode::OK, &json!({ "ok": true, "result": res })),
+        Ok(Err(e)) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": e })),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("reflex vision task panicked: {e}") }),
+        ),
+    }
+}
+
+async fn handle_reflex_adapt(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let Some(rv) = state.reflex_vision.clone() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "reflex vision not loaded" }),
+        );
+    };
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+            );
+        }
+    };
+    let Some(f_arr) = parsed.get("features").and_then(Value::as_array) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing array field 'features'" }),
+        );
+    };
+    let Some(t_arr) = parsed.get("targets").and_then(Value::as_array) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing array field 'targets'" }),
+        );
+    };
+    let mut features: Vec<Vec<f32>> = Vec::with_capacity(f_arr.len());
+    for row in f_arr {
+        let Some(cols) = row.as_array() else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "feature row must be numeric array" }),
+            );
+        };
+        features.push(
+            cols.iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect(),
+        );
+    }
+    let mut targets: Vec<[f32; 2]> = Vec::with_capacity(t_arr.len());
+    for row in t_arr {
+        let Some(cols) = row.as_array().filter(|a| a.len() >= 2) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": "target row must be [nx, ny]" }),
+            );
+        };
+        targets.push([
+            cols[0].as_f64().unwrap_or(0.5) as f32,
+            cols[1].as_f64().unwrap_or(0.5) as f32,
+        ]);
+    }
+    let epochs = parsed.get("epochs").and_then(Value::as_u64).unwrap_or(80) as usize;
+    let lr = parsed.get("lr").and_then(Value::as_f64).unwrap_or(0.008) as f32;
+    let persist = parsed
+        .get("persist")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    match tokio::task::spawn_blocking(move || rv.adapt(&features, &targets, epochs, lr, persist))
+        .await
+    {
+        Ok(Ok(res)) => json_response(StatusCode::OK, &serde_json::to_value(res).unwrap_or_default()),
+        Ok(Err(e)) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": e })),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": format!("reflex adapt task panicked: {e}") }),
+        ),
+    }
+}
+
+fn handle_reflex_reset(state: &AppState) -> Response<RespBody> {
+    let Some(rv) = &state.reflex_vision else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "reflex vision not loaded" }),
+        );
+    };
+    match rv.reset() {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true, "reflex": rv.status() })),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": e }),
         ),
     }
 }

@@ -11,6 +11,7 @@ use zeal_server::http::{AppState, spawn_http_server};
 use zeal_server::loop_steer::LoopSteerConfig;
 use zeal_server::nvml::{NvmlReader, run_nvml_helper_main};
 use zeal_server::real_engine::RealQwen4Backend;
+use zeal_server::reflex_vision::ReflexVisionRuntime;
 use zeal_server::scheduler::{ContinuousBatchScheduler, SchedulerConfig};
 use zeal_server::stillness::StillnessRuntime;
 use zeal_server::worldmodel::WorldModelRuntime;
@@ -142,11 +143,66 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Some(st)
     };
 
+    let reflex_vision = {
+        let env_disabled = std::env::var("AWZEAL_REFLEX_VISION")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"))
+            .unwrap_or(false);
+        let arg_trimmed = cli.reflex_vision_model.trim();
+        let explicitly_off = env_disabled
+            || matches!(arg_trimmed.to_ascii_lowercase().as_str(), "off" | "none" | "0");
+        if explicitly_off {
+            None
+        } else {
+            let model_path = if arg_trimmed.is_empty() {
+                ReflexVisionRuntime::default_model_path()
+            } else {
+                std::path::PathBuf::from(arg_trimmed)
+            };
+            let head_path = if cli.reflex_vision_head.trim().is_empty() {
+                ReflexVisionRuntime::default_head_path()
+            } else {
+                std::path::PathBuf::from(cli.reflex_vision_head.trim())
+            };
+            if model_path.exists() {
+                match ReflexVisionRuntime::load(&model_path, &head_path) {
+                    Ok(rv) => {
+                        let st = rv.status();
+                        tracing::info!(
+                            model = %st.model_path,
+                            head = %st.head_path,
+                            adapted = st.adapted,
+                            n_samples = st.n_samples,
+                            vram_mib = st.vram_mib,
+                            "Tier-1 Reflex Vision (BlazeGaze CPU) ready inside awzeal-d"
+                        );
+                        Some(rv)
+                    }
+                    Err(e) => {
+                        if !arg_trimmed.is_empty() {
+                            return Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, e)));
+                        }
+                        tracing::warn!(error = %e, path = %model_path.display(), "failed to auto-load reflex vision weights; continuing without reflex vision");
+                        None
+                    }
+                }
+            } else if !arg_trimmed.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("reflex vision model not found: {}", model_path.display()),
+                )));
+            } else {
+                None
+            }
+        }
+    };
+
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&scheduler),
         nvml,
         worldmodel,
         stillness,
+        reflex_vision,
     });
 
     let bind = format!("{}:{}", cli.host, cli.port);

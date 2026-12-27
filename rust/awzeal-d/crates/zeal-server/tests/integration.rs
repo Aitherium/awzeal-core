@@ -70,6 +70,7 @@ async fn start_mock_server(
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state)
         .await
@@ -540,6 +541,7 @@ async fn speculative_decoding_emits_verified_bursts_and_reports_stats() {
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -618,6 +620,7 @@ async fn lora_adapters_endpoints_and_per_request_validation() {
         nvml,
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -747,6 +750,7 @@ async fn prefix_kv_cache_is_lora_keyed_with_zero_cross_contamination() {
         nvml,
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -833,6 +837,7 @@ async fn dynamic_moe_topk_and_eq4_per_request_headers_json_health_and_pkv_isolat
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1068,6 +1073,7 @@ async fn loop_steer_controlled_reflection_content_escape_and_toggle() {
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1459,6 +1465,7 @@ async fn loop_steer_structured_json_zero_false_positives_and_catches_verbatim_js
         nvml: Arc::new(NvmlReader::disabled()),
             worldmodel: None,
             stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1699,6 +1706,7 @@ async fn embedded_worldmodel_rollout_status_unload_reload_and_health() {
         nvml,
         worldmodel: Some(wm),
         stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -1825,6 +1833,7 @@ async fn audio_fail_closed_and_mock_multimodal_pipeline() {
         nvml: Arc::new(NvmlReader::disabled()),
         worldmodel: None,
         stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
@@ -2077,6 +2086,7 @@ async fn dynamic_lora_hotload_idempotency_lru_eviction_unload_and_logit_delta() 
         nvml: Arc::new(NvmlReader::disabled()),
         worldmodel: None,
         stillness: None,
+            reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;
