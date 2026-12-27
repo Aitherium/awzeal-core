@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Native Windows (MinGW GCC for portable C core + MSVC/CUDA 12.x for libawzeal_qwen4_v2.dll) build without WSL.
+    Native Windows (MinGW GCC for portable C core + MSVC/CUDA 12.x for libawzeal_qwen4_v2.dll and libawzeal_cuda.dll) build without WSL.
     Resolves Issue #3 (official Windows build target for RTX 40/50 series).
 .EXAMPLE
     .\tools\build_windows.ps1 -CudaArchs "89;120" -OutDir build-win
@@ -82,6 +82,20 @@ Write-Host "[awzeal-win] Building libawzeal_qwen4_v2.dll (CUDA_ARCHS=$CudaArchs)
     -o "$OutPath\libawzeal_qwen4_v2.dll" `
     "$RepoRoot\src\cuda\awzeal_qwen4_v2.cu" -lcublas
 if ($LASTEXITCODE -ne 0) { throw "nvcc failed building libawzeal_qwen4_v2.dll" }
+
+$cudaDefFile = Join-Path $RepoRoot "tools\libawzeal_cuda.def"
+$winCompatHeader = Join-Path $RepoRoot "src\cuda\awzeal_win_compat.h"
+Write-Host "[awzeal-win] Building libawzeal_cuda.dll (CUDA_ARCHS=$CudaArchs)..."
+& $nvcc.Source -O3 --shared `
+    -include "$winCompatHeader" `
+    -Xcompiler "/MD /O2 /D_CRT_SECURE_NO_WARNINGS /wd4244 /wd4267 /wd4305" `
+    -Xlinker "msvcrt.lib" -Xlinker "ucrt.lib" -Xlinker "vcruntime.lib" `
+    -Xlinker "/DEF:$cudaDefFile" `
+    @gencode `
+    -I"$RepoRoot\src" -I"$RepoRoot\src\cuda" `
+    -o "$OutPath\libawzeal_cuda.dll" `
+    "$RepoRoot\src\cuda\awzeal_cuda_hooks.cu" -lcublas
+if ($LASTEXITCODE -ne 0) { throw "nvcc failed building libawzeal_cuda.dll" }
 
 Get-ChildItem $OutPath -Include *.dll,*.lib | Format-Table Name, Length -AutoSize
 Write-Host "[awzeal-win] Native Windows build complete: $OutPath"

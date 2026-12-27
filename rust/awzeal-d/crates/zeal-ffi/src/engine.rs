@@ -35,8 +35,8 @@ pub enum KvQuant {
 impl KvQuant {
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "fp16" | "16" => Ok(Self::Fp16),
-            "tq2" | "2" | "" => Ok(Self::Tq2),
+            "fp16" | "16" | "" => Ok(Self::Fp16),
+            "tq2" | "2" => Ok(Self::Tq2),
             "tq3" | "3" => Ok(Self::Tq3),
             "k16v3" => Ok(Self::K16V3),
             other => Err(ZealError::InvalidArgument(format!(
@@ -122,7 +122,7 @@ impl EngineConfig {
             max_ctx: 131_072,
             n_slots: 4,
             max_pages: 0,
-            kv_quant: KvQuant::Tq2,
+            kv_quant: KvQuant::Fp16,
             kv_quant_explicit: false,
             vram_headroom_gib: 0.45,
             ple_mode: PleMode::Auto,

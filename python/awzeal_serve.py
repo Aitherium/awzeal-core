@@ -2673,7 +2673,7 @@ def read_gguf_kv_meta(model_path: str) -> dict[str, Any]:
 
 
 def kv_bytes_per_token_for_geometry(
-    n_attn: int, n_head_kv: int, head_dim: int, kv_quant: str = "tq2"
+    n_attn: int, n_head_kv: int, head_dim: int, kv_quant: str = "fp16"
 ) -> tuple[int, int, str]:
     """Return ``(active_bytes_per_token, fp16_bytes_per_token, effective_kv_quant)`` for 1 slot."""
     na = max(0, int(n_attn))
@@ -2681,8 +2681,8 @@ def kv_bytes_per_token_for_geometry(
     hd = max(0, int(head_dim))
     fp16_bpt = 4 * na * hk * hd
     can_tq2 = hd >= 8 and hd <= 512 and (hd & (hd - 1)) == 0
-    req = (kv_quant or "auto").strip().lower()
-    if req in ("auto", "tq2") and can_tq2:
+    req = (kv_quant or "fp16").strip().lower()
+    if req == "tq2" and can_tq2:
         tq2_bpt = 2 * na * hk * ((hd >> 2) + 2)
         return tq2_bpt, fp16_bpt, "tq2"
     return fp16_bpt, fp16_bpt, "fp16"
@@ -2767,7 +2767,7 @@ def resolve_bonsai_ctx_and_arena(
     model_path: str,
     *,
     ctx_spec: int | str = "auto",
-    kv_quant: str = "auto",
+    kv_quant: str = "fp16",
     slots: int = 1,
     cuda_lib_path: str | None = None,
     arena_mb: int = 0,
@@ -2784,15 +2784,13 @@ def resolve_bonsai_ctx_and_arena(
     n_slots = max(1, min(16, int(slots or 1)))
     is_cuda = bool(cuda_lib_path)
 
-    req_kv = (kv_quant or "auto").strip().lower()
+    req_kv = (kv_quant or "fp16").strip().lower()
     if req_kv == "auto":
-        env_kv16 = os.environ.get("AWZEAL_KV_FP16", "").strip()
-        if env_kv16 in ("1", "true", "yes"):
-            req_kv = "fp16"
-        elif env_kv16 in ("0", "false", "no"):
+        env_kv16 = os.environ.get("AWZEAL_KV_FP16", "").strip().lower()
+        if env_kv16 in ("0", "false", "no"):
             req_kv = "tq2"
         else:
-            req_kv = "tq2"
+            req_kv = "fp16"
 
     active_bpt, fp16_bpt, eff_kv = kv_bytes_per_token_for_geometry(
         int(meta.get("n_attn") or 0),
@@ -2905,7 +2903,7 @@ def _engine_kv_metadata(engine: Any) -> dict[str, Any]:
     has_cuda = bool(getattr(engine, "_cuda_lib", None) is not None)
     kv_quant = str(getattr(engine, "kv_quant", "") or "").strip().lower()
     if kv_quant not in ("tq2", "fp16"):
-        kv_quant = "tq2" if has_cuda else "fp16"
+        kv_quant = "fp16"
     bpt = int(getattr(engine, "kv_bytes_per_token", 0) or 0)
     fp16_bpt = int(getattr(engine, "kv_fp16_bytes_per_token", 0) or bpt)
     num_slots = int(getattr(engine, "num_slots", 1) or 1)
@@ -3195,6 +3193,140 @@ class _LoraPinToken:
             self._engine._release_lora_pins(self._aids)
 
 
+_PREAD_LOCK = threading.Lock()
+
+
+class _PyBuffer(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.py_object),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+def _open_binary_ro(path: str | os.PathLike[str]) -> int:
+    """Open a file read-only in binary mode on both POSIX and Windows (O_BINARY)."""
+    return os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+
+def _pread(fd: int, length: int, offset: int) -> bytes:
+    """Portable positioned read: os.pread on POSIX, thread-safe seek+read fallback on Windows."""
+    if length <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        chunks: list[bytes] = []
+        rem = length
+        off = offset
+        while rem > 0:
+            blk = os.pread(fd, rem, off)
+            if not blk:
+                break
+            chunks.append(blk)
+            rem -= len(blk)
+            off += len(blk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    with _PREAD_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunks = []
+        rem = length
+        while rem > 0:
+            blk = os.read(fd, rem)
+            if not blk:
+                break
+            chunks.append(blk)
+            rem -= len(blk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _mmap_readonly(fd: int, length: int = 0) -> mmap.mmap:
+    """Create a read-only file mmap portably across POSIX and Windows."""
+    return mmap.mmap(fd, length, access=mmap.ACCESS_READ)
+
+
+def _mmap_anonymous_rw(size: int) -> mmap.mmap:
+    """Allocate an anonymous read-write mmap arena portably (no Unix-only PROT_READ/PROT_WRITE)."""
+    return mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)
+
+
+def _mmap_base_addr(mm: mmap.mmap) -> int:
+    """Return the raw virtual address of an mmap buffer (supports read-only ACCESS_READ on Windows & POSIX)."""
+    try:
+        return ctypes.addressof(ctypes.c_char.from_buffer(mm))
+    except TypeError:
+        pb = _PyBuffer()
+        rc = ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(mm), ctypes.byref(pb), 0)
+        if rc != 0:
+            raise
+        try:
+            return int(pb.buf)
+        finally:
+            ctypes.pythonapi.PyBuffer_Release(ctypes.byref(pb))
+
+
+# Exact mapping of negative return codes from src/portable/bonsai.c::bz_init_inner()
+BZ_INIT_ERROR_MESSAGES: dict[int, str] = {
+    -2: (
+        "unsupported GGUF format, weight quantization, RoPE scaling, tokenizer, or Hadamard metadata "
+        "(supported dense/hybrid weights: PTQ1_0, PQ2_0, PTQ2_A32, Q2_0, Q1_0, Q8_0; "
+        "standard K-quants like Q4_K_M or non-standard metadata are not supported by bonsai.c)"
+    ),
+    -3: (
+        "unsupported model architecture in general.architecture "
+        "(bonsai.c supports qwen35, qwen3, and mistral3; MoE models like qwen4exp require awzeal_qwen4_v2_serve.py / awzeal-d)"
+    ),
+    -4: (
+        "missing or incompatible required tensor or tensor dtype "
+        "(expected Qwen3.5/Qwen3/Mistral3 tensor layout with F32 norms; older/different tensor layouts such as Bonsai 1/2 27B are not compatible)"
+    ),
+    -5: (
+        "unsupported model dimensions or tensor shape "
+        "(hidden/FFN dims must be multiples of 128, head_dim a multiple of 8, and layer/SSM geometry must match the declared architecture)"
+    ),
+    -6: (
+        "invalid multi-part shard layout or tensor byte range exceeds file size "
+        "(the GGUF file may be truncated, corrupted, or missing a shard)"
+    ),
+    -12: (
+        "insufficient CPU arena memory for the requested context length and model tables "
+        "(increase --arena-mb, reduce --ctx, or opt into low-VRAM --kv-quant tq2)"
+    ),
+}
+
+
+def format_bz_init_error(
+    rc: int,
+    *,
+    ctx: int = 0,
+    arena_mb: int = 0,
+    needed_bytes: int = 0,
+    model_path: str = "",
+    arch: str = "",
+) -> str:
+    """Turn a negative bonsai.c bz_init return code into an actionable human-readable message."""
+    reason = BZ_INIT_ERROR_MESSAGES.get(
+        int(rc),
+        "unknown engine initialization error (check that the GGUF file is valid and matches a supported architecture/quantization)",
+    )
+    extra: list[str] = []
+    if model_path:
+        extra.append(f"model={os.path.basename(model_path)}")
+    if arch:
+        extra.append(f"arch={arch}")
+    extra.append(f"ctx={ctx}")
+    extra.append(f"arena_mb={arena_mb}")
+    if needed_bytes > 0:
+        extra.append(f"needed_bytes={needed_bytes}")
+    return f"bz_init failed (rc={rc}): {reason} [{', '.join(extra)}]"
+
+
 class AwzealBonsaiEngine:
     def __init__(
         self,
@@ -3205,7 +3337,7 @@ class AwzealBonsaiEngine:
         arena_mb: int = 0,
         threads: int = 8,
         cuda_lib_path: str = "",
-        kv_quant: str = "auto",
+        kv_quant: str = "fp16",
         slots: int = 4,
         vram_headroom_gib: float = 0.75,
         ram_headroom_gib: float = 1.0,
@@ -3214,7 +3346,7 @@ class AwzealBonsaiEngine:
         self.lib_path = lib_path
         self.model_path = model_path
         self.alias = alias
-        self._kv_quant_req = (kv_quant or "auto").strip().lower()
+        self._kv_quant_req = (kv_quant or "fp16").strip().lower()
         sizing = resolve_bonsai_ctx_and_arena(
             model_path,
             ctx_spec=ctx,
@@ -3378,14 +3510,14 @@ class AwzealBonsaiEngine:
                     self._cuda_lib = clib
 
         if not model_ptr:
-            self._fd = os.open(model_path, os.O_RDONLY)
+            self._fd = _open_binary_ro(model_path)
             self._model_size = os.fstat(self._fd).st_size
-            self._model_mm = mmap.mmap(self._fd, self._model_size, access=mmap.ACCESS_COPY)
-            model_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self._model_mm))
+            self._model_mm = _mmap_readonly(self._fd, self._model_size)
+            model_ptr = _mmap_base_addr(self._model_mm)
 
         self._arena_size = arena_mb << 20
-        self._arena_mm = mmap.mmap(-1, self._arena_size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-        arena_ptr = ctypes.addressof(ctypes.c_char.from_buffer(self._arena_mm))
+        self._arena_mm = _mmap_anonymous_rw(self._arena_size)
+        arena_ptr = _mmap_base_addr(self._arena_mm)
 
         t0 = time.monotonic()
         if cuda_lib_path and hasattr(self.lib, "bz_set_gpu_only_kv"):
@@ -3400,7 +3532,16 @@ class AwzealBonsaiEngine:
         rc = self.lib.bz_init(model_ptr, self._model_size, arena_ptr, self._arena_size, self.ctx)
         if rc < 0:
             needed = self.lib.bz_stat(6)
-            raise RuntimeError(f"bz_init failed rc={rc} (ctx={self.ctx}, arena_mb={arena_mb}, needed_bytes={needed})")
+            raise RuntimeError(
+                format_bz_init_error(
+                    int(rc),
+                    ctx=self.ctx,
+                    arena_mb=arena_mb,
+                    needed_bytes=int(needed),
+                    model_path=model_path,
+                    arch=str(self._gguf_meta.get("arch") or ""),
+                )
+            )
         self.load_ms = round((time.monotonic() - t0) * 1000, 1)
         self.vocab_size = int(self.lib.bz_stat(3))
         self.arena_used_mb = round(self.lib.bz_stat(2) / (1024 * 1024), 1)
@@ -3468,13 +3609,13 @@ class AwzealBonsaiEngine:
         slots: int | None = None,
     ) -> None:
         self._cuda_lib = self._cuda_lib or ctypes.CDLL(cuda_lib_path)
-        req_kv = (kv_quant or getattr(self, "_kv_quant_req", "auto") or "auto").strip().lower()
+        req_kv = (kv_quant or getattr(self, "_kv_quant_req", "fp16") or "fp16").strip().lower()
         if req_kv == "tq2":
             os.environ["AWZEAL_KV_FP16"] = "0"
         elif req_kv == "fp16":
             os.environ["AWZEAL_KV_FP16"] = "1"
         elif "AWZEAL_KV_FP16" not in os.environ:
-            os.environ["AWZEAL_KV_FP16"] = "0" if getattr(self, "kv_quant", "tq2") == "tq2" else "1"
+            os.environ["AWZEAL_KV_FP16"] = "0" if getattr(self, "kv_quant", "fp16") == "tq2" else "1"
         target_slots = int(slots) if (slots is not None and int(slots) > 0) else int(getattr(self, "num_slots", 1) or 1)
         if "AWZEAL_MAX_SLOTS" not in os.environ:
             os.environ["AWZEAL_MAX_SLOTS"] = str(max(1, min(16, target_slots)))
@@ -6864,9 +7005,18 @@ class AwzealBonsaiEngine:
         think: bool,
         stop_seqs: list[str],
         prompt_ids_override: list[int] | None = None,
+        cancel_check: Any = None,
     ):
         """Lossless 4B-drafts-27B speculative decoding using bz_eval_batch_argmax + D2D DeltaNet checkpoint/restore."""
         import urllib.request
+        def _is_cancelled() -> bool:
+            if cancel_check is None:
+                return False
+            try:
+                return bool(cancel_check())
+            except Exception:
+                return False
+
         buf = ctypes.create_string_buffer(256)
         t_prefill0 = time.monotonic()
         if prompt_ids_override:
@@ -6886,6 +7036,8 @@ class AwzealBonsaiEngine:
         # Prefill target (all prompt tokens except last; keep last token to kick off verify)
         pos = 0
         while pos < n_prompt - 1:
+            if _is_cancelled():
+                return
             cn = min(32, (n_prompt - 1) - pos)
             self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), cn, pos, 0)
             pos += cn
@@ -6910,6 +7062,8 @@ class AwzealBonsaiEngine:
         self._last_spec_stats = {"proposed": 0, "accepted": 0, "steps": 0}
 
         while n_gen < max_tokens and pos < self.ctx - 1:
+            if _is_cancelled():
+                return
             # Checkpoint target DeltaNet state (<0.04 ms D2D)
             if self._cuda_lib and hasattr(self._cuda_lib, "awzeal_cuda_rec_checkpoint"):
                 self._cuda_lib.awzeal_cuda_rec_checkpoint()
@@ -7049,11 +7203,26 @@ class AwzealBonsaiEngine:
                     pin_token = None
                     self._sched_cond.notify()
                 try:
+                    last_cc_ts = 0.0
                     while True:
+                        if cancel_check is not None:
+                            now_cc = time.monotonic()
+                            if (now_cc - last_cc_ts) >= 0.05:
+                                last_cc_ts = now_cc
+                                try:
+                                    if cancel_check():
+                                        req_obj["abort_reason"] = "client_disconnected"
+                                        req_obj["cancel"] = True
+                                        with self._sched_cond:
+                                            self._sched_cond.notify()
+                                        return
+                                except Exception:
+                                    pass
                         try:
                             kind, payload = req_q.get(timeout=0.25)
                         except queue.Empty:
                             if cancel_check is not None:
+                                last_cc_ts = time.monotonic()
                                 try:
                                     if cancel_check():
                                         req_obj["abort_reason"] = "client_disconnected"
@@ -7140,11 +7309,26 @@ class AwzealBonsaiEngine:
                     pin_token = None
                     self._sched_cond.notify()
                 try:
+                    last_cc_ts = 0.0
                     while True:
+                        if cancel_check is not None:
+                            now_cc = time.monotonic()
+                            if (now_cc - last_cc_ts) >= 0.05:
+                                last_cc_ts = now_cc
+                                try:
+                                    if cancel_check():
+                                        req_obj["abort_reason"] = "client_disconnected"
+                                        req_obj["cancel"] = True
+                                        with self._sched_cond:
+                                            self._sched_cond.notify()
+                                        return
+                                except Exception:
+                                    pass
                         try:
                             kind, payload = req_q.get(timeout=0.25)
                         except queue.Empty:
                             if cancel_check is not None:
+                                last_cc_ts = time.monotonic()
                                 try:
                                     if cancel_check():
                                         req_obj["abort_reason"] = "client_disconnected"
@@ -7167,13 +7351,28 @@ class AwzealBonsaiEngine:
                         self._sched_cond.notify()
                     done_ev.wait(timeout=5.0)
 
+            def _is_cancelled() -> bool:
+                if cancel_check is None:
+                    return False
+                try:
+                    return bool(cancel_check())
+                except Exception:
+                    return False
+
+            if _is_cancelled():
+                return
+
             prompt = self._format_prompt(messages, tools=tools, tool_choice=tool_choice, think=think).encode("utf-8")
             with self._lock:
+                if _is_cancelled():
+                    return
                 self._apply_lora_key_locked(tuple(lora_key or ()))
                 self.lib.bz_reset()
                 if temperature <= 0.0 and self.draft_url and hasattr(self.lib, "bz_eval_batch_argmax"):
                     yield from self._generate_speculative(
-                        prompt, max_tokens, think, stop_seqs, prompt_ids_override=prompt_ids
+                        prompt, max_tokens, think, stop_seqs,
+                        prompt_ids_override=prompt_ids,
+                        cancel_check=cancel_check,
                     )
                     return
                 if temperature <= 0.0 and prompt_ids is None:
@@ -7188,6 +7387,8 @@ class AwzealBonsaiEngine:
                     t_dec0 = time.monotonic()
                     acc_text = ""
                     while n_gen < max_tokens:
+                        if _is_cancelled():
+                            break
                         n = int(self.lib.bz_next(buf, 256))
                         if n < 0:
                             break
@@ -7224,6 +7425,8 @@ class AwzealBonsaiEngine:
                 logits = None
                 pos = 0
                 while pos < n_prompt:
+                    if _is_cancelled():
+                        return
                     chunk_n = min(256, n_prompt - pos)
                     want = 1 if (pos + chunk_n == n_prompt) else 0
                     logits = self.lib.bz_eval(ctypes.cast(ctypes.byref(ids_buf, pos * 4), ctypes.POINTER(ctypes.c_int32)), chunk_n, pos, want)
@@ -7238,6 +7441,8 @@ class AwzealBonsaiEngine:
                 utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
                 has_bz_argmax = hasattr(self.lib, "bz_argmax")
                 while n_gen < max_tokens and pos < self.ctx:
+                    if _is_cancelled():
+                        return
                     if temperature <= 0.0:
                         if has_bz_argmax:
                             tid = int(self.lib.bz_argmax(logits))
@@ -11473,6 +11678,8 @@ def make_handler(
                 ttft_ms = None
                 try:
                     for chunk, n_prompt, n_gen, t_prefill, t_dec in gen:
+                        if _client_disconnected():
+                            break
                         if ttft_ms is None:
                             ttft_ms = round((time.monotonic() - t_req_start) * 1000.0, 2)
                             plane.flux.emit(
@@ -11706,9 +11913,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--kv-quant",
         "--kv-cache",
         dest="kv_quant",
-        default=os.environ.get("AWZEAL_KV_QUANT", "auto"),
-        choices=["auto", "tq2", "fp16"],
-        help="AitherKVCache format: auto/tq2 (1.58-bit Hadamard TurboQuant, ~7.5x-7.8x smaller) or fp16 (exact)",
+        default=os.environ.get("AWZEAL_KV_QUANT", "fp16"),
+        choices=["fp16", "tq2", "auto"],
+        help="AitherKVCache format (default: fp16 exact for full answer and tool-call accuracy; "
+             "opt-in tq2 for 1.58-bit Hadamard TurboQuant low-VRAM mode, ~7.5x-7.8x smaller KV with accuracy/tool-call trade-off)",
     )
     ap.add_argument("--arena-mb", type=int, default=0, help="CPU arena size in MiB (0 = auto-size for ctx + KV cache)")
     ap.add_argument("--vram-headroom-gib", type=float, default=float(os.environ.get("AWZEAL_VRAM_HEADROOM_GIB", "0.75")), help="VRAM headroom in GiB reserved during --ctx auto sizing")

@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -101,28 +104,43 @@ def resolve_ple_profile(
     host_ram_gib: float | None = None,
     gpu_vram_gib: float | None = None,
     ple_nbytes: int = 14_080_000_000,
+    platform: str | None = None,
 ) -> LaptopProfile:
     """Choose safe PLE + KV settings from host RAM & VRAM so 16 GB laptops never OOM."""
     mode = (requested_mode or "auto").strip().lower()
     if mode not in ALLOWED_PLE_MODES:
         raise ValueError(f"Unsupported ple_mode={mode!r}; expected one of {ALLOWED_PLE_MODES}")
 
+    plat = (platform if platform is not None else sys.platform).lower()
+    is_win = plat.startswith("win")
     ram_gib = read_host_ram_gib() if host_ram_gib is None else float(host_ram_gib)
     ple_gib = ple_nbytes / float(1024 ** 3)
+
+    if is_win and mode == "auto" and not laptop_8gb:
+        return LaptopProfile(
+            ple_mode="ram",
+            ple_cache_mb=0,
+            kv_quant="fp16",
+            n_slots=4,
+            max_ctx=131072,
+            vram_headroom_gib=0.45,
+            host_ram_gib=ram_gib,
+            reason="Windows default: ram preload (ssd-lru requires POSIX libawzeal_ple_cache.so)",
+        )
 
     if laptop_8gb:
         cache_mb = min(max(int(ple_cache_mb), 64), 384)
         if ram_gib <= 12.5:
             cache_mb = min(cache_mb, 192)
         return LaptopProfile(
-            ple_mode="ssd-lru",
-            ple_cache_mb=cache_mb,
+            ple_mode="ram" if is_win else "ssd-lru",
+            ple_cache_mb=0 if is_win else cache_mb,
             kv_quant="tq2",
             n_slots=2,
             max_ctx=32768,
             vram_headroom_gib=0.5,
             host_ram_gib=ram_gib,
-            reason=f"laptop-8gb preset (host_ram={ram_gib:.1f} GiB, cache={cache_mb} MiB)",
+            reason=f"laptop-8gb preset (host_ram={ram_gib:.1f} GiB, cache={0 if is_win else cache_mb} MiB)",
         )
 
     if mode == "auto":
@@ -131,7 +149,7 @@ def resolve_ple_profile(
             return LaptopProfile(
                 ple_mode="ssd-lru",
                 ple_cache_mb=cache_mb,
-                kv_quant="tq2",
+                kv_quant="fp16",
                 n_slots=2 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 4,
                 max_ctx=32768 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 131072,
                 vram_headroom_gib=0.5 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 0.45,
@@ -141,7 +159,7 @@ def resolve_ple_profile(
         return LaptopProfile(
             ple_mode="ram",
             ple_cache_mb=0,
-            kv_quant="tq2",
+            kv_quant="fp16",
             n_slots=4,
             max_ctx=131072,
             vram_headroom_gib=0.45,
@@ -152,7 +170,7 @@ def resolve_ple_profile(
     return LaptopProfile(
         ple_mode=mode,
         ple_cache_mb=max(16, int(ple_cache_mb)) if mode == "ssd-lru" else 0,
-        kv_quant="tq2",
+        kv_quant="fp16",
         n_slots=4,
         max_ctx=131072,
         vram_headroom_gib=0.45,
@@ -162,7 +180,7 @@ def resolve_ple_profile(
 
 
 def ensure_ple_cache_lib(lib_path: str | Path | None = None, src_path: str | Path | None = None) -> Path:
-    """Locate or compile libawzeal_ple_cache.so cleanly via gcc."""
+    """Locate or compile libawzeal_ple_cache.so cleanly via gcc (POSIX only)."""
     if lib_path:
         lp = Path(lib_path)
         if lp.is_file():
@@ -171,16 +189,27 @@ def ensure_ple_cache_lib(lib_path: str | Path | None = None, src_path: str | Pat
         for cand in _LIB_CANDIDATES:
             if cand.is_file():
                 return cand
-        lp = Path("/tmp/libawzeal_ple_cache.so")
+        lp = Path(tempfile.gettempdir()) / "libawzeal_ple_cache.so"
         if lp.is_file():
             return lp
 
+    if sys.platform == "win32":
+        raise RuntimeError(
+            "libawzeal_ple_cache.so is a POSIX-only library and cannot be compiled with gcc -fPIC on Windows; "
+            "use --ple-mode ram instead"
+        )
+
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise FileNotFoundError(
+            "gcc not found on PATH to build libawzeal_ple_cache.so; use --ple-mode ram or pre-build libawzeal_ple_cache.so"
+        )
     sp = Path(src_path) if src_path else next((c for c in _SRC_CANDIDATES if c.is_file()), None)
     if sp is None or not sp.is_file():
         raise FileNotFoundError("awzeal_ple_cache.c not found to build libawzeal_ple_cache.so")
     lp.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["gcc", "-O3", "-pthread", "-shared", "-fPIC", "-Wall", "-Wextra", "-o", str(lp), str(sp), "-lm"],
+        [gcc, "-O3", "-pthread", "-shared", "-fPIC", "-Wall", "-Wextra", "-o", str(lp), str(sp), "-lm"],
         check=True,
     )
     return lp

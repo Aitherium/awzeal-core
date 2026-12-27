@@ -271,7 +271,7 @@ pub fn resolve_ple_profile(
             return PleProfile {
                 ple_mode: PleMode::SsdLru,
                 ple_cache_mb: cache_mb,
-                kv_quant: "tq2".into(),
+                kv_quant: "fp16".into(),
                 n_slots: if small_vram { 2 } else { 4 },
                 max_ctx: if small_vram { 32768 } else { 131072 },
                 vram_headroom_gib: if small_vram { 0.5 } else { 0.45 },
@@ -286,7 +286,7 @@ pub fn resolve_ple_profile(
         return PleProfile {
             ple_mode: PleMode::Ram,
             ple_cache_mb: 0,
-            kv_quant: "tq2".into(),
+            kv_quant: "fp16".into(),
             n_slots: 4,
             max_ctx: 131072,
             vram_headroom_gib: 0.45,
@@ -305,7 +305,7 @@ pub fn resolve_ple_profile(
         } else {
             0
         },
-        kv_quant: "tq2".into(),
+        kv_quant: "fp16".into(),
         n_slots: 4,
         max_ctx: 131072,
         vram_headroom_gib: 0.45,
