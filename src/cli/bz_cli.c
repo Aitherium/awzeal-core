@@ -49,7 +49,10 @@ static double now_s(void) {
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s bonsai.so model.gguf prompt [n_gen] [threads] [cuda.so|-] [ctx] [think]\n", argv[0]); return 1; }
     int n_gen = argc > 4 ? atoi(argv[4]) : 64;
-    int threads = argc > 5 ? atoi(argv[5]) : 8;
+    int default_threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (default_threads < 1) default_threads = 1;
+    if (default_threads > 8) default_threads = 8;
+    int threads = (argc > 5 && atoi(argv[5]) > 0) ? atoi(argv[5]) : default_threads;
     const char *cuda = (argc > 6 && strcmp(argv[6], "-")) ? argv[6] : 0;
     int64_t ctx = argc > 7 ? atoll(argv[7]) : 2048;
     int think = argc > 8 ? atoi(argv[8]) : 0;
