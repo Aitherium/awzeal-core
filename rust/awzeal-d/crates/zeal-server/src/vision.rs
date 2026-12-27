@@ -184,14 +184,29 @@ fn decode_image_bytes(part: &Value) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("invalid base64 image data: {e}"))
 }
 
-fn preprocess_image(
-    raw_bytes: &[u8],
+/// Gaze-foveated crop specification (`nx`, `ny` normalized in `[0, 1]`).
+#[derive(Debug, Clone, Copy)]
+pub struct FoveaSpec {
+    pub nx: f32,
+    pub ny: f32,
+    pub crop_fraction: f32,
+}
+
+impl FoveaSpec {
+    pub fn new(nx: f32, ny: f32) -> Self {
+        Self {
+            nx: nx.clamp(0.0, 1.0),
+            ny: ny.clamp(0.0, 1.0),
+            crop_fraction: 0.38,
+        }
+    }
+}
+
+fn preprocess_rgb(
+    rgb: &image::RgbImage,
     cfg: &VisionConfig,
     respect_img_size: bool,
-) -> Result<PreprocessedImage, String> {
-    let img = image::load_from_memory(raw_bytes)
-        .map_err(|e| format!("failed to decode image bytes: {e}"))?;
-    let rgb = img.to_rgb8();
+) -> PreprocessedImage {
     let factor = (cfg.patch * cfg.merge).max(1);
     let (mut h_bar, mut w_bar) = smart_resize(
         rgb.height(),
@@ -208,17 +223,19 @@ fn preprocess_image(
             w_bar = floor_by_factor((w_bar as f64) / scale, factor).max(factor);
         }
     }
-    let resized = if rgb.width() != w_bar as u32 || rgb.height() != h_bar as u32 {
-        image::imageops::resize(&rgb, w_bar as u32, h_bar as u32, FilterType::CatmullRom)
+    let resized_owned;
+    let raw: &[u8] = if rgb.width() != w_bar as u32 || rgb.height() != h_bar as u32 {
+        resized_owned =
+            image::imageops::resize(rgb, w_bar as u32, h_bar as u32, FilterType::CatmullRom);
+        resized_owned.as_raw()
     } else {
-        rgb
+        rgb.as_raw()
     };
     let w = w_bar as usize;
     let h = h_bar as usize;
     let total_px = w * h;
     let mut chw = vec![0.0f32; 3 * total_px];
     let inv255 = 1.0f32 / 255.0f32;
-    let raw = resized.as_raw();
     for idx in 0..total_px {
         let r = raw[idx * 3] as f32 * inv255;
         let g = raw[idx * 3 + 1] as f32 * inv255;
@@ -227,13 +244,55 @@ fn preprocess_image(
         chw[total_px + idx] = (g - cfg.mean[1]) / cfg.std[1];
         chw[2 * total_px + idx] = (b - cfg.mean[2]) / cfg.std[2];
     }
-    Ok(PreprocessedImage {
+    PreprocessedImage {
         chw,
         width: w_bar,
         height: h_bar,
         nx_exp: w_bar / factor,
         ny_exp: h_bar / factor,
-    })
+    }
+}
+
+#[allow(dead_code)]
+fn preprocess_image(
+    raw_bytes: &[u8],
+    cfg: &VisionConfig,
+    respect_img_size: bool,
+) -> Result<PreprocessedImage, String> {
+    let mut tiles = preprocess_image_tiles(raw_bytes, cfg, respect_img_size, None)?;
+    Ok(tiles.remove(0))
+}
+
+pub fn preprocess_image_tiles(
+    raw_bytes: &[u8],
+    cfg: &VisionConfig,
+    respect_img_size: bool,
+    fovea: Option<FoveaSpec>,
+) -> Result<Vec<PreprocessedImage>, String> {
+    let img = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("failed to decode image bytes: {e}"))?;
+    let rgb = img.to_rgb8();
+    if let Some(spec) = fovea {
+        if rgb.width() >= 800 && rgb.height() >= 500 {
+            let mut global_cfg = cfg.clone();
+            global_cfg.max_pixels = global_cfg.max_pixels.min(327_680);
+            let global_tile = preprocess_rgb(&rgb, &global_cfg, respect_img_size);
+
+            let frac = spec.crop_fraction.clamp(0.20, 0.70);
+            let cw = ((rgb.width() as f32 * frac).round() as u32)
+                .clamp(384u32.min(rgb.width()), rgb.width());
+            let ch = ((rgb.height() as f32 * frac).round() as u32)
+                .clamp(256u32.min(rgb.height()), rgb.height());
+            let cx = (spec.nx.clamp(0.0, 1.0) * rgb.width() as f32).round() as i64;
+            let cy = (spec.ny.clamp(0.0, 1.0) * rgb.height() as f32).round() as i64;
+            let x0 = (cx - (cw as i64) / 2).clamp(0, (rgb.width() - cw) as i64) as u32;
+            let y0 = (cy - (ch as i64) / 2).clamp(0, (rgb.height() - ch) as i64) as u32;
+            let crop = image::imageops::crop_imm(&rgb, x0, y0, cw, ch).to_image();
+            let fovea_tile = preprocess_rgb(&crop, cfg, respect_img_size);
+            return Ok(vec![global_tile, fovea_tile]);
+        }
+    }
+    Ok(vec![preprocess_rgb(&rgb, cfg, respect_img_size)])
 }
 
 /// Build multimodal prompt token IDs, preprocessed CHW images, `ext_row_ids`,
@@ -270,6 +329,28 @@ pub fn prepare_multimodal_request_with_audio(
     max_ctx: usize,
     cfg: &VisionConfig,
     audio_cfg: Option<&AudioConfig>,
+) -> Result<(Vec<i32>, VisionPrefillData, Option<AudioPrefillData>), MultimodalError> {
+    prepare_multimodal_request_with_audio_and_fovea(
+        messages,
+        tokenizer,
+        enable_thinking,
+        tools,
+        max_ctx,
+        cfg,
+        audio_cfg,
+        None,
+    )
+}
+
+pub fn prepare_multimodal_request_with_audio_and_fovea(
+    messages: &[Value],
+    tokenizer: &dyn PromptTokenizer,
+    enable_thinking: bool,
+    tools: Option<&[Value]>,
+    max_ctx: usize,
+    cfg: &VisionConfig,
+    audio_cfg: Option<&AudioConfig>,
+    fovea: Option<FoveaSpec>,
 ) -> Result<(Vec<i32>, VisionPrefillData, Option<AudioPrefillData>), MultimodalError> {
     let sys_tool_block = if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
         let tool_lines = tool_list
@@ -523,6 +604,7 @@ pub fn prepare_multimodal_request_with_audio(
                     push_mistral3_image_part(
                         im,
                         cfg,
+                        fovea,
                         max_ctx,
                         img_tok_id,
                         img_break_id,
@@ -562,6 +644,7 @@ pub fn prepare_multimodal_request_with_audio(
                             push_mistral3_image_part(
                                 part,
                                 cfg,
+                                fovea,
                                 max_ctx,
                                 img_tok_id,
                                 img_break_id,
@@ -886,6 +969,7 @@ pub fn prepare_multimodal_request_with_audio(
                 push_image_part(
                     im,
                     cfg,
+                    fovea,
                     max_ctx,
                     vision_start_id,
                     image_pad_id,
@@ -919,6 +1003,7 @@ pub fn prepare_multimodal_request_with_audio(
                         push_image_part(
                             part,
                             cfg,
+                            fovea,
                             max_ctx,
                             vision_start_id,
                             image_pad_id,
@@ -1084,6 +1169,7 @@ pub fn prepare_multimodal_request_with_audio(
 fn push_mistral3_image_part(
     part: &Value,
     cfg: &VisionConfig,
+    fovea: Option<FoveaSpec>,
     max_ctx: usize,
     img_tok_id: i32,
     img_break_id: i32,
@@ -1096,34 +1182,36 @@ fn push_mistral3_image_part(
     vis_row_cursor: &mut i32,
 ) -> Result<(), MultimodalError> {
     let raw = decode_image_bytes(part).map_err(MultimodalError::InvalidInput)?;
-    let pre = preprocess_image(&raw, cfg, true).map_err(MultimodalError::InvalidInput)?;
-    let total_toks = ((pre.nx_exp + 1) * pre.ny_exp) as usize;
-    if prompt_ids.len() + total_toks + 16 >= max_ctx {
-        return Err(MultimodalError::ContextLengthExceeded(format!(
-            "Multimodal prompt ({} tokens) exceeds max_ctx ({max_ctx})",
-            prompt_ids.len() + total_toks
-        )));
-    }
-    for r in 0..pre.ny_exp {
-        for _ in 0..pre.nx_exp {
+    let tiles = preprocess_image_tiles(&raw, cfg, true, fovea).map_err(MultimodalError::InvalidInput)?;
+    for pre in tiles {
+        let total_toks = ((pre.nx_exp + 1) * pre.ny_exp) as usize;
+        if prompt_ids.len() + total_toks + 16 >= max_ctx {
+            return Err(MultimodalError::ContextLengthExceeded(format!(
+                "Multimodal prompt ({} tokens) exceeds max_ctx ({max_ctx})",
+                prompt_ids.len() + total_toks
+            )));
+        }
+        for r in 0..pre.ny_exp {
+            for _ in 0..pre.nx_exp {
+                let p = *logical_pos;
+                prompt_ids.push(img_tok_id);
+                ext_row_ids.push(*vis_row_cursor);
+                *vis_row_cursor += 1;
+                pos_thw_flat.extend_from_slice(&[p, p, p]);
+                *logical_pos += 1;
+            }
             let p = *logical_pos;
-            prompt_ids.push(img_tok_id);
-            ext_row_ids.push(*vis_row_cursor);
-            *vis_row_cursor += 1;
+            prompt_ids.push(if r + 1 < pre.ny_exp {
+                img_break_id
+            } else {
+                img_end_id
+            });
+            ext_row_ids.push(-1);
             pos_thw_flat.extend_from_slice(&[p, p, p]);
             *logical_pos += 1;
         }
-        let p = *logical_pos;
-        prompt_ids.push(if r + 1 < pre.ny_exp {
-            img_break_id
-        } else {
-            img_end_id
-        });
-        ext_row_ids.push(-1);
-        pos_thw_flat.extend_from_slice(&[p, p, p]);
-        *logical_pos += 1;
+        raw_images.push(pre);
     }
-    raw_images.push(pre);
     Ok(())
 }
 
@@ -1131,6 +1219,7 @@ fn push_mistral3_image_part(
 fn push_image_part(
     part: &Value,
     cfg: &VisionConfig,
+    fovea: Option<FoveaSpec>,
     max_ctx: usize,
     vision_start_id: i32,
     image_pad_id: i32,
@@ -1143,39 +1232,41 @@ fn push_image_part(
     vis_row_cursor: &mut i32,
 ) -> Result<(), MultimodalError> {
     let raw = decode_image_bytes(part).map_err(MultimodalError::InvalidInput)?;
-    let pre = preprocess_image(&raw, cfg, false).map_err(MultimodalError::InvalidInput)?;
-    let n_vis = (pre.nx_exp * pre.ny_exp) as usize;
-    if prompt_ids.len() + n_vis + 16 >= max_ctx {
-        return Err(MultimodalError::ContextLengthExceeded(format!(
-            "Multimodal prompt ({} tokens) exceeds max_ctx ({max_ctx})",
-            prompt_ids.len() + n_vis
-        )));
-    }
-    let ps = *logical_pos;
-    prompt_ids.push(vision_start_id);
-    ext_row_ids.push(-1);
-    pos_thw_flat.extend_from_slice(&[ps, ps, ps]);
-    *logical_pos += 1;
-
-    let p0 = *logical_pos;
-    for yy in 0..pre.ny_exp {
-        let hy = p0 + yy;
-        for xx in 0..pre.nx_exp {
-            prompt_ids.push(image_pad_id);
-            ext_row_ids.push(*vis_row_cursor);
-            *vis_row_cursor += 1;
-            pos_thw_flat.extend_from_slice(&[p0, hy, p0 + xx]);
+    let tiles = preprocess_image_tiles(&raw, cfg, false, fovea).map_err(MultimodalError::InvalidInput)?;
+    for pre in tiles {
+        let n_vis = (pre.nx_exp * pre.ny_exp) as usize;
+        if prompt_ids.len() + n_vis + 16 >= max_ctx {
+            return Err(MultimodalError::ContextLengthExceeded(format!(
+                "Multimodal prompt ({} tokens) exceeds max_ctx ({max_ctx})",
+                prompt_ids.len() + n_vis
+            )));
         }
+        let ps = *logical_pos;
+        prompt_ids.push(vision_start_id);
+        ext_row_ids.push(-1);
+        pos_thw_flat.extend_from_slice(&[ps, ps, ps]);
+        *logical_pos += 1;
+
+        let p0 = *logical_pos;
+        for yy in 0..pre.ny_exp {
+            let hy = p0 + yy;
+            for xx in 0..pre.nx_exp {
+                prompt_ids.push(image_pad_id);
+                ext_row_ids.push(*vis_row_cursor);
+                *vis_row_cursor += 1;
+                pos_thw_flat.extend_from_slice(&[p0, hy, p0 + xx]);
+            }
+        }
+        *logical_pos += pre.nx_exp.max(pre.ny_exp);
+
+        let pe = *logical_pos;
+        prompt_ids.push(vision_end_id);
+        ext_row_ids.push(-1);
+        pos_thw_flat.extend_from_slice(&[pe, pe, pe]);
+        *logical_pos += 1;
+
+        raw_images.push(pre);
     }
-    *logical_pos += pre.nx_exp.max(pre.ny_exp);
-
-    let pe = *logical_pos;
-    prompt_ids.push(vision_end_id);
-    ext_row_ids.push(-1);
-    pos_thw_flat.extend_from_slice(&[pe, pe, pe]);
-    *logical_pos += 1;
-
-    raw_images.push(pre);
     Ok(())
 }
 
@@ -1580,5 +1671,41 @@ mod tests {
             vis2.ext_row_ids,
             vec![-1, -1, 0, 1, 2, -1, 3, 4, 5, -1, -1, 6, 7, 8, 9, -1]
         );
+    }
+
+    #[test]
+    fn fovea_tiling_splits_large_screenshot_and_preserves_small() {
+        let mut cfg = VisionConfig::default();
+        cfg.patch = 14;
+        cfg.merge = 2;
+        cfg.img_size = 784;
+        cfg.is_pixtral = true;
+
+        // Small image stays 1 tile even with fovea enabled
+        let small = image::RgbImage::from_fn(320, 240, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 64])
+        });
+        let mut small_png = Vec::new();
+        small
+            .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
+            .unwrap();
+        let t_small = preprocess_image_tiles(&small_png, &cfg, true, Some(FoveaSpec::new(0.7, 0.3)))
+            .expect("small fovea");
+        assert_eq!(t_small.len(), 1);
+
+        // Large 1280x720 desktop frame expands to [global, fovea_crop]
+        let large = image::RgbImage::from_fn(1280, 720, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 128])
+        });
+        let mut large_png = Vec::new();
+        large
+            .write_to(&mut Cursor::new(&mut large_png), image::ImageFormat::Png)
+            .unwrap();
+        let t_off = preprocess_image_tiles(&large_png, &cfg, true, None).expect("large no fovea");
+        assert_eq!(t_off.len(), 1);
+        let t_on = preprocess_image_tiles(&large_png, &cfg, true, Some(FoveaSpec::new(0.85, 0.15)))
+            .expect("large with fovea");
+        assert_eq!(t_on.len(), 2);
+        assert!(t_on[0].width > 0 && t_on[1].width > 0);
     }
 }

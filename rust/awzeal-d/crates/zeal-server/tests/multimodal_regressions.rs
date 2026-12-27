@@ -117,6 +117,7 @@ async fn start_audio_mock_server(
         nvml: Arc::new(NvmlReader::disabled()),
         worldmodel: None,
         stillness: None,
+        reflex_vision: None,
     });
     let srv = spawn_http_server("127.0.0.1:0", state).await.unwrap();
     let addr = srv.local_addr;

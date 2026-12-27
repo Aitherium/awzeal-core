@@ -279,6 +279,14 @@ pub struct Cli {
     /// Correctness probability halting threshold tau in [0, 1] for Anima Stillness
     #[arg(long = "stillness-halt-threshold", env = "AWZEAL_STILLNESS_HALT_THRESHOLD")]
     pub stillness_halt_threshold: Option<f64>,
+
+    /// Optional Tier-1 Reflex Vision BlazeGaze weights (`blazegaze.awrv`); empty auto-loads `~/.local/share/awxr/models/blazegaze.awrv` if present (`off` disables)
+    #[arg(long = "reflex-vision-model", env = "AWZEAL_REFLEX_VISION_MODEL", default_value = "")]
+    pub reflex_vision_model: String,
+
+    /// Optional persisted user few-shot gaze adaptation head (`blazegaze_user_head.awrv`)
+    #[arg(long = "reflex-vision-head", env = "AWZEAL_REFLEX_VISION_HEAD", default_value = "")]
+    pub reflex_vision_head: String,
 }
 
 #[derive(Debug, Clone)]
