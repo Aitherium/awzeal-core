@@ -45,35 +45,48 @@
 #define __ATOMIC_SEQ_CST 5
 #endif
 
-/* Compiler-barrier host atomic load/store shims (x86-64 TSO has acquire/release on loads/stores) */
-#if !defined(__CUDA_ARCH__)
+/* Compiler-barrier host atomic load/store shims (x86-64 TSO has acquire/release on loads/stores).
+ * NOTE: Keep these declarations visible during nvcc's device front-end pass (__CUDA_ARCH__ defined),
+ * because cudafe++ still type-checks host function bodies before separating host/device code. */
 #if defined(__cplusplus)
 template <typename T>
 static inline T awzeal_win_atomic_load_n(const T *ptr, int /*memorder*/) {
     T v = *static_cast<const volatile T *>(ptr);
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
     return v;
 }
 
 template <typename T>
 static inline T awzeal_win_atomic_load_n(const volatile T *ptr, int /*memorder*/) {
     T v = *ptr;
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
     return v;
 }
 
 template <typename T, typename V>
 static inline void awzeal_win_atomic_store_n(T *ptr, V val, int /*memorder*/) {
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
     *static_cast<volatile T *>(ptr) = static_cast<T>(val);
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
 }
 
 template <typename T, typename V>
 static inline void awzeal_win_atomic_store_n(volatile T *ptr, V val, int /*memorder*/) {
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
     *ptr = static_cast<T>(val);
+#if !defined(__CUDA_ARCH__)
     _ReadWriteBarrier();
+#endif
 }
 
 #ifndef __atomic_load_n
@@ -92,7 +105,6 @@ static inline void awzeal_win_atomic_store_n(volatile T *ptr, V val, int /*memor
     do { (void)(memorder); _ReadWriteBarrier(); (*(ptr)) = (val); _ReadWriteBarrier(); } while (0)
 #endif
 #endif /* __cplusplus */
-#endif /* !__CUDA_ARCH__ */
 
 #endif /* _WIN32 && _MSC_VER */
 #endif /* AWZEAL_WIN_COMPAT_H */
