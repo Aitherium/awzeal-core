@@ -15,7 +15,7 @@ use zeal_ffi::{
     ChatMessage, EngineConfig, IncrementalUtf8Decoder, Q4_MAX_BATCH, Qwen4Engine,
     Qwen4Tokenizer, SamDrafter as FfiSamDrafter, SamplerScratch,
     SamplingParams as FfiSamplingParams, format_mistral3_messages, format_qwen4_messages,
-    sample_logits_f32_with_scratch,
+    format_superintelligence_messages, sample_logits_f32_with_scratch,
 };
 
 fn to_ffi_kv(kv: KvQuant) -> zeal_ffi::KvQuant {
@@ -170,6 +170,10 @@ impl PromptTokenizer for RealTokenizer {
                 .map_err(|e| format!("invalid chat message object: {e}"))?;
             parsed.push(cm);
         }
+        if self.inner.is_superintelligence() {
+            return format_superintelligence_messages(&parsed, enable_thinking, tools, false)
+                .map_err(|e| e.to_string());
+        }
         if self.inner.is_mistral3() {
             return format_mistral3_messages(&parsed, tools, false).map_err(|e| e.to_string());
         }
@@ -299,7 +303,9 @@ impl RealQwen4Backend {
             .get_str("general.architecture")
             .unwrap_or("qwen4exp");
         let is_deepseek4 = arch_str.starts_with("deepseek4");
-        let engine_label = if engine.is_bonsai() {
+        let engine_label = if engine.is_superintelligence() {
+            "awzeal-superintelligence"
+        } else if engine.is_bonsai() {
             "awzeal-bonsai"
         } else if is_deepseek4 {
             "awzeal-deepseek-v4"

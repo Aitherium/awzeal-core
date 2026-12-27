@@ -1436,10 +1436,12 @@ async fn handle_chat_completions(
         done: bool,
     }
 
+    let started_in_think =
+        enable_thinking && state.scheduler.engine_info.engine_name != "awzeal-superintelligence";
     let sse_state = SseState {
         rx: handle.rx,
         guard: CancelOnDrop::new(Arc::clone(&handle.cancelled)),
-        parser: StreamDeltaParser::new(has_tools, enable_thinking),
+        parser: StreamDeltaParser::new(has_tools, started_in_think),
         cid,
         created,
         model_id,

@@ -20,6 +20,7 @@ use crate::ple::{
     ple_row_bytes_for_ggml_type, ple_type_name, resolve_ple_dontneed_every, resolve_ple_profile,
     PleHasher, PleMode, PleTable, PleTableStats, GGML_TYPE_Q5_0,
 };
+use crate::superintelligence::{c_err_to_string, SuperintelligenceLib};
 use crate::tokenizer::Qwen4Tokenizer;
 
 /// KV cache quantization mode matching `q4_create_v2`'s `kv_quant` parameter.
@@ -242,13 +243,22 @@ struct BonsaiRuntime {
     whisper_lib: Option<Arc<libloading::Library>>,
 }
 
-/// High-level Plane 1 GPU inference engine owning a live `Q4Engine` handle.
+struct SuperintelligenceRuntime {
+    lib: Arc<SuperintelligenceLib>,
+    handle: *mut c_void,
+    vocab_size: usize,
+    last_argmax: std::cell::Cell<i32>,
+    last_slot: std::cell::Cell<i32>,
+}
+
+/// High-level Plane 1 GPU/CPU inference engine owning a live `Q4Engine` / `Bonsai` / `Superintelligence` handle.
 ///
-/// Designed to be owned exclusively by a dedicated OS scheduler thread (`Send`, lock-free CUDA launch),
+/// Designed to be owned exclusively by a dedicated OS scheduler thread (`Send`, lock-free launch),
 /// while exposing `Arc<Qwen4Tokenizer>` for concurrent HTTP-thread tokenization.
 pub struct Qwen4Engine {
     lib: Option<Arc<AwzealLib>>,
     bonsai: Option<BonsaiRuntime>,
+    superintelligence: Option<SuperintelligenceRuntime>,
     handle: *mut c_void,
     gguf: GgufFile,
     tokenizer: Arc<Qwen4Tokenizer>,
@@ -291,10 +301,20 @@ impl Qwen4Engine {
         let is_dsv4 = arch == "deepseek4" || arch == "deepseek41";
         let is_bonsai =
             arch == "qwen35" || arch == "qwen35_dense" || arch == "qwen3" || arch == "mistral3";
-        if arch != "qwen4exp" && !is_dsv4 && !is_bonsai {
+        let is_superintelligence = arch == "superintelligence";
+        if arch != "qwen4exp" && !is_dsv4 && !is_bonsai && !is_superintelligence {
             return Err(ZealError::InvalidGguf(format!(
-                "unsupported general.architecture {arch:?}; expected \"qwen4exp\", \"deepseek4\", \"deepseek41\", \"qwen35\", \"qwen35_dense\", \"qwen3\", or \"mistral3\""
+                "unsupported general.architecture {arch:?}; expected \"qwen4exp\", \"deepseek4\", \"deepseek41\", \"qwen35\", \"qwen35_dense\", \"qwen3\", \"mistral3\", or \"superintelligence\""
             )));
+        }
+
+        if is_superintelligence {
+            let mhc = gguf.get_u64("superintelligence.mhc_streams").unwrap_or(0);
+            if mhc > 0 {
+                return Err(ZealError::InvalidGguf(format!(
+                    "superintelligence: superintelligence.mhc_streams={mhc} is unsupported (Superintelligence-4 4-stream mHC not implemented)"
+                )));
+            }
         }
 
         let tokenizer = Arc::new(Qwen4Tokenizer::from_gguf(&gguf)?);
@@ -304,11 +324,29 @@ impl Qwen4Engine {
                 7168
             } else if arch == "mistral3" {
                 5120
+            } else if is_superintelligence {
+                512
             } else if is_bonsai {
                 2560
             } else {
                 2048
             }) as usize;
+
+        if is_superintelligence {
+            if cfg.mmproj_path.is_some() || cfg.audio_proj_path.is_some() || cfg.whisper_gguf_path.is_some() {
+                return Err(ZealError::InvalidArgument(
+                    "superintelligence engine is text-only and does not support mmproj/audioproj/whisper".into(),
+                ));
+            }
+            if !cfg.lora_paths.is_empty() {
+                return Err(ZealError::InvalidArgument(
+                    "superintelligence engine does not support LoRA adapters".into(),
+                ));
+            }
+            let mut engine = Self::load_superintelligence(cfg, gguf, arch, tokenizer, n_embd)?;
+            engine.load_seconds = t0.elapsed().as_secs_f64();
+            return Ok(engine);
+        }
 
         if is_bonsai {
             let mut engine = Self::load_bonsai(cfg.clone(), gguf, arch, tokenizer, n_embd, t0)?;
@@ -840,6 +878,7 @@ impl Qwen4Engine {
         let mut engine = Self {
             lib: Some(lib),
             bonsai: None,
+            superintelligence: None,
             handle,
             gguf,
             tokenizer,
@@ -1110,6 +1149,7 @@ impl Qwen4Engine {
         Ok(Self {
             lib: None,
             bonsai: Some(rt),
+            superintelligence: None,
             handle: std::ptr::null_mut(),
             gguf: primary_gguf,
             tokenizer,
@@ -1140,6 +1180,120 @@ impl Qwen4Engine {
         })
     }
 
+    fn load_superintelligence(
+        cfg: EngineConfig,
+        primary_gguf: GgufFile,
+        arch: String,
+        tokenizer: Arc<Qwen4Tokenizer>,
+        n_embd: usize,
+    ) -> Result<Self> {
+        let dir = cfg
+            .lib_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/opt/awzeal/out-bonsai"));
+        let lib_fname = cfg
+            .lib_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let si_path = if lib_fname.contains("superintelligence") && cfg.lib_path.is_file() {
+            cfg.lib_path.clone()
+        } else {
+            [
+                dir.join("libawzeal_superintelligence.so"),
+                PathBuf::from("/opt/awzeal/out-bonsai/libawzeal_superintelligence.so"),
+                PathBuf::from("build/libawzeal_superintelligence.so"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                ZealError::Library(format!(
+                    "could not find libawzeal_superintelligence.so for {arch}"
+                ))
+            })?
+        };
+        let lib = SuperintelligenceLib::load(&si_path)?;
+
+        let gguf_str = primary_gguf
+            .path()
+            .to_str()
+            .ok_or_else(|| ZealError::InvalidArgument("non-UTF-8 GGUF path".into()))?;
+        let c_gguf = to_cstring(gguf_str)?;
+        let req_ctx = cfg.max_ctx.max(1) as c_int;
+        let req_slots = cfg.n_slots.clamp(1, 32) as c_int;
+        let n_threads = std::env::var("AWZEAL_SI_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<c_int>().ok())
+            .unwrap_or(0);
+        let mut err_buf = vec![0 as std::os::raw::c_char; 512];
+        let handle = unsafe {
+            (lib.si_create)(
+                c_gguf.as_ptr(),
+                req_ctx,
+                req_slots,
+                n_threads,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as c_int,
+            )
+        };
+        if handle.is_null() {
+            let msg = c_err_to_string(&err_buf);
+            return Err(ZealError::InvalidGguf(if msg.is_empty() {
+                "si_create failed".into()
+            } else {
+                msg
+            }));
+        }
+
+        let effective_max_ctx = unsafe { (lib.si_max_ctx)(handle) }.max(1) as usize;
+        let n_slots = unsafe { (lib.si_n_slots)(handle) }.max(1) as usize;
+        let n_layers = unsafe { (lib.si_n_layer)(handle) }.max(1) as usize;
+        let eff_n_embd = unsafe { (lib.si_n_embd)(handle) }.max(n_embd as i64) as usize;
+        let vocab_size = unsafe { (lib.si_n_vocab)(handle) }.max(1) as usize;
+
+        let rt = SuperintelligenceRuntime {
+            lib,
+            handle,
+            vocab_size,
+            last_argmax: std::cell::Cell::new(0),
+            last_slot: std::cell::Cell::new(0),
+        };
+
+        Ok(Self {
+            lib: None,
+            bonsai: None,
+            superintelligence: Some(rt),
+            handle: std::ptr::null_mut(),
+            gguf: primary_gguf,
+            tokenizer,
+            ple_hasher: PleHasher::empty(),
+            ple_table: PleTable::Empty,
+            ple_ggml_type: 0,
+            ple_file_path: None,
+            ple_tensor_bytes: 0,
+            max_ctx: effective_max_ctx,
+            n_slots,
+            max_pages: effective_max_ctx.div_ceil(64) * n_slots,
+            kv_quant: KvQuant::Fp16,
+            kv_bytes_per_page: 0,
+            n_layers,
+            n_embd: eff_n_embd,
+            n_experts: 0,
+            exp_type: 0,
+            gpu_weight_bytes: 0,
+            graph_captured: false,
+            load_seconds: 0.0,
+            dflash2_info: None,
+            mtp_info: None,
+            mmproj_info: None,
+            audio_proj_info: None,
+            lora_adapters: Vec::new(),
+            is_bonsai: false,
+            arch,
+        })
+    }
+
     // ------------------------------------------------------------------ Introspection
 
     fn awz_lib(&self) -> Result<&Arc<AwzealLib>> {
@@ -1154,6 +1308,10 @@ impl Qwen4Engine {
 
     pub fn is_bonsai(&self) -> bool {
         self.is_bonsai
+    }
+
+    pub fn is_superintelligence(&self) -> bool {
+        self.superintelligence.is_some()
     }
 
     pub fn is_mistral3(&self) -> bool {
@@ -1289,6 +1447,9 @@ impl Qwen4Engine {
     }
 
     pub fn features(&self) -> EngineFeatures {
+        if self.superintelligence.is_some() {
+            return EngineFeatures::default();
+        }
         if self.is_bonsai {
             let mut bits = 0i32;
             if self.mmproj_ready() {
@@ -1307,6 +1468,14 @@ impl Qwen4Engine {
     }
 
     pub fn kv_stats(&self) -> (i32, i32) {
+        if let Some(rt) = &self.superintelligence {
+            let mut used: c_int = 0;
+            let mut total: c_int = 0;
+            unsafe {
+                (rt.lib.si_kv_stats)(rt.handle, &mut used, &mut total);
+            }
+            return (used, total);
+        }
         if let Some(rt) = &self.bonsai {
             let pos = unsafe { (rt.bonsai.bz_stat)(0) } as i32;
             return ((pos.max(0) + 63) / 64, self.max_pages as i32);
@@ -1363,6 +1532,10 @@ impl Qwen4Engine {
     // ------------------------------------------------------------------ Core slot / prefill / decode
 
     pub fn slot_reset(&self, slot: i32) {
+        if let Some(rt) = &self.superintelligence {
+            unsafe { (rt.lib.si_slot_reset)(rt.handle, slot as c_int) };
+            return;
+        }
         if let Some(rt) = &self.bonsai {
             if let Some(c) = rt.slot_rope_delta.get(slot as usize) {
                 c.set(0);
@@ -1387,6 +1560,9 @@ impl Qwen4Engine {
     }
 
     pub fn set_slot_rope_delta(&self, slot: i32, rope_delta: i32) {
+        if self.superintelligence.is_some() {
+            return;
+        }
         if let Some(rt) = &self.bonsai {
             if let Some(c) = rt.slot_rope_delta.get(slot as usize) {
                 c.set(rope_delta);
@@ -1422,6 +1598,34 @@ impl Qwen4Engine {
         let n_toks = tok_ids.len();
         if n_toks == 0 {
             return Err(ZealError::InvalidArgument("empty prefill_chunk".into()));
+        }
+        if let Some(rt) = &self.superintelligence {
+            let want = if compute_last_logits { 1 } else { 0 };
+            let rc = unsafe {
+                (rt.lib.si_prefill_chunk)(
+                    rt.handle,
+                    slot as c_int,
+                    tok_ids.as_ptr(),
+                    start_pos as c_int,
+                    n_toks as c_int,
+                    want,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc <= -200 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "si_prefill_chunk",
+                    rc: rc as i64,
+                });
+            }
+            if rc < -50 {
+                return Err(ZealError::KvPoolExhausted(rc));
+            }
+            if compute_last_logits && rc >= 0 {
+                rt.last_argmax.set(rc);
+                rt.last_slot.set(slot);
+            }
+            return Ok(rc);
         }
         if let Some(rt) = &self.bonsai {
             return self.bonsai_prefill_internal(
@@ -1711,6 +1915,41 @@ impl Qwen4Engine {
                 "buffer too small for batch_decode".into(),
             ));
         }
+        if let Some(rt) = &self.superintelligence {
+            let logits_ptr = match out_logits_opt {
+                Some(buf) => {
+                    if buf.len() < b * rt.vocab_size {
+                        return Err(ZealError::InvalidArgument(format!(
+                            "out_logits_opt len {} < {}",
+                            buf.len(),
+                            b * rt.vocab_size
+                        )));
+                    }
+                    buf.as_mut_ptr()
+                }
+                None => std::ptr::null_mut(),
+            };
+            let rc = unsafe {
+                (rt.lib.si_batch_decode)(
+                    rt.handle,
+                    b as c_int,
+                    slots.as_ptr(),
+                    tok_ids.as_ptr(),
+                    positions.as_ptr(),
+                    out_greedy.as_mut_ptr(),
+                    logits_ptr,
+                )
+            };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "si_batch_decode",
+                    rc: rc as i64,
+                });
+            }
+            rt.last_argmax.set(out_greedy[0]);
+            rt.last_slot.set(slots[0]);
+            return Ok(());
+        }
         if let Some(rt) = &self.bonsai {
             if rt.has_cuda_resident {
                 let f_step = rt
@@ -1857,6 +2096,36 @@ impl Qwen4Engine {
             return Err(ZealError::InvalidArgument(
                 "buffer too small for batch_decode_sampled".into(),
             ));
+        }
+        if self.superintelligence.is_some() {
+            let vsz = self.vocab_size();
+            let mut logits_buf = vec![0.0f32; b * vsz];
+            self.batch_decode(
+                slots,
+                tok_ids,
+                positions,
+                ple_rows_flat,
+                out_toks,
+                Some(&mut logits_buf),
+            )?;
+            for bi in 0..b {
+                if temps[bi] > 1e-5 {
+                    let sp = crate::sampling::SamplingParams {
+                        temperature: temps[bi],
+                        top_p: top_ps[bi],
+                        ..Default::default()
+                    };
+                    out_toks[bi] = crate::sampling::sample_logits_f32(
+                        &logits_buf[bi * vsz..(bi + 1) * vsz],
+                        out_toks[bi],
+                        &sp,
+                        &[],
+                        &[],
+                        seeds[bi],
+                    );
+                }
+            }
+            return Ok(());
         }
         if let Some(rt) = &self.bonsai {
             if rt.has_cuda_resident {
@@ -2065,6 +2334,27 @@ impl Qwen4Engine {
 
     /// On-GPU temperature + top-p sampling of the last prefill token's logits.
     pub fn sample_last_gpu(&self, temp: f32, top_p: f32, seed: u64) -> i32 {
+        if let Some(rt) = &self.superintelligence {
+            if temp > 1e-5 {
+                let mut buf = vec![0.0f32; rt.vocab_size];
+                if self.get_logits(&mut buf).is_ok() {
+                    let sp = crate::sampling::SamplingParams {
+                        temperature: temp,
+                        top_p,
+                        ..Default::default()
+                    };
+                    return crate::sampling::sample_logits_f32(
+                        &buf,
+                        rt.last_argmax.get(),
+                        &sp,
+                        &[],
+                        &[],
+                        seed,
+                    );
+                }
+            }
+            return rt.last_argmax.get();
+        }
         if let Some(rt) = &self.bonsai {
             if rt.has_cuda_resident {
                 if temp > 1e-5 {
@@ -2129,6 +2419,23 @@ impl Qwen4Engine {
                 "out_logits len {} < {vsz}",
                 out_logits.len()
             )));
+        }
+        if let Some(rt) = &self.superintelligence {
+            let rc = unsafe {
+                (rt.lib.si_get_logits)(
+                    rt.handle,
+                    rt.last_slot.get(),
+                    out_logits[..vsz].as_mut_ptr(),
+                    vsz as c_int,
+                )
+            };
+            if rc != 0 {
+                return Err(ZealError::FfiCallFailed {
+                    func: "si_get_logits",
+                    rc: rc as i64,
+                });
+            }
+            return Ok(());
         }
         if let Some(rt) = &self.bonsai {
             if rt.has_cuda_resident {
@@ -3779,6 +4086,7 @@ impl Qwen4Engine {
 
     pub fn moe_routing_supported(&self) -> bool {
         !self.is_bonsai
+            && !self.is_superintelligence()
             && self
                 .lib
                 .as_ref()
@@ -3788,9 +4096,9 @@ impl Qwen4Engine {
     /// Set active per-call MoE routing `(top_k, eq4_rescale)` on the live CUDA engine.
     /// `top_k` must be in `1..=min(Q4_TOPK_MAX, n_experts)`.
     pub fn set_moe_routing(&mut self, top_k: i32, eq4_rescale: bool) -> Result<()> {
-        if self.is_bonsai {
+        if self.is_bonsai || self.is_superintelligence() {
             return Err(ZealError::InvalidArgument(
-                "dynamic MoE top-k routing is not supported on Bonsai / Mistral-3 models".into(),
+                "dynamic MoE top-k routing is not supported on Bonsai / Mistral-3 / Superintelligence models".into(),
             ));
         }
         let Some(f_set) = self.lib.as_ref().and_then(|l| l.q4_set_moe_routing) else {
@@ -3857,7 +4165,7 @@ impl Qwen4Engine {
     }
 
     pub fn reset_moe_routing(&mut self) -> Result<()> {
-        if self.is_bonsai {
+        if self.is_bonsai || self.is_superintelligence() {
             return Ok(());
         }
         let Some(f_rst) = self.lib.as_ref().and_then(|l| l.q4_reset_moe_routing) else {
@@ -3887,6 +4195,12 @@ impl Qwen4Engine {
 
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        if let Some(rt) = &mut self.superintelligence {
+            if !rt.handle.is_null() {
+                unsafe { (rt.lib.si_destroy)(rt.handle) };
+                rt.handle = std::ptr::null_mut();
+            }
+        }
         if let Some(rt) = &self.bonsai {
             if let Some(glib) = &rt.gpu_lib {
                 if let Some(f) = glib.awzeal_cuda_lora_clear {

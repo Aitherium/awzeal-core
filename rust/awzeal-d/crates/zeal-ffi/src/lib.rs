@@ -12,6 +12,7 @@ pub mod lora;
 pub mod ple;
 pub mod sampling;
 pub mod stillness;
+pub mod superintelligence;
 pub mod tokenizer;
 pub mod worldmodel;
 
@@ -46,10 +47,13 @@ pub use sampling::{
 };
 pub use tokenizer::{
     extract_reasoning_and_tool_calls, format_mistral3_messages, format_qwen4_chat,
-    format_qwen4_messages, message_contains_vision_input, ChatMessage, ExtractedOutput,
-    IncrementalUtf8Decoder, ParsedToolCall, ParsedToolFunction, PreTokenIter, Qwen4Tokenizer,
-    StreamDecoder, StreamEvent, StreamingOutputParser, DEFAULT_SYNTAX_IDIOMS,
+    format_qwen4_messages, format_superintelligence_messages, message_contains_vision_input,
+    ChatMessage, ExtractedOutput, IncrementalUtf8Decoder, ParsedToolCall, ParsedToolFunction,
+    PreTokenIter, Qwen4Tokenizer, StreamDecoder, StreamEvent, StreamingOutputParser,
+    DEFAULT_SYNTAX_IDIOMS,
 };
+
+pub use superintelligence::{SuperintelligenceLib, DEFAULT_SUPERINTELLIGENCE_LIB_PATH};
 
 pub use stillness::{
     stillness_verdict_name, StillnessEngine, StillnessInfo, StillnessLib, StillnessPolicy,

@@ -67,6 +67,10 @@ const ALWAYS_SPECIAL_TOKENS: &[&str] = &[
     "<｜Assistant｜>",
     "<s>",
     "</s>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|end|>",
     "[INST]",
     "[/INST]",
     "[SYSTEM_PROMPT]",
@@ -336,10 +340,57 @@ enum DecodedPiece {
 
 const PIECE_CACHE_MAX_ENTRIES: usize = 65_536;
 
-/// Fast, thread-safe (`Send + Sync`) Qwen4 GPT-2 byte-level BPE tokenizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenizerModel {
+    Gpt2Bpe,
+    SentencePieceLlama,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpmSymbol {
+    tok_id: i32,
+    prev: isize,
+    next: isize,
+    gen: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpmBigram {
+    score: f32,
+    left: usize,
+    right: usize,
+    merged_id: i32,
+    gen_left: u32,
+    gen_right: u32,
+}
+
+impl PartialEq for SpmBigram {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.left == other.left
+    }
+}
+impl Eq for SpmBigram {}
+impl PartialOrd for SpmBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SpmBigram {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+/// Fast, thread-safe (`Send + Sync`) Qwen4 / Mistral-3 / SentencePiece tokenizer.
 pub struct Qwen4Tokenizer {
     id_to_tok: Vec<String>,
     tok_to_id: FxHashMap<String, i32>,
+    tokenizer_model: TokenizerModel,
+    scores: Vec<f32>,
+    token_types: Vec<i32>,
+    byte_fallback_ids: [i32; 256],
     b2u: [char; 256],
     /// Direct byte -> single-byte token ID table for zero-allocation integer-ID BPE.
     byte_to_id: [i32; 256],
@@ -355,8 +406,11 @@ pub struct Qwen4Tokenizer {
     decoded_table: Vec<DecodedPiece>,
     piece_cache: RwLock<FxHashMap<String, Vec<i32>>>,
     eos_id: i32,
+    eot_id: Option<i32>,
     bos_id: Option<i32>,
+    add_bos_token: bool,
     is_mistral3: bool,
+    is_superintelligence: bool,
     stop_ids: Vec<i32>,
 }
 
@@ -364,27 +418,54 @@ impl std::fmt::Debug for Qwen4Tokenizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen4Tokenizer")
             .field("vocab_size", &self.id_to_tok.len())
+            .field("tokenizer_model", &self.tokenizer_model)
             .field("specials", &self.specials.len())
             .field("fast_id_bpe", &self.use_fast_id_bpe)
             .field("eos_id", &self.eos_id)
+            .field("is_superintelligence", &self.is_superintelligence)
             .finish()
     }
 }
 
 impl Qwen4Tokenizer {
-    /// Load tokenizer directly from GGUF metadata (`tokenizer.ggml.tokens`, `merges`, `token_type`).
+    /// Load tokenizer directly from GGUF metadata (`tokenizer.ggml.tokens`, `merges`/`scores`, `token_type`).
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
         let tokens = gguf
             .get_string_slice("tokenizer.ggml.tokens")
             .ok_or_else(|| ZealError::MissingMetadata("tokenizer.ggml.tokens".into()))?;
-        let merges = gguf
-            .get_string_slice("tokenizer.ggml.merges")
-            .ok_or_else(|| ZealError::MissingMetadata("tokenizer.ggml.merges".into()))?;
+        let tok_model = gguf.get_str("tokenizer.ggml.model").unwrap_or("");
+        let arch = gguf.get_str("general.architecture").unwrap_or("");
+        let merges_opt = gguf.get_string_slice("tokenizer.ggml.merges");
+        let scores_opt = gguf.get_f32_vec("tokenizer.ggml.scores");
         let token_types = gguf.get_i32_vec("tokenizer.ggml.token_type");
         let eos_id = gguf
             .get_i64("tokenizer.ggml.eos_token_id")
             .unwrap_or(248_046) as i32;
-        Self::new(tokens, merges, token_types.as_deref(), eos_id)
+        let eot_id = gguf.get_i64("tokenizer.ggml.eot_token_id").map(|v| v as i32);
+        let bos_id_override = gguf.get_i64("tokenizer.ggml.bos_token_id").map(|v| v as i32);
+        let add_bos_token = gguf
+            .get_u64("tokenizer.ggml.add_bos_token")
+            .map(|v| v != 0)
+            .unwrap_or(false);
+
+        let use_spm = tok_model == "llama" && merges_opt.is_none();
+        if !use_spm && merges_opt.is_none() {
+            return Err(ZealError::MissingMetadata("tokenizer.ggml.merges".into()));
+        }
+        let merges = merges_opt.unwrap_or(&[]);
+
+        Self::new_with_options(
+            tokens,
+            merges,
+            token_types.as_deref(),
+            scores_opt.as_deref(),
+            use_spm,
+            eos_id,
+            eot_id,
+            bos_id_override,
+            add_bos_token,
+            arch == "superintelligence",
+        )
     }
 
     /// Construct from explicit token list, BPE merge rules, optional GGUF `token_type` array, and `eos_id`.
@@ -394,12 +475,54 @@ impl Qwen4Tokenizer {
         token_types: Option<&[i32]>,
         eos_id: i32,
     ) -> Result<Self> {
+        Self::new_with_options(
+            tokens,
+            merges,
+            token_types,
+            None,
+            false,
+            eos_id,
+            None,
+            None,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        tokens: &[String],
+        merges: &[String],
+        token_types: Option<&[i32]>,
+        scores_opt: Option<&[f32]>,
+        use_spm: bool,
+        eos_id: i32,
+        eot_id: Option<i32>,
+        bos_id_override: Option<i32>,
+        add_bos_token: bool,
+        force_superintelligence: bool,
+    ) -> Result<Self> {
+        let tokenizer_model = if use_spm {
+            TokenizerModel::SentencePieceLlama
+        } else {
+            TokenizerModel::Gpt2Bpe
+        };
         let (b2u, u2b) = build_bytes_to_unicode();
 
         let mut tok_to_id = FxHashMap::default();
         tok_to_id.reserve(tokens.len());
         for (i, t) in tokens.iter().enumerate() {
             tok_to_id.insert(t.clone(), i as i32);
+        }
+
+        let mut byte_fallback_ids = [-1i32; 256];
+        if tokenizer_model == TokenizerModel::SentencePieceLlama {
+            for b in 0..256u32 {
+                let name = format!("<0x{b:02X}>");
+                if let Some(&id) = tok_to_id.get(&name) {
+                    byte_fallback_ids[b as usize] = id;
+                }
+            }
         }
 
         let mut byte_to_id = [-1i32; 256];
@@ -471,7 +594,15 @@ impl Qwen4Tokenizer {
 
         let is_mistral3 =
             tok_to_id.contains_key("[INST]") && tok_to_id.contains_key("[/INST]");
-        let bos_id = if is_mistral3 {
+        let is_superintelligence = force_superintelligence
+            || (tokenizer_model == TokenizerModel::SentencePieceLlama
+                && tok_to_id.contains_key("<|system|>")
+                && tok_to_id.contains_key("<|user|>")
+                && tok_to_id.contains_key("<|assistant|>")
+                && tok_to_id.contains_key("<|end|>"));
+        let bos_id = if let Some(b) = bos_id_override {
+            Some(b)
+        } else if is_mistral3 {
             tok_to_id.get("<s>").copied()
         } else {
             tok_to_id
@@ -481,10 +612,9 @@ impl Qwen4Tokenizer {
         };
 
         // Allocate distinct reserved/padding slots for Qwen4/DeepSeek4 multimodal special tokens
-        // when missing from the GGUF vocabulary (never needed for Mistral-3 Tekken, which natively
-        // defines [IMG]/[IMG_BREAK]/[IMG_END]/[BEGIN_AUDIO]/[AUDIO]).
+        // when missing from the GGUF vocabulary (never needed for Mistral-3 Tekken or Superintelligence).
         let mut allocated_specials: HashMap<usize, String> = HashMap::new();
-        if !is_mistral3 {
+        if !is_mistral3 && !is_superintelligence {
             let mut used_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
             used_ids.insert(eos_id);
             if let Some(b) = bos_id {
@@ -563,11 +693,33 @@ impl Qwen4Tokenizer {
 
         // Precompute per-token byte/special table for O(1) decoding & streaming detokenization.
         let mut decoded_table = Vec::with_capacity(tokens.len());
+        let resolved_types: Vec<i32> = match token_types {
+            Some(tts) if tts.len() == tokens.len() => tts.to_vec(),
+            _ => vec![1i32; tokens.len()],
+        };
+        let resolved_scores: Vec<f32> = match scores_opt {
+            Some(sc) if sc.len() == tokens.len() => sc.to_vec(),
+            _ => vec![0.0f32; tokens.len()],
+        };
         for (idx, tok) in tokens.iter().enumerate() {
             if let Some(alloc_sp) = allocated_specials.get(&idx) {
                 decoded_table.push(DecodedPiece::Special(alloc_sp.clone()));
             } else if specials.contains_key(tok) {
                 decoded_table.push(DecodedPiece::Special(tok.clone()));
+            } else if tokenizer_model == TokenizerModel::SentencePieceLlama {
+                let tt = resolved_types[idx];
+                if tt == 6 && tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                    if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                        decoded_table.push(DecodedPiece::Bytes(vec![b]));
+                        continue;
+                    }
+                }
+                if tt == 5 || tt == 2 {
+                    decoded_table.push(DecodedPiece::Bytes(Vec::new()));
+                } else {
+                    let replaced = tok.replace('▁', " ");
+                    decoded_table.push(DecodedPiece::Bytes(replaced.into_bytes()));
+                }
             } else {
                 let mut buf = Vec::with_capacity(tok.len());
                 let mut utf8_tmp = [0u8; 4];
@@ -584,7 +736,12 @@ impl Qwen4Tokenizer {
         }
 
         let mut stop_ids = vec![eos_id];
-        for &st in &["<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>"] {
+        if let Some(eid) = eot_id {
+            if !stop_ids.contains(&eid) {
+                stop_ids.push(eid);
+            }
+        }
+        for &st in &["<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<|end|>"] {
             if let Some(&id) = tok_to_id.get(st) {
                 if !stop_ids.contains(&id) {
                     stop_ids.push(id);
@@ -602,6 +759,10 @@ impl Qwen4Tokenizer {
         Ok(Self {
             id_to_tok: tokens.to_vec(),
             tok_to_id,
+            tokenizer_model,
+            scores: resolved_scores,
+            token_types: resolved_types,
+            byte_fallback_ids,
             b2u,
             byte_to_id,
             all_bytes_mapped,
@@ -614,8 +775,11 @@ impl Qwen4Tokenizer {
             decoded_table,
             piece_cache: RwLock::new(FxHashMap::default()),
             eos_id,
+            eot_id,
             bos_id,
+            add_bos_token,
             is_mistral3,
+            is_superintelligence,
             stop_ids,
         })
     }
@@ -631,8 +795,18 @@ impl Qwen4Tokenizer {
     }
 
     #[inline]
+    pub fn eot_id(&self) -> Option<i32> {
+        self.eot_id
+    }
+
+    #[inline]
     pub fn bos_id(&self) -> Option<i32> {
         self.bos_id
+    }
+
+    #[inline]
+    pub fn add_bos_token(&self) -> bool {
+        self.add_bos_token
     }
 
     #[inline]
@@ -641,12 +815,17 @@ impl Qwen4Tokenizer {
     }
 
     #[inline]
+    pub fn is_superintelligence(&self) -> bool {
+        self.is_superintelligence
+    }
+
+    #[inline]
     pub fn stop_ids(&self) -> &[i32] {
         &self.stop_ids
     }
 
-    /// Format chat messages using the active model's chat template (Mistral-3 Tekken when
-    /// `is_mistral3()`, otherwise Qwen4 ChatML).
+    /// Format chat messages using the active model's chat template (Superintelligence Phi-3,
+    /// Mistral-3 Tekken, or Qwen4 ChatML).
     pub fn format_chat_messages(
         &self,
         messages: &[ChatMessage],
@@ -654,7 +833,9 @@ impl Qwen4Tokenizer {
         tools: Option<&[serde_json::Value]>,
         allow_vision: bool,
     ) -> Result<String> {
-        if self.is_mistral3 {
+        if self.is_superintelligence {
+            format_superintelligence_messages(messages, enable_thinking, tools, allow_vision)
+        } else if self.is_mistral3 {
             format_mistral3_messages(messages, tools, allow_vision)
         } else {
             format_qwen4_messages(messages, enable_thinking, tools, allow_vision)
@@ -785,7 +966,158 @@ impl Qwen4Tokenizer {
         Ok(out)
     }
 
+    fn bpe_spm_segment(&self, segment: &str, out: &mut Vec<i32>) {
+        if segment.is_empty() {
+            return;
+        }
+        if segment.len() <= 128 {
+            if let Ok(guard) = self.piece_cache.read() {
+                if let Some(cached) = guard.get(segment) {
+                    out.extend_from_slice(cached);
+                    return;
+                }
+            }
+        }
+
+        let mut norm = String::with_capacity(segment.len() + 4);
+        norm.push('▁');
+        for ch in segment.chars() {
+            if ch == ' ' {
+                norm.push('▁');
+            } else {
+                norm.push(ch);
+            }
+        }
+
+        let mut syms: Vec<SpmSymbol> = Vec::with_capacity(norm.len());
+        let mut utf8_tmp = [0u8; 4];
+        for ch in norm.chars() {
+            let s = ch.encode_utf8(&mut utf8_tmp);
+            let mut pushed = false;
+            if let Some(&id) = self.tok_to_id.get(s) {
+                let tt = self.token_types.get(id as usize).copied().unwrap_or(1);
+                if tt == 1 || tt == 4 {
+                    let idx = syms.len();
+                    syms.push(SpmSymbol {
+                        tok_id: id,
+                        prev: if idx == 0 { -1 } else { idx as isize - 1 },
+                        next: -1,
+                        gen: 0,
+                    });
+                    if idx > 0 {
+                        syms[idx - 1].next = idx as isize;
+                    }
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                for &b in s.as_bytes() {
+                    let bid = self.byte_fallback_ids[b as usize];
+                    let id = if bid >= 0 { bid } else { 0 };
+                    let idx = syms.len();
+                    syms.push(SpmSymbol {
+                        tok_id: id,
+                        prev: if idx == 0 { -1 } else { idx as isize - 1 },
+                        next: -1,
+                        gen: 0,
+                    });
+                    if idx > 0 {
+                        syms[idx - 1].next = idx as isize;
+                    }
+                }
+            }
+        }
+
+        if syms.is_empty() {
+            return;
+        }
+
+        let mut heap: std::collections::BinaryHeap<SpmBigram> =
+            std::collections::BinaryHeap::with_capacity(syms.len());
+        let mut concat_buf = String::with_capacity(64);
+
+        let try_push = |left: usize,
+                        right: usize,
+                        syms: &[SpmSymbol],
+                        heap: &mut std::collections::BinaryHeap<SpmBigram>,
+                        buf: &mut String| {
+            let ta = &self.id_to_tok[syms[left].tok_id as usize];
+            let tb = &self.id_to_tok[syms[right].tok_id as usize];
+            buf.clear();
+            buf.push_str(ta);
+            buf.push_str(tb);
+            if let Some(&mid) = self.tok_to_id.get(buf.as_str()) {
+                let tt = self.token_types.get(mid as usize).copied().unwrap_or(1);
+                if tt == 1 || tt == 4 {
+                    let score = self.scores.get(mid as usize).copied().unwrap_or(0.0);
+                    heap.push(SpmBigram {
+                        score,
+                        left,
+                        right,
+                        merged_id: mid,
+                        gen_left: syms[left].gen,
+                        gen_right: syms[right].gen,
+                    });
+                }
+            }
+        };
+
+        for i in 0..syms.len().saturating_sub(1) {
+            try_push(i, i + 1, &syms, &mut heap, &mut concat_buf);
+        }
+
+        while let Some(bg) = heap.pop() {
+            let l = bg.left;
+            let r = bg.right;
+            if syms[l].tok_id < 0
+                || syms[r].tok_id < 0
+                || syms[l].gen != bg.gen_left
+                || syms[r].gen != bg.gen_right
+                || syms[l].next != r as isize
+            {
+                continue;
+            }
+            syms[l].tok_id = bg.merged_id;
+            syms[l].gen = syms[l].gen.wrapping_add(1);
+            syms[r].tok_id = -1;
+            let r_next = syms[r].next;
+            syms[l].next = r_next;
+            if r_next >= 0 {
+                syms[r_next as usize].prev = l as isize;
+            }
+            if syms[l].prev >= 0 {
+                try_push(syms[l].prev as usize, l, &syms, &mut heap, &mut concat_buf);
+            }
+            if syms[l].next >= 0 {
+                try_push(l, syms[l].next as usize, &syms, &mut heap, &mut concat_buf);
+            }
+        }
+
+        let mut seg_ids = Vec::with_capacity(syms.len());
+        let mut cur: isize = 0;
+        while cur >= 0 {
+            let s = &syms[cur as usize];
+            if s.tok_id >= 0 {
+                seg_ids.push(s.tok_id);
+            }
+            cur = s.next;
+        }
+
+        if segment.len() <= 128 {
+            if let Ok(mut guard) = self.piece_cache.write() {
+                if guard.len() < PIECE_CACHE_MAX_ENTRIES {
+                    guard.insert(segment.to_string(), seg_ids.clone());
+                }
+            }
+        }
+        out.extend_from_slice(&seg_ids);
+    }
+
     fn encode_plain_segment(&self, segment: &str, out: &mut Vec<i32>) {
+        if self.tokenizer_model == TokenizerModel::SentencePieceLlama {
+            self.bpe_spm_segment(segment, out);
+            return;
+        }
         for piece in PreTokenIter::new(segment) {
             if let Ok(guard) = self.piece_cache.read() {
                 if let Some(cached) = guard.get(piece) {
@@ -1460,6 +1792,127 @@ pub fn format_mistral3_messages(
     Ok(out)
 }
 
+/// Format an OpenAI messages list into the exact Superintelligence-1 Phi-3 template:
+/// `<|system|>{content}<|end|><|user|>{content}<|end|><|assistant|>{content_after_</think>}<|end|>`
+/// followed by `<|assistant|>`.
+///
+/// Preserves explicit `"Reasoning effort: ..."` system prompts verbatim. When
+/// `enable_thinking == false` and no explicit `"Reasoning effort:"` system message is provided,
+/// prepends `<|system|>Reasoning effort: none<|end|>` (never injects Qwen `<think>\n` prefixes).
+pub fn format_superintelligence_messages(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    tools: Option<&[serde_json::Value]>,
+    allow_vision: bool,
+) -> Result<String> {
+    let sys_tool_block = if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        let tool_lines = tool_list
+            .iter()
+            .map(json_to_python_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("Available tools (JSON schema):\n{tool_lines}")
+    } else {
+        String::new()
+    };
+
+    let has_reasoning_effort = messages.iter().any(|m| {
+        m.role.trim().eq_ignore_ascii_case("system")
+            && extract_content_text(m.content.as_ref(), false)
+                .to_ascii_lowercase()
+                .contains("reasoning effort:")
+    });
+
+    let mut out = String::with_capacity(256);
+    if !enable_thinking && !has_reasoning_effort {
+        out.push_str("<|system|>Reasoning effort: none<|end|>");
+    }
+
+    let mut injected_tools = false;
+    for msg in messages {
+        if !allow_vision && message_contains_vision_input(msg) {
+            return Err(ZealError::VisionUnavailable(
+                "Vision input (`image_url`) is not supported because this text-only engine has no `mmproj` loaded."
+                    .into(),
+            ));
+        }
+        let role = {
+            let r = msg.role.trim();
+            if r.is_empty() { "user" } else { r }
+        };
+        let mut content = extract_content_text(msg.content.as_ref(), false);
+
+        if role.eq_ignore_ascii_case("system") {
+            if !sys_tool_block.is_empty() && !injected_tools {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&sys_tool_block);
+                injected_tools = true;
+            }
+            out.push_str("<|system|>");
+            out.push_str(&content);
+            out.push_str("<|end|>");
+        } else if role.eq_ignore_ascii_case("assistant") {
+            if let Some(tc_list) = msg.tool_calls.as_ref().filter(|v| !v.is_empty()) {
+                let mut tc_blocks = Vec::with_capacity(tc_list.len());
+                for tc in tc_list {
+                    if let Some(fn_obj) = tc.get("function").and_then(|v| v.as_object()) {
+                        let fn_name = fn_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let fn_args_val = match fn_obj.get("arguments") {
+                            Some(serde_json::Value::String(s)) => {
+                                serde_json::from_str::<serde_json::Value>(s)
+                                    .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                            }
+                            Some(v) => v.clone(),
+                            None => serde_json::Value::Object(serde_json::Map::new()),
+                        };
+                        let name_json =
+                            serde_json::to_string(fn_name).unwrap_or_else(|_| "\"\"".into());
+                        let args_json = json_to_python_string(&fn_args_val);
+                        tc_blocks.push(format!(
+                            "<tool_call>\n{{\"name\": {name_json}, \"arguments\": {args_json}}}\n</tool_call>"
+                        ));
+                    }
+                }
+                if !tc_blocks.is_empty() {
+                    let joined = tc_blocks.join("\n");
+                    if content.trim().is_empty() {
+                        content = joined;
+                    } else {
+                        content = format!("{content}\n{joined}").trim().to_string();
+                    }
+                }
+            }
+            // Strip prior </think> reasoning prefix matching tokenizer.chat_template.
+            if let Some(pos) = content.rfind("</think>") {
+                content = content[pos + "</think>".len()..].trim_start().to_string();
+            }
+            out.push_str("<|assistant|>");
+            out.push_str(&content);
+            out.push_str("<|end|>");
+        } else if role.eq_ignore_ascii_case("tool") {
+            out.push_str("<|user|><tool_response>\n");
+            out.push_str(&content);
+            out.push_str("\n</tool_response><|end|>");
+        } else {
+            out.push_str("<|user|>");
+            out.push_str(&content);
+            out.push_str("<|end|>");
+        }
+    }
+
+    if !sys_tool_block.is_empty() && !injected_tools {
+        out = format!("<|system|>{sys_tool_block}<|end|>{out}");
+    }
+
+    out.push_str("<|assistant|>");
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // `<think>` and `<tool_call>` extraction (batch & streaming)
 // ---------------------------------------------------------------------------
@@ -2114,5 +2567,72 @@ mod tests {
         assert_eq!(no_sys, "<s>[INST]Hello[/INST]");
         assert!(!no_sys.contains("<|im_start|>"));
         assert!(!no_sys.contains("<think>"));
+    }
+
+    #[test]
+    fn superintelligence_phi3_template_and_stop_ids() {
+        let msgs_plain = vec![ChatMessage::text("user", "What is 2+2?")];
+        // enable_thinking == false without Reasoning effort: -> prepends <|system|>Reasoning effort: none<|end|>
+        let p_none = format_superintelligence_messages(&msgs_plain, false, None, false).unwrap();
+        assert_eq!(
+            p_none,
+            "<|system|>Reasoning effort: none<|end|><|user|>What is 2+2?<|end|><|assistant|>"
+        );
+        // enable_thinking == true without explicit system -> no injected system, ends with <|assistant|>
+        let p_think = format_superintelligence_messages(&msgs_plain, true, None, false).unwrap();
+        assert_eq!(p_think, "<|user|>What is 2+2?<|end|><|assistant|>");
+        assert!(!p_think.contains("<think>"));
+
+        // Explicit Reasoning effort preserved verbatim even if enable_thinking == false
+        let msgs_eff = vec![
+            ChatMessage::text("system", "Reasoning effort: medium"),
+            ChatMessage::text("user", "Solve x+1=3."),
+            ChatMessage::text("assistant", "<think>\nstep\n</think>\n\nx = 2"),
+            ChatMessage::text("user", "Check it."),
+        ];
+        let p_eff = format_superintelligence_messages(&msgs_eff, false, None, false).unwrap();
+        assert_eq!(
+            p_eff,
+            "<|system|>Reasoning effort: medium<|end|><|user|>Solve x+1=3.<|end|><|assistant|>x = 2<|end|><|user|>Check it.<|end|><|assistant|>"
+        );
+    }
+
+    #[test]
+    fn superintelligence_live_gguf_tokenizer_parity() {
+        let path = std::path::Path::new("/srv/aither-models/superintelligence-1/Superintelligence-1-Q8_0.gguf");
+        if !path.is_file() {
+            return;
+        }
+        let gguf = GgufFile::open(path).expect("open SI-1 Q8_0 GGUF");
+        let tok = Qwen4Tokenizer::from_gguf(&gguf).expect("load SI-1 tokenizer");
+        assert!(tok.is_superintelligence());
+        assert!(!tok.add_bos_token());
+        assert_eq!(tok.eos_id(), 32000);
+        assert_eq!(tok.eot_id(), Some(32007));
+        assert!(tok.stop_ids().contains(&32000));
+        assert!(tok.stop_ids().contains(&32007));
+
+        // Exact token IDs verified against HuggingFace tokenizers (plasmova/Superintelligence-1)
+        let prompt = "<|system|>Reasoning effort: medium<|end|><|user|>What is 2+2?<|end|><|assistant|>";
+        let ids = tok.encode(prompt);
+        assert_eq!(
+            ids,
+            vec![32006, 830, 1658, 292, 7225, 29901, 18350, 32007, 32010, 1724, 338, 29871, 29906, 29974, 29906, 29973, 32007, 32001]
+        );
+
+        assert_eq!(tok.encode("Hello world"), vec![15043, 3186]);
+        assert_eq!(
+            tok.encode("emoji: 🚀 café"),
+            vec![953, 29877, 2397, 29901, 29871, 243, 162, 157, 131, 274, 28059]
+        );
+
+        // Incremental UTF-8 decode of byte-fallback emoji
+        let mut dec = IncrementalUtf8Decoder::new();
+        let mut out = String::new();
+        for &id in &[243, 162, 157, 131] {
+            out.push_str(&tok.decode_token_inc(id, &mut dec));
+        }
+        out.push_str(&dec.finish());
+        assert_eq!(out, "🚀");
     }
 }
