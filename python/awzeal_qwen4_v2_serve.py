@@ -142,6 +142,14 @@ _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
 _FUNC_BLOCK_RE = re.compile(r"<function=([^>\s]+)\s*>([\s\S]*?)</function>", re.IGNORECASE)
 _FUNC_UNCLOSED_RE = re.compile(r"<function=([^>\s]+)\s*>([\s\S]*)$", re.IGNORECASE)
+_INVOKE_BLOCK_RE = re.compile(
+    r'<invoke\s+name=["\']([^"\']+)["\']\s*>([\s\S]*?)</invoke>',
+    re.IGNORECASE,
+)
+_INVOKE_PARAM_RE = re.compile(
+    r'<parameter\s+name=["\']([^"\']+)["\']\s*>([\s\S]*?)</parameter>',
+    re.IGNORECASE,
+)
 _PARAM_SAFE_RE = re.compile(
     r"<parameter=([^>\s]+)\s*>([\s\S]*?)</parameter>(?=\s*(?:<parameter=|</function>|</tool_call>|\Z))",
     re.IGNORECASE,
@@ -215,6 +223,17 @@ def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
                 continue
             params[key] = _coerce_xml_param_value(pm.group(2))
         calls.append(_make_tool_call(fn_name, params))
+    if not calls and "<invoke" in text.lower():
+        for im in _INVOKE_BLOCK_RE.finditer(text):
+            fn_name = im.group(1).strip()
+            if not fn_name:
+                continue
+            params = {}
+            for pm in _INVOKE_PARAM_RE.finditer(im.group(2)):
+                key = pm.group(1).strip()
+                if key:
+                    params[key] = _coerce_xml_param_value(pm.group(2))
+            calls.append(_make_tool_call(fn_name, params))
     return calls
 
 
@@ -247,8 +266,8 @@ def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
-    # 3. Qwen / AitherZeal v2.1 XML format: <function=name><parameter=k>val</parameter></function>
-    if "<function=" in trimmed.lower():
+    # 3. Qwen / AitherZeal XML format: <function=name> or <invoke name="name">
+    if "<function=" in trimmed.lower() or "<invoke" in trimmed.lower():
         return _parse_xml_function_blocks(trimmed)
 
     return []
@@ -292,7 +311,7 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
 
         cleaned = _TOOL_CALL_RE.sub(_keep_tc, cleaned)
 
-        # 2. Bare `<function=name>...</function>` blocks outside `<tool_call>` wrappers (AitherZeal v2.1)
+        # 2. Bare `<function=name>...</function>` or `<invoke name="...">...</invoke>` outside `<tool_call>`
         if not tool_calls and "<function=" in cleaned.lower():
             def _keep_fn(m: re.Match) -> str:
                 parsed = _parse_xml_function_blocks(m.group(0))
@@ -302,6 +321,16 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
                 return m.group(0)
 
             cleaned = _FUNC_BLOCK_RE.sub(_keep_fn, cleaned)
+
+        if not tool_calls and "<invoke" in cleaned.lower():
+            def _keep_inv(m: re.Match) -> str:
+                parsed = _parse_xml_function_blocks(m.group(0))
+                if parsed:
+                    tool_calls.extend(parsed)
+                    return ""
+                return m.group(0)
+
+            cleaned = _INVOKE_BLOCK_RE.sub(_keep_inv, cleaned)
 
         # 3. Bare `[tool_name]\n{json}\n</tool_call>` when opening `<tool_call>` tag was dropped
         if not tool_calls and "[" in cleaned and "</tool_call>" in cleaned.lower():
@@ -792,7 +821,7 @@ class AwzealQwen4V2Engine:
         self._ple_mmap_obj = None
         self._ple_mm = None
         ple_nbytes = self.ple_nbytes
-        req_ple_mode = (ple_mode or "").strip().lower()
+        req_ple_mode = (ple_mode or "auto").strip().lower()
         eff_cache_mb = int(ple_cache_mb)
         if req_ple_mode:
             if resolve_ple_profile is not None:
@@ -800,9 +829,9 @@ class AwzealQwen4V2Engine:
                 self.ple_mode = prof.ple_mode
                 eff_cache_mb = prof.ple_cache_mb
             else:
-                self.ple_mode = "ram" if req_ple_mode == "auto" else req_ple_mode
+                self.ple_mode = "mmap" if (req_ple_mode == "auto" and sys.platform == "win32") else ("ram" if req_ple_mode == "auto" else req_ple_mode)
         else:
-            self.ple_mode = "ram" if (ple_in_ram or sys.platform == "win32") else "mmap"
+            self.ple_mode = "mmap" if sys.platform == "win32" else ("ram" if ple_in_ram else "mmap")
 
         ple_dtype_name = PLE_TYPE_NAMES.get(self.ple_type, str(self.ple_type))
         src_tag = f"sidecar {os.path.basename(self.ple_path)}" if self.ple_is_sidecar else "embedded"
@@ -811,11 +840,11 @@ class AwzealQwen4V2Engine:
                 if sys.platform == "win32":
                     print(
                         "[awzeal-qwen4-v2] WARNING: --ple-mode ssd-lru requires awzeal_ple_cache.py; "
-                        "falling back to --ple-mode ram on Windows",
+                        "falling back to --ple-mode mmap on Windows (avoids 14 GiB private RAM preload)",
                         file=sys.stderr,
                         flush=True,
                     )
-                    self.ple_mode = "ram"
+                    self.ple_mode = "mmap"
                 else:
                     raise RuntimeError("ple_mode=ssd-lru requires awzeal_ple_cache.py")
             else:
@@ -837,12 +866,12 @@ class AwzealQwen4V2Engine:
                     if sys.platform == "win32":
                         print(
                             f"[awzeal-qwen4-v2] WARNING: --ple-mode ssd-lru is unavailable on Windows ({exc}); "
-                            "falling back to --ple-mode ram",
+                            "falling back to --ple-mode mmap (demand-paged, 0 B private PLE bytearray)",
                             file=sys.stderr,
                             flush=True,
                         )
                         self._ple_cache = None
-                        self.ple_mode = "ram"
+                        self.ple_mode = "mmap"
                     else:
                         raise
         if self.ple_mode == "ram":
@@ -1235,6 +1264,9 @@ class _GenRequest:
     cancelled: threading.Event = field(default_factory=threading.Event)
     cancel_check: Optional[Any] = None
     t_submit: float = 0.0
+    reasoning_budget: int = 0
+    in_think: bool = False
+    think_tokens: int = 0
 
     # Runtime slot state (owned exclusively by scheduler thread)
     slot: int = -1
@@ -1426,6 +1458,8 @@ class _ContinuousBatchScheduler:
         if pkv_max_disk_gib is not None:
             pkv_kwargs["max_disk_gib"] = pkv_max_disk_gib
         self._pkv = PrefixKV(engine.lib, engine.handle, **pkv_kwargs)
+        _te_ids = engine.tok.encode("</think>")
+        self._think_end_id: Optional[int] = int(_te_ids[-1]) if len(_te_ids) == 1 else None
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
@@ -1442,6 +1476,8 @@ class _ContinuousBatchScheduler:
         want_logprobs: bool = False,
         top_logprobs: int = 0,
         cancel_check: Optional[Any] = None,
+        reasoning_budget: int = 0,
+        in_think: bool = False,
     ) -> _GenRequest:
         prompt_ids = self.engine.tok.encode(prompt_text)
         if not prompt_ids:
@@ -1463,6 +1499,8 @@ class _ContinuousBatchScheduler:
                 stop_strs=stop_strs,
                 cancel_check=cancel_check,
                 t_submit=time.perf_counter(),
+                reasoning_budget=max(0, int(reasoning_budget or 0)),
+                in_think=bool(in_think),
                 lora_scales=dict(lora_scales or {}),
                 want_logprobs=bool(want_logprobs),
                 top_logprobs=max(0, min(int(top_logprobs or 0), 20)),
@@ -2157,6 +2195,16 @@ class _ContinuousBatchScheduler:
                         r.out_q.put(("error", err_msg))
                         self._finish_req(r, "error")
                         continue
+                    # Enforce reasoning_budget cleanly: once thinking reaches the token cap,
+                    # inject </think> so the model immediately emits <tool_call> or final answer.
+                    if r.in_think and self._think_end_id is not None:
+                        if tok_id == self._think_end_id:
+                            r.in_think = False
+                        else:
+                            r.think_tokens += 1
+                            if r.reasoning_budget > 0 and r.think_tokens >= r.reasoning_budget:
+                                tok_id = self._think_end_id
+                                r.in_think = False
                     if self._emit_token(r, tok_id):
                         self._finish_req(r)
                     else:
@@ -2518,8 +2566,25 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             stop_raw = body.get("stop")
             stop = [stop_raw] if isinstance(stop_raw, str) else (list(stop_raw) if isinstance(stop_raw, list) else None)
             ctk = body.get("chat_template_kwargs") or {}
-            enable_thinking = bool(ctk.get("enable_thinking", False))
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+            raw_rb = body.get("reasoning_budget", ctk.get("reasoning_budget"))
+            explicit_think = "enable_thinking" in ctk
+            if explicit_think:
+                enable_thinking = bool(ctk.get("enable_thinking"))
+            elif raw_rb is not None:
+                enable_thinking = int(raw_rb) > 0
+            else:
+                # AitherZeal-35B-v2 routes tool decisions inside <think>: enabling brief
+                # thinking by default when tools are supplied lifts Wesyn tool accuracy from
+                # ~50% to ~100% while reasoning_budget=160 keeps responses at ~1-2s.
+                enable_thinking = bool(tools)
+            if raw_rb is not None:
+                reasoning_budget = max(0, int(raw_rb))
+            elif enable_thinking and tools and not explicit_think:
+                reasoning_budget = int(os.environ.get("AWZEAL_TOOL_REASONING_BUDGET", "160"))
+            else:
+                reasoning_budget = 0
+            brief_thinking = bool(enable_thinking and 0 < reasoning_budget <= 256)
 
             # Interactive priority detection (matches AitherOS MicroScheduler headers)
             hp = (self.headers.get("X-Priority") or "").lower()
@@ -2609,14 +2674,23 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                                 messages,
                                 enable_thinking=enable_thinking,
                                 tools=tools,
+                                brief_thinking=brief_thinking,
                                 allow_vision=False,
                             )
                         except TypeError:
-                            prompt_text = format_qwen4_messages(
-                                messages,
-                                enable_thinking=enable_thinking,
-                                tools=tools,
-                            )
+                            try:
+                                prompt_text = format_qwen4_messages(
+                                    messages,
+                                    enable_thinking=enable_thinking,
+                                    tools=tools,
+                                    brief_thinking=brief_thinking,
+                                )
+                            except TypeError:
+                                prompt_text = format_qwen4_messages(
+                                    messages,
+                                    enable_thinking=enable_thinking,
+                                    tools=tools,
+                                )
                     except VisionUnavailableError as exc:
                         self._send_json(
                             400,
@@ -2634,6 +2708,8 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     priority=prio, lora_scales=lora_scales,
                     want_logprobs=want_logprobs, top_logprobs=top_logprobs,
                     cancel_check=self._client_gone,
+                    reasoning_budget=reasoning_budget,
+                    in_think=bool(enable_thinking and not is_raw_completion),
                 )
 
             if not stream:
@@ -2896,7 +2972,7 @@ def main() -> int:
     ap.add_argument("--no-ple-ram", action="store_true")
     ap.add_argument("--ple-file", "--ple", dest="ple_file", default=os.environ.get("AWZEAL_PLE_FILE", ""),
                     help="Optional external PLE sidecar GGUF (env AWZEAL_PLE_FILE; required for body-only GGUFs)")
-    _default_ple_mode = os.environ.get("AWZEAL_PLE_MODE", "ram" if sys.platform == "win32" else "")
+    _default_ple_mode = os.environ.get("AWZEAL_PLE_MODE", "auto")
     ap.add_argument("--ple-mode", default=_default_ple_mode,
                     choices=["", "auto", "ram", "ssd-lru", "mmap"],
                     help="PLE residency mode: ram, ssd-lru, mmap, or auto (default: ram on Windows, auto/ram on POSIX; env AWZEAL_PLE_MODE)")

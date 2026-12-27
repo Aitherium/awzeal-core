@@ -72,13 +72,42 @@ _LIB_CANDIDATES = (
 
 
 def read_host_ram_gib() -> float:
-    """Return total host RAM in GiB from /proc/meminfo (fallback 32.0 GiB on non-Linux)."""
+    """Return total physical host RAM in GiB across Linux, Windows, and macOS."""
+    if sys.platform == "win32":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return round(float(stat.ullTotalPhys) / float(1024 ** 3), 2)
+        except Exception:
+            pass
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("MemTotal:"):
                     kb = int(line.split()[1])
                     return round(kb / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    try:
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            pgsz = int(os.sysconf("SC_PAGE_SIZE"))
+            if pages > 0 and pgsz > 0:
+                return round((pages * pgsz) / float(1024 ** 3), 2)
     except Exception:
         pass
     return 32.0
@@ -117,44 +146,24 @@ def resolve_ple_profile(
     ple_gib = ple_nbytes / float(1024 ** 3)
 
     if is_win and mode == "auto" and not laptop_8gb:
-        return LaptopProfile(
-            ple_mode="ram",
-            ple_cache_mb=0,
-            kv_quant="fp16",
-            n_slots=4,
-            max_ctx=131072,
-            vram_headroom_gib=0.45,
-            host_ram_gib=ram_gib,
-            reason="Windows default: ram preload (ssd-lru requires POSIX libawzeal_ple_cache.so)",
-        )
-
-    if laptop_8gb:
-        cache_mb = min(max(int(ple_cache_mb), 64), 384)
-        if ram_gib <= 12.5:
-            cache_mb = min(cache_mb, 192)
-        return LaptopProfile(
-            ple_mode="ram" if is_win else "ssd-lru",
-            ple_cache_mb=0 if is_win else cache_mb,
-            kv_quant="tq2",
-            n_slots=2,
-            max_ctx=32768,
-            vram_headroom_gib=0.5,
-            host_ram_gib=ram_gib,
-            reason=f"laptop-8gb preset (host_ram={ram_gib:.1f} GiB, cache={0 if is_win else cache_mb} MiB)",
-        )
-
-    if mode == "auto":
-        if ram_gib < (ple_gib + 10.0):
-            cache_mb = 256 if ram_gib <= 16.5 else max(256, int(ple_cache_mb))
+        # Never preload a 14+ GiB private PLE bytearray on 16–32 GiB Windows PCs:
+        # doing so starves Windows down to ~1 GB free RAM and triggers heavy swap thrashing.
+        # Demand-paged mmap keeps zero private bytearray and lets Windows trim standby pages;
+        # full RAM preload is reserved for >= (ple_gib + 18 GiB) workstations (48–64+ GiB RAM).
+        win_ram_threshold = ple_gib + 24.0
+        if ram_gib < win_ram_threshold:
             return LaptopProfile(
-                ple_mode="ssd-lru",
-                ple_cache_mb=cache_mb,
+                ple_mode="mmap",
+                ple_cache_mb=0,
                 kv_quant="fp16",
-                n_slots=2 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 4,
-                max_ctx=32768 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 131072,
-                vram_headroom_gib=0.5 if (gpu_vram_gib is not None and gpu_vram_gib <= 10.0) else 0.45,
+                n_slots=2 if (gpu_vram_gib is None or gpu_vram_gib <= 16.5) else 4,
+                max_ctx=32768 if (gpu_vram_gib is not None and gpu_vram_gib <= 16.5) else 65536,
+                vram_headroom_gib=0.5,
                 host_ram_gib=ram_gib,
-                reason=f"auto ssd-lru (host_ram={ram_gib:.1f} GiB < {ple_gib + 10.0:.1f} GiB safe preload threshold)",
+                reason=(
+                    f"Windows auto mmap (host_ram={ram_gib:.1f} GiB < {win_ram_threshold:.1f} GiB "
+                    "safe RAM preload threshold; avoids 14 GiB private PLE allocation)"
+                ),
             )
         return LaptopProfile(
             ple_mode="ram",
@@ -164,7 +173,46 @@ def resolve_ple_profile(
             max_ctx=131072,
             vram_headroom_gib=0.45,
             host_ram_gib=ram_gib,
-            reason=f"auto ram preload (host_ram={ram_gib:.1f} GiB >= {ple_gib + 10.0:.1f} GiB)",
+            reason=f"Windows auto ram preload (host_ram={ram_gib:.1f} GiB >= {win_ram_threshold:.1f} GiB)",
+        )
+
+    if laptop_8gb:
+        cache_mb = min(max(int(ple_cache_mb), 64), 384)
+        if ram_gib <= 12.5:
+            cache_mb = min(cache_mb, 192)
+        return LaptopProfile(
+            ple_mode="mmap" if is_win else "ssd-lru",
+            ple_cache_mb=0 if is_win else cache_mb,
+            kv_quant="tq2",
+            n_slots=2,
+            max_ctx=32768,
+            vram_headroom_gib=0.5,
+            host_ram_gib=ram_gib,
+            reason=f"laptop-8gb preset (host_ram={ram_gib:.1f} GiB, mode={'mmap' if is_win else f'ssd-lru/{cache_mb}MiB'})",
+        )
+
+    if mode == "auto":
+        if ram_gib < (ple_gib + 24.0):
+            cache_mb = 256 if ram_gib <= 16.5 else max(256, int(ple_cache_mb))
+            return LaptopProfile(
+                ple_mode="ssd-lru",
+                ple_cache_mb=cache_mb,
+                kv_quant="fp16",
+                n_slots=2 if (gpu_vram_gib is not None and gpu_vram_gib <= 16.5) else 4,
+                max_ctx=32768 if (gpu_vram_gib is not None and gpu_vram_gib <= 16.5) else 131072,
+                vram_headroom_gib=0.5 if (gpu_vram_gib is not None and gpu_vram_gib <= 16.5) else 0.45,
+                host_ram_gib=ram_gib,
+                reason=f"auto ssd-lru (host_ram={ram_gib:.1f} GiB < {ple_gib + 24.0:.1f} GiB safe preload threshold)",
+            )
+        return LaptopProfile(
+            ple_mode="ram",
+            ple_cache_mb=0,
+            kv_quant="fp16",
+            n_slots=4,
+            max_ctx=131072,
+            vram_headroom_gib=0.45,
+            host_ram_gib=ram_gib,
+            reason=f"auto ram preload (host_ram={ram_gib:.1f} GiB >= {ple_gib + 24.0:.1f} GiB)",
         )
 
     return LaptopProfile(

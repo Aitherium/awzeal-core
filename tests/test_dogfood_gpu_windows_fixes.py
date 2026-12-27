@@ -445,11 +445,17 @@ def test_g5_windows_mmap_and_pread_fallback(tmp_path: Path, monkeypatch: pytest.
 
 def test_g15_windows_ple_mode_default_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     prof_win = ple_cache.resolve_ple_profile("auto", host_ram_gib=16.0, platform="win32")
-    assert prof_win.ple_mode == "ram"
+    assert prof_win.ple_mode == "mmap"
     assert prof_win.kv_quant == "fp16"
 
+    prof_win_32 = ple_cache.resolve_ple_profile("auto", host_ram_gib=32.0, platform="win32")
+    assert prof_win_32.ple_mode == "mmap"
+
+    prof_win_64 = ple_cache.resolve_ple_profile("auto", host_ram_gib=64.0, platform="win32")
+    assert prof_win_64.ple_mode == "ram"
+
     prof_win_laptop = ple_cache.resolve_ple_profile("auto", laptop_8gb=True, host_ram_gib=16.0, platform="win32")
-    assert prof_win_laptop.ple_mode == "ram"
+    assert prof_win_laptop.ple_mode == "mmap"
 
     # On Linux, auto with 16 GB RAM still picks ssd-lru
     prof_linux = ple_cache.resolve_ple_profile("auto", host_ram_gib=16.0, platform="linux")
@@ -461,10 +467,10 @@ def test_g15_windows_ple_mode_default_and_fallback(monkeypatch: pytest.MonkeyPat
     with pytest.raises(RuntimeError, match="Windows"):
         ple_cache.ensure_ple_cache_lib(lib_path=None)
 
-    # Verify awzeal_qwen4_v2_serve.py defaults --ple-mode to ram on win32 and has ssd-lru -> ram fallback
+    # Verify awzeal_qwen4_v2_serve.py defaults --ple-mode to auto and falls back cleanly to mmap on win32
     q4_src = (REPO_ROOT / "python" / "awzeal_qwen4_v2_serve.py").read_text(encoding="utf-8")
-    assert '"ram" if sys.platform == "win32" else ""' in q4_src
-    assert "falling back to --ple-mode ram" in q4_src
+    assert 'os.environ.get("AWZEAL_PLE_MODE", "auto")' in q4_src
+    assert "falling back to --ple-mode mmap" in q4_src
 
 
 # ---------------------------------------------------------------------------

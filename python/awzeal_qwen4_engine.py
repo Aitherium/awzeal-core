@@ -795,10 +795,16 @@ def format_qwen4_messages(
     messages: List[dict],
     enable_thinking: bool = False,
     tools: Optional[List[dict]] = None,
+    brief_thinking: bool = False,
 ) -> str:
     sys_tool_block = ""
     if tools:
         tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+        brevity_note = (
+            "\nKeep your <think> reasoning brief (1-2 sentences) and call the tool directly."
+            if (enable_thinking and brief_thinking)
+            else ""
+        )
         sys_tool_block = (
             "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
             "You are provided with function signatures within <tools></tools> XML tags:\n"
@@ -806,6 +812,7 @@ def format_qwen4_messages(
             "For each function call, return a json object with function name and arguments within "
             "<tool_call></tool_call> XML tags:\n"
             '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
+            f"{brevity_note}"
         )
     parts: List[str] = []
     injected_tools = False
