@@ -2183,18 +2183,23 @@ def _parse_json_tool_objects(
     return calls
 
 
-def _parse_mistral_tool_calls(
+def _parse_mistral_tool_calls_detailed(
     text: str,
     tools: list[dict[str, Any]] | None = None,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Extract Mistral 3 Tekken `[TOOL_CALLS]name[ARGS]{...}` and `[TOOL_CALLS][{...}]` blocks."""
+) -> tuple[str, list[dict[str, Any]], int]:
+    """Extract Mistral 3 Tekken `[TOOL_CALLS]name[ARGS]{...}` and `[TOOL_CALLS][{...}]` blocks.
+
+    Returns ``(cleaned_text, calls, dropped_tool_calls)``. Truncated or unparseable JSON
+    after ``[ARGS]`` is never coerced into a fake call; it is counted in ``dropped_tool_calls``.
+    """
     if not text or "[TOOL_CALLS]" not in text:
-        return text, []
+        return text, [], 0
     param_schemas = _build_tool_param_schemas(tools)
     first_idx = text.find("[TOOL_CALLS]")
     prefix = text[:first_idx].strip()
     segments = text[first_idx:].split("[TOOL_CALLS]")[1:]
     calls: list[dict[str, Any]] = []
+    dropped = 0
     decoder = json.JSONDecoder(strict=False)
 
     for seg in segments:
@@ -2211,6 +2216,7 @@ def _parse_mistral_tool_calls(
             else:
                 fn_name = head.strip()
             if not fn_name:
+                dropped += 1
                 continue
             args_s = raw_args.strip()
             for stop_tok in ("</s>", "[/TOOL_CALLS]"):
@@ -2221,9 +2227,13 @@ def _parse_mistral_tool_calls(
             else:
                 try:
                     val, _ = decoder.raw_decode(args_s)
+                    if not isinstance(val, dict):
+                        dropped += 1
+                        continue
                     args_obj = val
                 except Exception:
-                    args_obj = _parse_assistant_tc_args(args_s)
+                    dropped += 1
+                    continue
             item = _format_tool_call_item(fn_name, args_obj)
             if call_id:
                 item["id"] = call_id
@@ -2233,24 +2243,41 @@ def _parse_mistral_tool_calls(
             for stop_tok in ("</s>", "[/TOOL_CALLS]"):
                 if stop_tok in body:
                     body = body.split(stop_tok, 1)[0].strip()
-            calls.extend(_parse_json_tool_objects(body, param_schemas=param_schemas))
+            parsed_objs = _parse_json_tool_objects(body, param_schemas=param_schemas)
+            if parsed_objs:
+                calls.extend(parsed_objs)
+            elif body and (body.startswith("{") or body.startswith("[")):
+                dropped += 1
 
     if not calls:
-        return text, []
-    return prefix, calls
+        return (prefix if dropped > 0 else text), [], dropped
+    return prefix, calls, dropped
 
 
-def _parse_tool_calls(
+def _parse_mistral_tool_calls(
     text: str,
     tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Extract Bonsai 2.5 / Qwen3.5 XML/JSON and Mistral 3 [TOOL_CALLS] blocks into OpenAI tool_calls."""
+    cleaned, calls, _dropped = _parse_mistral_tool_calls_detailed(text, tools=tools)
+    return cleaned, calls
+
+
+def _parse_tool_calls_detailed(
+    text: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]], int]:
+    """Extract XML/JSON and Mistral 3 `[TOOL_CALLS]`/`[ARGS]` blocks into OpenAI tool_calls.
+
+    Returns ``(cleaned_text, calls, dropped_tool_calls)`` so callers can signal
+    ``finish_reason="tool_call_parse_error"`` when a truncated/malformed call was dropped.
+    """
     if not text:
-        return "", []
+        return "", [], 0
     param_schemas = _build_tool_param_schemas(tools)
     offered_names = set(param_schemas.keys())
     calls: list[dict[str, Any]] = []
     remove_spans: list[tuple[int, int]] = []
+    dropped = 0
 
     # 1. Closed <tool_call>...</tool_call> blocks
     last_end = 0
@@ -2264,6 +2291,11 @@ def _parse_tool_calls(
         if block_calls:
             calls.extend(block_calls)
             remove_spans.append((m.start(), m.end()))
+        else:
+            bstrip = body.strip()
+            if bstrip.startswith("{") or bstrip.startswith("[") or "<function=" in bstrip.lower():
+                dropped += 1
+                remove_spans.append((m.start(), m.end()))
         last_end = m.end()
 
     # 2. Trailing unclosed <tool_call>... at EOF (e.g. truncated right before </tool_call>)
@@ -2280,6 +2312,11 @@ def _parse_tool_calls(
             if block_calls:
                 calls.extend(block_calls)
                 remove_spans.append((last_end + m_un.start(), len(text)))
+            else:
+                bstrip = body.strip()
+                if bstrip.startswith("{") or bstrip.startswith("[") or "<function=" in bstrip.lower():
+                    dropped += 1
+                    remove_spans.append((last_end + m_un.start(), len(text)))
 
     # 3. Bare <function=NAME>...</function> outside <tool_call> tags
     if not calls and "<function=" in text:
@@ -2294,7 +2331,7 @@ def _parse_tool_calls(
 
     # 4. Mistral 3 Tekken [TOOL_CALLS]name[ARGS]{...} or [TOOL_CALLS][{...}]
     if not calls and "[TOOL_CALLS]" in text:
-        return _parse_mistral_tool_calls(text, tools=tools)
+        return _parse_mistral_tool_calls_detailed(text, tools=tools)
 
     # 5. Bare Mistral / Anima `name[ARGS]{...}` when `[TOOL_CALLS]` control token was omitted/stripped
     if not calls and "[ARGS]" in text:
@@ -2315,17 +2352,23 @@ def _parse_tool_calls(
             span_end = rest_start
             if seg:
                 try:
-                    args_obj, consumed = decoder.raw_decode(seg)
+                    val, consumed = decoder.raw_decode(seg)
+                    if not isinstance(val, dict):
+                        dropped += 1
+                        remove_spans.append((bm.start(), next_start))
+                        continue
+                    args_obj = val
                     ws_off = text.find(seg[0], rest_start, next_start)
                     span_end = (ws_off + consumed) if ws_off != -1 else next_start
                 except Exception:
-                    args_obj = _parse_assistant_tc_args(seg)
-                    span_end = next_start
+                    dropped += 1
+                    remove_spans.append((bm.start(), next_start))
+                    continue
             calls.append(_format_tool_call_item(fn_name, args_obj))
             remove_spans.append((bm.start(), span_end))
 
-    if not calls:
-        return text, []
+    if not calls and dropped == 0:
+        return text, [], 0
 
     # Remove only matched spans so unmatched text is preserved intact
     out_parts: list[str] = []
@@ -2337,6 +2380,15 @@ def _parse_tool_calls(
     if cur < len(text):
         out_parts.append(text[cur:])
     cleaned = "".join(out_parts).strip()
+    return cleaned, calls, dropped
+
+
+def _parse_tool_calls(
+    text: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract Bonsai 2.5 / Qwen3.5 XML/JSON and Mistral 3 [TOOL_CALLS] blocks into OpenAI tool_calls."""
+    cleaned, calls, _dropped = _parse_tool_calls_detailed(text, tools=tools)
     return cleaned, calls
 
 
@@ -2357,6 +2409,7 @@ class _StreamToolParser:
         self._buf = ""
         self.emitted_content = False
         self.emitted_tool_calls = 0
+        self.dropped_tool_calls = 0
 
     def feed(self, chunk: str) -> list[tuple[str, Any]]:
         if not chunk:
@@ -2427,7 +2480,8 @@ class _StreamToolParser:
                         break
                     block = self._buf[:next_mc]
                     self._buf = self._buf[next_mc:]
-                    cleaned, calls = _parse_tool_calls(block, tools=self.tools)
+                    cleaned, calls, dropped = _parse_tool_calls_detailed(block, tools=self.tools)
+                    self.dropped_tool_calls += dropped
                     if cleaned:
                         events.append(("content", cleaned))
                         self.emitted_content = True
@@ -2435,7 +2489,7 @@ class _StreamToolParser:
                         for tc in calls:
                             events.append(("tool_call", tc))
                             self.emitted_tool_calls += 1
-                    else:
+                    elif dropped == 0:
                         events.append(("content", block))
                         self.emitted_content = True
                     continue
@@ -2446,7 +2500,8 @@ class _StreamToolParser:
                 block = self._buf[:block_end]
                 self._buf = self._buf[block_end:]
                 self.in_tool_call = False
-                cleaned, calls = _parse_tool_calls(block, tools=self.tools)
+                cleaned, calls, dropped = _parse_tool_calls_detailed(block, tools=self.tools)
+                self.dropped_tool_calls += dropped
                 if cleaned:
                     events.append(("content", cleaned))
                     self.emitted_content = True
@@ -2454,7 +2509,7 @@ class _StreamToolParser:
                     for tc in calls:
                         events.append(("tool_call", tc))
                         self.emitted_tool_calls += 1
-                else:
+                elif dropped == 0:
                     events.append(("content", block))
                     self.emitted_content = True
         return events
@@ -2469,8 +2524,9 @@ class _StreamToolParser:
             events.append(("reasoning", rem))
             return events
         if self.tools:
-            cleaned, calls = _parse_tool_calls(rem, tools=self.tools)
-            if calls:
+            cleaned, calls, dropped = _parse_tool_calls_detailed(rem, tools=self.tools)
+            self.dropped_tool_calls += dropped
+            if calls or dropped > 0:
                 if cleaned:
                     events.append(("content", cleaned))
                     self.emitted_content = True
@@ -3240,7 +3296,12 @@ def _map_peft_or_canonical_lora_key(key: str) -> tuple[int, str, str] | None:
 
 def _load_lora_adapter(path: str | Path) -> Any:
     """Load a LoRA adapter from `.gguf`, `.safetensors`, or a cartridge/PEFT directory (zero PyTorch)."""
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise ImportError(
+            "--lora requires numpy. Install it with: pip install numpy"
+        ) from exc
     from awzeal_lora_gguf import LORA_TARGET_IDS, LoraAdapterGGUF, LoraPair, load_lora_gguf
 
     p = Path(path)
@@ -8735,9 +8796,61 @@ def make_handler(
                 return False, None
             return True, None
 
-        def _require_auth(self, path_only: str) -> bool:
-            ok, _ctx = self._authenticate_request(path_only)
-            return ok
+        @staticmethod
+        def _is_loopback_origin(origin: str) -> bool:
+            try:
+                parsed = urllib.parse.urlparse(origin)
+                host = (parsed.hostname or "").strip().lower()
+                return host in ("127.0.0.1", "localhost", "::1")
+            except Exception:
+                return False
+
+        def _check_browser_csrf(self, path_only: str, *, is_mutation: bool) -> bool:
+            """Reject cross-origin and simple-request browser CSRF even when --api-key is unset."""
+            if path_only in ("/health", "/healthz", "/.well-known/agent.json", "/.well-known/agent-card.json"):
+                return True
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin:
+                if path_only == "/a2a/rpc":
+                    cors = self._cors_headers()
+                    if "Access-Control-Allow-Origin" not in cors:
+                        self._send_json(
+                            403,
+                            {"error": {"code": "forbidden_origin", "type": "permission_error", "message": f"Cross-origin request from {origin!r} rejected."}},
+                        )
+                        return False
+                elif not self._is_loopback_origin(origin):
+                    self._send_json(
+                        403,
+                        {"error": {"code": "forbidden_origin", "type": "permission_error", "message": f"Cross-origin request from {origin!r} rejected."}},
+                    )
+                    return False
+            sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                self._send_json(
+                    403,
+                    {"error": {"code": "forbidden_cross_site", "type": "permission_error", "message": "Cross-site browser request rejected."}},
+                )
+                return False
+            if is_mutation and path_only != "/v1/audio/transcriptions":
+                ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                    self._send_json(
+                        415,
+                        {"error": {"code": "unsupported_media_type", "type": "invalid_request_error", "message": "Content-Type: application/json required."}},
+                    )
+                    return False
+            return True
+
+        def _require_auth(self, path_only: str, *, is_mutation: bool = False) -> bool:
+            ok, ctx = self._authenticate_request(path_only)
+            if not ok:
+                return False
+            has_key_auth = (ctx is not None) or bool(self._active_api_token())
+            if not has_key_auth:
+                if not self._check_browser_csrf(path_only, is_mutation=is_mutation):
+                    return False
+            return True
 
         def _send_forbidden(self, msg: str) -> bool:
             self._send_json(403, {"error": {"message": msg, "type": "forbidden"}})
@@ -9713,7 +9826,7 @@ def make_handler(
 
         def do_DELETE(self) -> None:
             path_only = self.path.split("?", 1)[0]
-            if not self._require_auth(path_only):
+            if not self._require_auth(path_only, is_mutation=True):
                 return
             if path_only in ("/v1/edits", "/v1/edits/"):
                 if not self._require_admin_in_multitenant("/v1/edits"):
@@ -9778,7 +9891,7 @@ def make_handler(
 
         def do_POST(self) -> None:
             path_only = self.path.split("?", 1)[0]
-            if not self._require_auth(path_only):
+            if not self._require_auth(path_only, is_mutation=True):
                 return
             if path_only == "/a2a/rpc":
                 cors = self._cors_headers()
@@ -11788,6 +11901,12 @@ def make_handler(
                             pass
 
                     decode_tps = round(last_ng / max(1e-6, last_td), 2) if last_ng > 0 else None
+                    dropped_tc = int(getattr(parser, "dropped_tool_calls", 0) or 0)
+                    if dropped_tc > 0:
+                        sys.stderr.write(
+                            f"[awzeal-serve] dropped {dropped_tc} unreadable tool call(s) in stream req={req_id}\n"
+                        )
+                        sys.stderr.flush()
                     if stream_runtime_error is not None:
                         finish_reason = "error"
                     elif slot_timed_out:
@@ -11796,6 +11915,8 @@ def make_handler(
                         finish_reason = "client_disconnected"
                     elif tc_index > 0:
                         finish_reason = "tool_calls"
+                    elif dropped_tc > 0:
+                        finish_reason = "tool_call_parse_error"
                     elif last_ng >= max_tokens and max_tokens > 0:
                         finish_reason = "length"
                     else:
@@ -11867,6 +11988,8 @@ def make_handler(
                             "model": engine.alias,
                             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                         }
+                        if dropped_tc > 0:
+                            done["tool_call_parse_errors"] = dropped_tc
                     if include_usage:
                         done["usage"] = {
                             "prompt_tokens": last_np,
@@ -11972,10 +12095,16 @@ def make_handler(
                 else:
                     started_in_think = bool(think and not getattr(engine, "_is_mistral3", False))
                     reasoning_content, visible_text = _split_thinking(text, started_in_think=started_in_think)
+                    dropped_tc = 0
                     if active_tools:
-                        cleaned, tool_calls = _parse_tool_calls(visible_text, tools=active_tools)
+                        cleaned, tool_calls, dropped_tc = _parse_tool_calls_detailed(visible_text, tools=active_tools)
                     else:
                         cleaned, tool_calls = visible_text, []
+                    if dropped_tc > 0:
+                        sys.stderr.write(
+                            f"[awzeal-serve] dropped {dropped_tc} unreadable tool call(s) in req={req_id}\n"
+                        )
+                        sys.stderr.flush()
                     if tool_calls:
                         msg: dict[str, Any] = {"role": "assistant", "content": cleaned or None, "tool_calls": tool_calls}
                         finish_reason = "tool_calls"
@@ -11991,7 +12120,10 @@ def make_handler(
                             )
                     else:
                         msg = {"role": "assistant", "content": cleaned}
-                        finish_reason = "length" if (n_gen >= max_tokens and max_tokens > 0) else "stop"
+                        if dropped_tc > 0:
+                            finish_reason = "tool_call_parse_error"
+                        else:
+                            finish_reason = "length" if (n_gen >= max_tokens and max_tokens > 0) else "stop"
                     if reasoning_content:
                         msg["reasoning_content"] = reasoning_content
 
@@ -12094,6 +12226,8 @@ def make_handler(
                             "predicted_ms": round(t_dec * 1000, 1),
                         },
                     }
+                    if dropped_tc > 0:
+                        resp_body["tool_call_parse_errors"] = dropped_tc
                 self._send_json(
                     200,
                     resp_body,
@@ -12614,7 +12748,12 @@ def main() -> int:
         if eng._world_model.load_from_dir(eng._cuda_lib, eng._lock):
             print(f"[awzeal-serve] WORLD MODEL LOADED {eng._world_model.status()}", flush=True)
     for lora_spec in getattr(a, "lora", None) or []:
-        lad = eng.attach_lora(lora_spec)
+        try:
+            lad = eng.attach_lora(lora_spec)
+        except ImportError as exc:
+            sys.stderr.write(f"[awzeal-serve] error: {exc}\n")
+            sys.stderr.flush()
+            sys.exit(2)
         print(
             f"[awzeal-serve] LORA ATTACHED id={lad['id']} alias={lad['alias']} rank={lad['rank']} "
             f"alpha={lad['alpha']} tensors={lad['n_tensors']} vram_mib={lad['vram_bytes'] / (1024 * 1024):.1f}",
