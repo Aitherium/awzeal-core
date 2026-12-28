@@ -750,7 +750,7 @@ extern "C" int awzeal_cuda_num_slots(void) {
 }
 
 extern "C" int awzeal_cuda_slot_reset(uint32_t slot) {
-    if (!g_gpu_model || !g_gpu_model->ready || slot > g_gpu_model->num_slots) return -1;
+    if (!g_gpu_model || !g_gpu_model->ready || slot >= g_gpu_model->alloc_slots) return -1;
     GpuModelCtx *gm = g_gpu_model;
     if (gm->conv_bytes) cudaMemsetAsync(gm->d_conv + (size_t)slot * (gm->conv_bytes / sizeof(float)), 0, gm->conv_bytes, gm->stream);
     if (gm->ssm_bytes)  cudaMemsetAsync(gm->d_ssm  + (size_t)slot * (gm->ssm_bytes  / sizeof(float)), 0, gm->ssm_bytes,  gm->stream);
@@ -1376,7 +1376,7 @@ extern "C" int awzeal_cuda_slot_prefill_ex(
     uint32_t slot, const float *x_in, const int32_t *pos_thw, uint32_t T, uint32_t pos,
     int32_t rope_delta, int want_argmax, int32_t *out_argmax
 ) {
-    if (!g_gpu_model || !g_gpu_model->ready || slot > g_gpu_model->num_slots || T == 0u || T > AWZEAL_PREFILL_TMAX) return -1;
+    if (!g_gpu_model || !g_gpu_model->ready || slot >= g_gpu_model->alloc_slots || T == 0u || T > AWZEAL_PREFILL_TMAX) return -1;
     GpuModelCtx *gm = g_gpu_model;
     const bz_model_desc_t *m = &gm->desc;
     const uint32_t E = (uint32_t)m->n_embd, F = (uint32_t)m->n_ff;
@@ -1544,7 +1544,7 @@ static int _awzeal_batch_step_enqueue(
 
     int bucket = (B <= 1u) ? 0 : ((B <= 2u) ? 1 : ((B <= 4u) ? 2 : 3));
     uint32_t Bp = 1u << bucket;
-    uint32_t dummy_slot = gm->num_slots; /* extra scratch slot so padded lanes never mutate real slots */
+    uint32_t dummy_slot = (gm->alloc_slots > gm->num_slots) ? gm->num_slots : 0u; /* extra scratch slot when B>1 */
 
     memcpy(gm->h_x_in, x_in, (size_t)B * E * sizeof(float));
     for (uint32_t b = 0; b < B; b++) {
@@ -1754,7 +1754,7 @@ extern "C" int awzeal_cuda_read_hidden(uint32_t row_idx, float *out_f32) {
 extern "C" int awzeal_cuda_capture_hidden(const float *x_in, uint32_t T, float *out_f32) {
     if (!g_gpu_model || !g_gpu_model->ready || !x_in || !out_f32 || T == 0u) return -1;
     GpuModelCtx *gm = g_gpu_model;
-    const uint32_t scratch_slot = gm->num_slots;
+    const uint32_t scratch_slot = (gm->alloc_slots > gm->num_slots) ? gm->num_slots : 0u;
     const size_t E = (size_t)gm->desc.n_embd;
     if (awzeal_cuda_slot_reset(scratch_slot) != 0) return -2;
     uint32_t pos = 0;

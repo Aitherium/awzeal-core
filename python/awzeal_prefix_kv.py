@@ -43,6 +43,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, List, Optional
 
 PAGE = 64
+TAIL_GUARD_TOKENS = 16
 DEFAULT_ANCHOR_TOKENS: tuple[str, ...] = (
     "<tool_call>",
     "</tool_call>",
@@ -247,6 +248,7 @@ class PrefixKV:
         self._has_serialize_entry = False
         self._has_l2_export_import = False
         self._anchor_entries: set[int] = set()
+        self._im_end_id: Optional[int] = _encode_single_token(tokenizer, "<|im_end|>")
 
         if hasattr(lib, "q4_pkv_enabled"):
             lib.q4_pkv_enabled.argtypes = [ctypes.c_void_p]
@@ -1104,6 +1106,28 @@ class PrefixKV:
         own = self._boundary(n, max_snap_len)
         if n - 1 >= self.min_tokens and own >= self.min_tokens:
             req.pkv_snaps.add(own)
+            # Tail-boundary guard: when `own` falls inside the closing assistant turn opener
+            # (`<|im_end|>\n<|im_start|>assistant\n<think>\n`, typically 4-10 tokens), the last
+            # page boundary changes on the next turn (e.g. n=3971 -> own=3968 -> 0% reuse).
+            # Also snapshot one page earlier (`own - PAGE`) so multi-turn & tool continuations hit.
+            if (n - own) < TAIL_GUARD_TOKENS and (own - PAGE) >= self.min_tokens:
+                req.pkv_snaps.add(own - PAGE)
+        # System-prompt prefix snapshot: cache the shared system+tools block (ended by the first
+        # `<|im_end|>` or explicit `req.pkv_system_end`) on a 64-token page boundary so every NEW
+        # conversation with the same system prompt + tools restores ~80-85% of the prompt instantly.
+        sys_end = int(getattr(req, "pkv_system_end", 0) or 0)
+        if sys_end <= 0 and self._im_end_id is not None and n >= self.min_tokens:
+            try:
+                first_end = ids.index(self._im_end_id)
+                if first_end >= self.min_tokens:
+                    sys_end = first_end + 1
+            except ValueError:
+                sys_end = 0
+        if sys_end >= self.min_tokens:
+            sys_cap = min(sys_end, max_snap_len) if max_snap_len is not None else sys_end
+            sys_page = (min(sys_cap, n - 1) // PAGE) * PAGE
+            if sys_page >= self.min_tokens and (own == 0 or sys_page < own):
+                req.pkv_snaps.add(sys_page)
         restored = self.try_restore(req)
         if restored:
             return restored

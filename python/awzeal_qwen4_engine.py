@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 _PREAD_LOCK = threading.Lock()
 
@@ -796,10 +796,37 @@ def format_qwen4_messages(
     enable_thinking: bool = False,
     tools: Optional[List[dict]] = None,
     brief_thinking: bool = False,
+    tool_choice: Any = None,
 ) -> str:
+    effective_tools: Optional[List[dict]] = list(tools) if tools else None
+    tool_choice_note = ""
+    if isinstance(tool_choice, str):
+        tc_low = tool_choice.strip().lower()
+        if tc_low == "none":
+            effective_tools = None
+        elif tc_low == "required" and effective_tools:
+            tool_choice_note = (
+                "\nYou MUST call at least one of the provided functions in your response using <tool_call>...</tool_call>."
+            )
+    elif isinstance(tool_choice, dict) and effective_tools:
+        fn_obj = tool_choice.get("function")
+        target_name = str(fn_obj.get("name") or "").strip() if isinstance(fn_obj, dict) else ""
+        if target_name:
+            matched = [
+                t for t in effective_tools
+                if isinstance(t, dict)
+                and isinstance(t.get("function"), dict)
+                and str(t["function"].get("name") or "").strip() == target_name
+            ]
+            if matched:
+                effective_tools = matched
+            tool_choice_note = (
+                f"\nYou MUST call the `{target_name}` function in your response using <tool_call>...</tool_call>."
+            )
+
     sys_tool_block = ""
-    if tools:
-        tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+    if effective_tools:
+        tool_lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in effective_tools)
         brevity_note = (
             "\nKeep your <think> reasoning brief (1-2 sentences) and call the tool directly."
             if (enable_thinking and brief_thinking)
@@ -812,7 +839,7 @@ def format_qwen4_messages(
             "For each function call, return a json object with function name and arguments within "
             "<tool_call></tool_call> XML tags:\n"
             '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
-            f"{brevity_note}"
+            f"{brevity_note}{tool_choice_note}"
         )
     parts: List[str] = []
     injected_tools = False
