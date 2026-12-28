@@ -27,11 +27,13 @@ curl -fsSL a30.sh/zeal | sh
 
 ### Verified AitherZeal-35B Weights (All Ready on Public Mirrors)
 
-| Preset | File | GPU Weights | Full GGUF Size | SHA-256 | Public Download |
-|---|---|---|---|---|---|
-| **`128e`** *(8–12 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
-| **`256e`** *(16 GB+ GPUs — recommended, `~10.5 GB` VRAM w/ `fp16` KV, 19/20)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
-| **`v3`** *(16 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
+All AitherZeal-35B model weights published by Aitherium below (`128e`, `256e`, and `v3`) are distributed under the **[Open Research Reciprocity License (ORRL-1.0)](https://a30.link/orrl)** (see [`Aitherium/aitherkvcache` `LICENSE`](https://github.com/Aitherium/aitherkvcache/blob/main/LICENSE)); upstream `Qwen/Qwen4-35B-A3B` base weights retain their original `Apache-2.0` license per Section 5.
+
+| Preset | File | GPU Weights | Full GGUF Size | License | SHA-256 | Public Download |
+|---|---|---|---|---|---|---|
+| **`128e`** *(8–12 GB GPUs)* | `AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf` | **`5.49 GiB`** | `19,985,674,272` B (`11` parts) | `ORRL-1.0` | `15c9ff240fca1ebaa101db0e1dd1c2770a4a30c1660be2b53095eda1d1391dcd` | [`aitherkvcache` `aitherzeal-35b-v2-128e-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-128e-ptq1-mote) |
+| **`256e`** *(16 GB+ GPUs — recommended, `~10.5 GB` VRAM w/ `fp16` KV, 19/20)* | `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `ORRL-1.0` | `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637` | [HuggingFace](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) · [`aitherkvcache`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote) |
+| **`v3`** *(16 GB+ GPUs)* | `AitherZeal-35B-v3-PTQ1_0-MoTE.gguf` | **`8.81 GiB`** | `23,550,832,512` B (`13` parts) | `ORRL-1.0` | `11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f` | [`aitherkvcache` `aitherzeal-35b-v3-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v3-ptq1-mote) |
 
 > **Place GGUFs on native Linux ext4** (e.g., `/var/lib/aither/models/aitherzeal-35b/`), never on Windows `/mnt/c` (9p DrvFS stalls SSD-LRU PLE table reads).
 
@@ -144,6 +146,15 @@ Requirements:
 - For native Rust `awzeal-d`: Rust ≥ 1.80 (`cargo`, `rustc`).
 - For AMD ROCm HIP builds (`make hip`): ROCm `hipcc`.
 - TensorRT 10.x only for the `trt` targets.
+
+### Prebuilt Native Windows x64 Engine DLLs (GitHub Releases)
+
+Every tagged release published by [`.github/workflows/windows-dll-release.yml`](.github/workflows/windows-dll-release.yml) attaches prebuilt native Windows x64 libraries (`awzeal-win64-dlls-<tag>.zip`, standalone `.dll` files, and `awzeal-win64-dlls-<tag>.SHA256SUMS.txt`):
+
+- `libawzeal_bonsai.dll` and `libawzeal_superintelligence.dll` (CPU, AVX2/FMA/F16C)
+- `libawzeal_cuda.dll` and `libawzeal_qwen4_v2.dll` (CUDA 12.9 fat binaries compiled for `sm_80;86;89;120` covering Ampere RTX 30/A100, Ada RTX 40, and Blackwell RTX 50 GPUs)
+
+For the CUDA DLLs, install the NVIDIA CUDA 12.x runtime (`cublas64_12.dll`, `cublasLt64_12.dll`, `cudart64_12.dll`) locally; NVIDIA SDK binaries are not redistributed in the release archive. To build locally on Windows instead, run `.\tools\build_windows.ps1 -CudaArchs "80;86;89;120" -OutDir build-win`.
 
 ### Minimal AitherZeal-35B (`awzeal-d`) Build (Recommended)
 
@@ -357,7 +368,7 @@ SPDX-License-Identifier: `AGPL-3.0-or-later OR LicenseRef-Aitherium-Commercial`
 
 | Version | License |
 |---|---|
-| `main` (`v1.1` and later) | **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)) **or** the **Aitherium Commercial License** ([`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)) |
+| `main` (`v1.1` and later, including `rust/awzeal-d` and compiled `.so`/`.dll` runtime libraries) | **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)) **or** the **Aitherium Commercial License** ([`docs/LICENSE-COMMERCIAL.md`](docs/LICENSE-COMMERCIAL.md)) |
 | tag `v1.0.0` (`f956fdb`) | **Apache-2.0**, kept permanently as the defensive-publication prior-art baseline |
 
 - **AGPL-3.0-or-later** is for open-source, research, academic and community use. Its copyleft covers both binary distribution and network use. If you distribute awzeal, or run a modified version as a hosted service such as an OpenAI-compatible API, you must offer the complete corresponding source of your version under AGPL-3.0 (section 13).
