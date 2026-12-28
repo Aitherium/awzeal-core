@@ -26,8 +26,7 @@
 //
 // Zero libc: only the CUDA runtime, cuda_fp16.h and stdint.h.
 
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
+#include "awzeal_hip_compat.h"
 #include <stdint.h>
 
 #define LB2_MAGIC              0x4232424Cu

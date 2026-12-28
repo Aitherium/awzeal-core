@@ -81,7 +81,7 @@ vulkan: $(BUILD)/libawzeal_vulkan.$(SHLIB_EXT) $(BUILD)/libawzeal_qwen4_vulkan.$
 
 vulkan-moe: $(BUILD)/libawzeal_qwen4_vulkan.$(SHLIB_EXT)
 
-hip: $(BUILD)/libawzeal_hip.so
+hip: $(BUILD)/libawzeal_hip.so $(BUILD)/libawzeal_qwen4_v2_hip.so
 
 cuda: $(foreach l,$(CUDA_LIBS),$(BUILD)/libawzeal_$(l).so)
 
@@ -150,10 +150,32 @@ $(BUILD)/libawzeal_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_vulkan_hooks.c src/vul
 $(BUILD)/libawzeal_qwen4_vulkan.$(SHLIB_EXT): src/vulkan/awzeal_qwen4_vulkan.c src/vulkan/awzeal_qwen4_vulkan.h src/vulkan/vk_min.h src/vulkan/awzeal_moe_spv.h | $(BUILD)
 	$(CC) -O3 -fPIC $(SHLIB_CMD) -Wall -Wextra -Isrc -o $@ src/vulkan/awzeal_qwen4_vulkan.c -ldl -lm
 
-# Thin AMD ROCm HIP build (requires hipcc + hipblas on AMD Linux)
-HIPCC ?= hipcc
-$(BUILD)/libawzeal_hip.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_hip_compat.h src/portable/bonsai.h | $(BUILD)
-	$(HIPCC) -O3 -shared -fPIC -D__HIP_PLATFORM_AMD__ -Isrc -Isrc/cuda -include src/cuda/awzeal_hip_compat.h -o $@ src/cuda/awzeal_cuda_hooks.cu -lhipblas
+# AMD ROCm/HIP backend (Strix Halo gfx1151 / RDNA 3+ Wave32; handles both /opt/rocm and TheRock venv SDKs)
+CXX          ?= g++
+HIPCC        ?= hipcc
+HIP_ARCHS    ?= gfx1151
+HIP_OFFLOAD  := $(foreach a,$(HIP_ARCHS),--offload-arch=$(a))
+HIPCC_CFLAGS := -O3 -fPIC -x hip $(HIP_OFFLOAD) -D__HIP_PLATFORM_AMD__ -Wno-unused-result -Wno-unused-value -Isrc -Isrc/cuda
+COMMA        := ,
+HIP_LIB_PATH ?= $(shell ls /opt/venv/lib/python*/site-packages/_rocm_sdk_core/lib/libamdhip64.so.* /opt/rocm/lib/libamdhip64.so* /usr/lib/*/libamdhip64.so* 2>/dev/null | head -n1)
+HIP_LIB_DIR  ?= $(dir $(HIP_LIB_PATH))
+HIP_LIB_NAME ?= $(notdir $(HIP_LIB_PATH))
+HIP_LDFLAGS  ?= $(if $(HIP_LIB_NAME),-L$(HIP_LIB_DIR) -Wl$(COMMA)-rpath$(COMMA)$(HIP_LIB_DIR) -l:$(HIP_LIB_NAME),-lamdhip64) -ldl -lm
+
+$(BUILD)/libawzeal_hip.so: src/cuda/awzeal_cuda_hooks.cu src/cuda/awzeal_gpu_fwd.cu src/cuda/awzeal_batch.cu \
+                           src/cuda/awzeal_mmproj.cu src/cuda/awzeal_worldmodel.cu \
+                           src/cuda/awzeal_hip_compat.h src/cuda/awzeal_blas_compat.h src/portable/bonsai.h | $(BUILD)
+	$(HIPCC) $(HIPCC_CFLAGS) -c src/cuda/awzeal_cuda_hooks.cu -o $(BUILD)/awzeal_hip.o
+	$(CXX) -shared -o $@ $(BUILD)/awzeal_hip.o $(HIP_LDFLAGS)
+
+$(BUILD)/libawzeal_qwen4_v2_hip.so: src/cuda/awzeal_qwen4_v2_unified.cu src/cuda/awzeal_qwen4_v2.cu src/cuda/awzeal_lb2.cu \
+                                    src/cuda/awzeal_moe_coalesced.cuh src/cuda/awzeal_qwen4_mmproj.cuh \
+                                    src/cuda/awzeal_lora.cuh src/cuda/awzeal_det_topk.cuh \
+                                    src/cuda/awzeal_prefix_kv.cuh src/cuda/awzeal_mtp.cuh \
+                                    src/cuda/awzeal_dflash2.cuh src/cuda/awzeal_spec.cuh \
+                                    src/cuda/awzeal_hip_compat.h src/cuda/awzeal_blas_compat.h | $(BUILD)
+	$(HIPCC) $(HIPCC_CFLAGS) -DAWZEAL_PREFIX_KV_BUILD=1 -DAWZEAL_DET_TOPK=1 -c src/cuda/awzeal_qwen4_v2_unified.cu -o $(BUILD)/awzeal_qwen4_v2_hip.o
+	$(CXX) -shared -o $@ $(BUILD)/awzeal_qwen4_v2_hip.o $(HIP_LDFLAGS)
 
 # libawzeal_cuda.so is one translation unit: cuda_hooks.cu #includes gpu_fwd.cu, which
 # #includes batch.cu, mmproj.cu and worldmodel.cu.

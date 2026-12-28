@@ -16,7 +16,7 @@
  */
 #pragma once
 
-#include <cublas_v2.h>
+#include "awzeal_blas_compat.h"
 
 #define MM_GGUF_MAGIC 0x46554747u /* "GGUF" */
 

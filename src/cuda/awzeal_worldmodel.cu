@@ -8,7 +8,7 @@
  * evaluating K=64+ branches x H steps in a single GPU launch (<0.5 ms).
  */
 
-#include <cuda_runtime.h>
+#include "awzeal_hip_compat.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

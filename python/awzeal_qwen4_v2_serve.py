@@ -2840,6 +2840,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             self._send_json(404, {"error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
+            eng = sched.engine
             path = self.path.split("?", 1)[0]
             if not self._check_auth(path):
                 return

@@ -41,8 +41,7 @@
  */
 #pragma once
 
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
+#include "awzeal_hip_compat.h"
 #include <stdint.h>
 #include <math.h>
 
