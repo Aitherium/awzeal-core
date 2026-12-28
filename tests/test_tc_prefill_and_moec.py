@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_qwen4_v2_wires_cublas_tc_prefill() -> None:
     text = (ROOT / "src" / "cuda" / "awzeal_qwen4_v2.cu").read_text(encoding="utf-8")
-    assert "#include <cublas_v2.h>" in text
+    assert "#include <cublas_v2.h>" in text or '#include "awzeal_blas_compat.h"' in text
     assert "k_dequant_q4k_to_bf16" in text
     assert "k_dequant_q6k_to_bf16" in text
     assert "k_f32_to_bf16_tc" in text

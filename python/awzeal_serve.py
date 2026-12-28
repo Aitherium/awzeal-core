@@ -2296,6 +2296,34 @@ def _parse_tool_calls(
     if not calls and "[TOOL_CALLS]" in text:
         return _parse_mistral_tool_calls(text, tools=tools)
 
+    # 5. Bare Mistral / Anima `name[ARGS]{...}` when `[TOOL_CALLS]` control token was omitted/stripped
+    if not calls and "[ARGS]" in text:
+        decoder = json.JSONDecoder(strict=False)
+        bare_re = re.compile(r"([A-Za-z_][A-Za-z0-9_.\-]*)\[ARGS\]\s*")
+        matches = list(bare_re.finditer(text))
+        for idx_m, bm in enumerate(matches):
+            fn_name = bm.group(1).strip()
+            if offered_names and fn_name not in offered_names:
+                continue
+            rest_start = bm.end()
+            next_start = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(text)
+            seg = text[rest_start:next_start].strip()
+            for stop_tok in ("</s>", "[/TOOL_CALLS]"):
+                if stop_tok in seg:
+                    seg = seg.split(stop_tok, 1)[0].strip()
+            args_obj: Any = {}
+            span_end = rest_start
+            if seg:
+                try:
+                    args_obj, consumed = decoder.raw_decode(seg)
+                    ws_off = text.find(seg[0], rest_start, next_start)
+                    span_end = (ws_off + consumed) if ws_off != -1 else next_start
+                except Exception:
+                    args_obj = _parse_assistant_tc_args(seg)
+                    span_end = next_start
+            calls.append(_format_tool_call_item(fn_name, args_obj))
+            remove_spans.append((bm.start(), span_end))
+
     if not calls:
         return text, []
 
