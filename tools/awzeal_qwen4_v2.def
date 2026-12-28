@@ -124,5 +124,6 @@ EXPORTS
     q4_spec_step
     q4_spec_verify
     q4_step
+    q4_lb2_v3_abi
     q4_unified_abi
     q4_unified_features
