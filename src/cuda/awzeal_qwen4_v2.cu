@@ -28,6 +28,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cublas_v2.h>
 #ifdef _MSC_VER
 #include <intrin.h>
 #ifndef _OFF_T_DEFINED
@@ -118,6 +119,9 @@ typedef __int64 off_t;
 #ifndef Q4_MAX_B
 #define Q4_MAX_B          64
 #endif
+#ifndef Q4_TC_W_SLAB_ELEMS
+#define Q4_TC_W_SLAB_ELEMS 8388608 /* 16 MiB reusable BF16 weight slab for TensorCore prefill GEMM */
+#endif
 #define Q4_IDX_HIST_BINS  1024
 
 #define WARPS_PER_BLK     4    /* 4 warps = 128 threads/blk -> 2x blocks -> saturates 170 SMs! */
@@ -191,6 +195,12 @@ static __device__ __forceinline__ float d_fp16(uint16_t h) {
 static __device__ __forceinline__ float d_bf16(uint16_t b) {
     uint32_t u = ((uint32_t)b) << 16;
     return __uint_as_float(u);
+}
+
+static __device__ __forceinline__ uint16_t d_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
 }
 
 static __device__ __forceinline__ float d_silu(float x) {
@@ -446,7 +456,8 @@ __global__ void k_gemm_q6k_b(
     }
 }
 
-/* Vectorized 128-bit uint4 BF16 GEMM (8 BF16 weights per load, K divisible by 256!) */
+/* Vectorized 128-bit uint4 BF16 GEMM (8 BF16 weights per load, K divisible by 256!).
+ * grid.y = batch tiles of B_MAX so B=64 runs all 4 tiles concurrently in L2 with 4x SM occupancy! */
 template<int B_MAX>
 __global__ void k_gemm_bf16_b(
     const uint16_t * __restrict__ W,
@@ -458,6 +469,12 @@ __global__ void k_gemm_bf16_b(
     const int lane = threadIdx.x & 31;
     const int r    = blockIdx.x * WARPS_PER_BLK + wid;
     if (r >= M) return;
+    const int b0 = blockIdx.y * B_MAX;
+    const int b_rem = B - b0;
+    if (b_rem <= 0) return;
+    const int b_cur = (b_rem > B_MAX) ? B_MAX : b_rem;
+    const float *Xt = X + (size_t)b0 * K;
+    float *Yt       = Y + (size_t)b0 * M;
     const uint16_t *row = W + (size_t)r * K;
 
     float acc[B_MAX];
@@ -476,8 +493,8 @@ __global__ void k_gemm_bf16_b(
             int k0 = i4 << 3;
             #pragma unroll
             for (int b = 0; b < B_MAX; b++) {
-                if (b < B) {
-                    const float4 *xb4 = (const float4 *)(X + (size_t)b * K + k0);
+                if (b < b_cur) {
+                    const float4 *xb4 = (const float4 *)(Xt + (size_t)b * K + k0);
                     float4 x0 = xb4[0];
                     float4 x1 = xb4[1];
                     acc[b] = fmaf(w0, x0.x, acc[b]);
@@ -496,15 +513,15 @@ __global__ void k_gemm_bf16_b(
             float w = d_bf16(__ldg(&row[i]));
             #pragma unroll
             for (int b = 0; b < B_MAX; b++) {
-                if (b < B) acc[b] = fmaf(w, X[(size_t)b * K + i], acc[b]);
+                if (b < b_cur) acc[b] = fmaf(w, Xt[(size_t)b * K + i], acc[b]);
             }
         }
     }
     #pragma unroll
     for (int b = 0; b < B_MAX; b++) {
-        if (b < B) {
+        if (b < b_cur) {
             float v = warp_sum(acc[b]);
-            if (lane == 0) Y[(size_t)b * M + r] = v * scale;
+            if (lane == 0) Yt[(size_t)b * M + r] = v * scale;
         }
     }
 }
@@ -520,6 +537,12 @@ __global__ void k_gemm_f32_b(
     const int lane = threadIdx.x & 31;
     const int r    = blockIdx.x * WARPS_PER_BLK + wid;
     if (r >= M) return;
+    const int b0 = blockIdx.y * B_MAX;
+    const int b_rem = B - b0;
+    if (b_rem <= 0) return;
+    const int b_cur = (b_rem > B_MAX) ? B_MAX : b_rem;
+    const float *Xt = X + (size_t)b0 * K;
+    float *Yt       = Y + (size_t)b0 * M;
     const float *row = W + (size_t)r * K;
     float acc[B_MAX];
     #pragma unroll
@@ -528,14 +551,14 @@ __global__ void k_gemm_f32_b(
         float w = __ldg(&row[i]);
         #pragma unroll
         for (int b = 0; b < B_MAX; b++) {
-            if (b < B) acc[b] = fmaf(w, X[(size_t)b * K + i], acc[b]);
+            if (b < b_cur) acc[b] = fmaf(w, Xt[(size_t)b * K + i], acc[b]);
         }
     }
     #pragma unroll
     for (int b = 0; b < B_MAX; b++) {
-        if (b < B) {
+        if (b < b_cur) {
             float v = warp_sum(acc[b]);
-            if (lane == 0) Y[(size_t)b * M + r] = v;
+            if (lane == 0) Yt[(size_t)b * M + r] = v;
         }
     }
 }
@@ -572,9 +595,87 @@ static void launch_gemm_b_tile(const void *W, int wtype, const float *X, float *
 }
 
 static void launch_gemm_b(const void *W, int wtype, const float *X, float *Y, int M, int K, int B, float scale, cudaStream_t st) {
+    if (B > 16 && (wtype == GGML_BF16 || wtype == GGML_F32)) {
+        int blocks = (M + WARPS_PER_BLK - 1) / WARPS_PER_BLK;
+        int tpb = WARPS_PER_BLK * 32;
+        int n_tiles = (B + 15) >> 4;
+        if (wtype == GGML_BF16)
+            k_gemm_bf16_b<16><<<dim3(blocks, n_tiles), tpb, 0, st>>>((const uint16_t *)W, X, Y, M, K, B, scale);
+        else
+            k_gemm_f32_b<16><<<dim3(blocks, n_tiles), tpb, 0, st>>>((const float *)W, X, Y, M, K, B);
+        return;
+    }
     for (int off = 0; off < B; off += 16) {
         int b_sub = (B - off > 16) ? 16 : (B - off);
         launch_gemm_b_tile(W, wtype, X + (size_t)off * K, Y + (size_t)off * M, M, K, b_sub, scale, st);
+    }
+}
+
+/* =========================== TensorCore Prefill GEMM Helpers =========================== */
+
+__global__ void k_f32_to_bf16_tc(const float * __restrict__ src, uint16_t * __restrict__ dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = d_f32_to_bf16_rn(src[i]);
+}
+
+/* 1 warp (32 lanes) per block_q4_K (256 weights) -> coalesced BF16 slab [M, K]. */
+__global__ void k_dequant_q4k_to_bf16(
+    const block_q4_K * __restrict__ W,
+    uint16_t * __restrict__ out,
+    size_t total_blks
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t gwarp = (size_t)blockIdx.x * WARPS_PER_BLK + (size_t)wid;
+    if (gwarp >= total_blks) return;
+    const block_q4_K *blk = W + gwarp;
+    uint16_t *dst = out + (gwarp << 8);
+    const float d   = d_fp16(__ldg(&blk->d));
+    const float min = d_fp16(__ldg(&blk->dmin));
+    #pragma unroll
+    for (int g = 0; g < 4; g++) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(g * 2 + 0, blk->scales, sc1, m1);
+        get_scale_min_k4(g * 2 + 1, blk->scales, sc2, m2);
+        const float d1 = d * (float)sc1, mm1 = min * (float)m1;
+        const float d2 = d * (float)sc2, mm2 = min * (float)m2;
+        const uint8_t qv = __ldg(&blk->qs[g * 32 + lane]);
+        dst[g * 64 + lane]      = d_f32_to_bf16_rn(d1 * (float)(qv & 0x0F) - mm1);
+        dst[g * 64 + 32 + lane] = d_f32_to_bf16_rn(d2 * (float)(qv >> 4)   - mm2);
+    }
+}
+
+/* 1 warp (32 lanes) per block_q6_K (256 weights) -> coalesced BF16 slab [M, K]. */
+__global__ void k_dequant_q6k_to_bf16(
+    const block_q6_K * __restrict__ W,
+    uint16_t * __restrict__ out,
+    size_t total_blks
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t gwarp = (size_t)blockIdx.x * WARPS_PER_BLK + (size_t)wid;
+    if (gwarp >= total_blks) return;
+    const block_q6_K *blk = W + gwarp;
+    uint16_t *dst = out + (gwarp << 8);
+    const float d = d_fp16(__ldg(&blk->d));
+    const int is = lane >> 4;
+    #pragma unroll
+    for (int half = 0; half < 2; half++) {
+        const uint8_t *ql = blk->ql + half * 64;
+        const uint8_t *qh = blk->qh + half * 32;
+        const int8_t  *sc = blk->scales + half * 8;
+        const uint8_t ql0 = __ldg(&ql[lane]);
+        const uint8_t ql1 = __ldg(&ql[lane + 32]);
+        const uint8_t qhv = __ldg(&qh[lane]);
+        const float w1 = d * (float)(sc[is + 0] * ((int)((ql0 & 0x0F) | (((qhv >> 0) & 3) << 4)) - 32));
+        const float w2 = d * (float)(sc[is + 2] * ((int)((ql1 & 0x0F) | (((qhv >> 2) & 3) << 4)) - 32));
+        const float w3 = d * (float)(sc[is + 4] * ((int)((ql0 >> 4)   | (((qhv >> 4) & 3) << 4)) - 32));
+        const float w4 = d * (float)(sc[is + 6] * ((int)((ql1 >> 4)   | (((qhv >> 6) & 3) << 4)) - 32));
+        const int kh = half * 128 + lane;
+        dst[kh +  0] = d_f32_to_bf16_rn(w1);
+        dst[kh + 32] = d_f32_to_bf16_rn(w2);
+        dst[kh + 64] = d_f32_to_bf16_rn(w3);
+        dst[kh + 96] = d_f32_to_bf16_rn(w4);
     }
 }
 
@@ -2464,6 +2565,10 @@ struct Q4Layer {
 
 struct Q4Engine {
     cudaStream_t stream;
+    cublasHandle_t cublas;
+    int use_tc_prefill;      /* 1 = use cuBLAS TensorCore GEMM for chunk prefill B >= 16 (AWZEAL_PREFILL_TC=0 disables) */
+    uint16_t *d_tc_x_bf16;   /* [Q4_MAX_B * Q4_HC_DIM] BF16 activation cast buffer (1 MiB) */
+    uint16_t *d_tc_w_bf16;   /* [Q4_TC_W_SLAB_ELEMS] BF16 dequant weight slab (16 MiB) */
     int n_exp;           /* live routed experts per layer (dynexp; default 256, bound once from GGUF) */
     int n_exp_locked;    /* 1 once bound by q4_set_n_experts / first ffn_gate_inp / LB2 tensor */
     int ple_type;        /* GGML tensor type for per_layer_token_embd.weight (default GGML_Q5_0; supports BF16/Q8_0/Q5_1/Q5_0/IQ4_NL/F16/F32) */
@@ -2994,6 +3099,83 @@ static inline void q4_launch_moe_routed_and_shared(
     q4_lora_apply_hook(e, il, Q4_LORA_SHEXP_DOWN, e->d_sh_act, e->d_blk_out, Q4_E, Q4_SH_INTER, B, e->d_sh_gate, st);
 }
 
+static void launch_gemm_prefill_tc(
+    Q4Engine *e, int is_chunk, const void *W, int wtype,
+    const float *X, float *Y, int M, int K, int B, float scale, cudaStream_t st
+) {
+    if (!is_chunk || !e || !e->use_tc_prefill || !e->cublas || !e->d_tc_x_bf16 || !e->d_tc_w_bf16 ||
+        B < 16 || B > Q4_MAX_B || K > Q4_HC_DIM || M > 16384) {
+        launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+        return;
+    }
+    const float alpha = scale;
+    const float beta  = 0.0f;
+    if (wtype == GGML_F32 && M >= 256 && K >= 1024) {
+        if (cublasGemmEx(
+                e->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                M, B, K,
+                &alpha, W, CUDA_R_32F, K,
+                X, CUDA_R_32F, K,
+                &beta, Y, CUDA_R_32F, M,
+                CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+            return;
+        }
+        launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+        return;
+    }
+    if (wtype == GGML_BF16) {
+        /* Skinny / unaligned BF16 matrices (e.g., HC 260x8192 or 8192x256) are faster on the
+         * vectorized uint4 grid.y-tiled kernel than cuBLAS TensorCore padding/dispatch. */
+        if (M >= 512 && K >= 512 && (M & 7) == 0 && (K & 7) == 0) {
+            const size_t x_elems = (size_t)B * (size_t)K;
+            k_f32_to_bf16_tc<<<(unsigned)((x_elems + 255u) >> 8), 256, 0, st>>>(X, e->d_tc_x_bf16, x_elems);
+            if (cublasGemmEx(
+                    e->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    M, B, K,
+                    &alpha, W, CUDA_R_16BF, K,
+                    e->d_tc_x_bf16, CUDA_R_16BF, K,
+                    &beta, Y, CUDA_R_32F, M,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                return;
+            }
+        }
+        launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+        return;
+    }
+    if ((wtype == GGML_Q4_K || wtype == GGML_Q6_K) && M >= 512 && K >= 1024 && (K & 255) == 0) {
+        const size_t x_elems = (size_t)B * (size_t)K;
+        k_f32_to_bf16_tc<<<(unsigned)((x_elems + 255u) >> 8), 256, 0, st>>>(X, e->d_tc_x_bf16, x_elems);
+        const int nb = K >> 8;
+        int m_slab = (int)((size_t)Q4_TC_W_SLAB_ELEMS / (size_t)K);
+        if (m_slab < 1) m_slab = 1;
+        const int tpb = WARPS_PER_BLK * 32;
+        for (int m0 = 0; m0 < M; m0 += m_slab) {
+            int m_cur = (M - m0 > m_slab) ? m_slab : (M - m0);
+            size_t total_blks = (size_t)m_cur * (size_t)nb;
+            unsigned grid = (unsigned)((total_blks + (size_t)WARPS_PER_BLK - 1u) / (size_t)WARPS_PER_BLK);
+            if (wtype == GGML_Q4_K) {
+                k_dequant_q4k_to_bf16<<<grid, tpb, 0, st>>>(
+                    (const block_q4_K *)W + (size_t)m0 * (size_t)nb, e->d_tc_w_bf16, total_blks);
+            } else {
+                k_dequant_q6k_to_bf16<<<grid, tpb, 0, st>>>(
+                    (const block_q6_K *)W + (size_t)m0 * (size_t)nb, e->d_tc_w_bf16, total_blks);
+            }
+            if (cublasGemmEx(
+                    e->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    m_cur, B, K,
+                    &alpha, e->d_tc_w_bf16, CUDA_R_16BF, K,
+                    e->d_tc_x_bf16, CUDA_R_16BF, K,
+                    &beta, Y + m0, CUDA_R_32F, M,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+                return;
+            }
+        }
+        return;
+    }
+    launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
+}
+
 static void run_forward_b_ex(
     Q4Engine *e, int B, int is_chunk, int chunk_slot, int logits_mode,
     const float *d_ext_emb, const uint8_t *d_use_ext, const int32_t *d_pos_thw
@@ -3011,8 +3193,8 @@ static void run_forward_b_ex(
         const Q4Layer *L = &e->L[il];
 
         if (L->is_ple) {
-            launch_gemm_b(L->ple_key,   L->ple_key_t,   e->d_ple_emb, e->d_ple_key, Q4_HC_DIM, Q4_E, B, 1.0f, st);
-            launch_gemm_b(L->ple_value, L->ple_value_t, e->d_ple_emb, e->d_ple_val, Q4_E,      Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->ple_key,   L->ple_key_t,   e->d_ple_emb, e->d_ple_key, Q4_HC_DIM, Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->ple_value, L->ple_value_t, e->d_ple_emb, e->d_ple_val, Q4_E,      Q4_E, B, 1.0f, st);
             k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_ple_key, L->ple_norm_key,   e->d_ple_key_n, Q4_E, Q4_HC, e->eps);
             k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc,  L->ple_norm_query, e->d_ple_qry_n, Q4_E, Q4_HC, e->eps);
             k_ple_gate_value_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_ple_key_n, e->d_ple_qry_n, e->d_ple_val, e->d_ple_gated, Q4_E);
@@ -3029,9 +3211,9 @@ static void run_forward_b_ex(
 
         /* HC Attn Mix */
         k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc, L->hc_attn_norm, e->d_xn, Q4_E, Q4_HC, e->eps);
-        launch_gemm_b(L->hc_attn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
+        launch_gemm_prefill_tc(e, is_chunk, L->hc_attn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
         k_silu_compact_b<<<B, 256, 0, st>>>(e->d_lo_inj, e->d_cur_rot, Q4_HC_LR, Q4_HC_LR + Q4_HC);
-        launch_gemm_b(L->hc_attn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
+        launch_gemm_prefill_tc(e, is_chunk, L->hc_attn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
         k_hc_pre_mix_b<<<dim3(Q4_E / 256, B), 256, 0, st>>>(e->d_xn, e->d_hc_gate, e->d_cur, Q4_E, Q4_HC);
 #ifndef AWZEAL_NO_DFLASH2
         if (e->dflash2) q4_df2_capture_layer_hook(e, il, B, st);
@@ -3039,9 +3221,9 @@ static void run_forward_b_ex(
 
         /* Token Mixer */
         if (L->is_recr) {
-            launch_gemm_b(L->attn_qkv_gate, L->attn_qkv_gate_t, e->d_cur, e->d_qkvz, 12288, Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->attn_qkv_gate, L->attn_qkv_gate_t, e->d_cur, e->d_qkvz, 12288, Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_SSM_QKV_GATE, e->d_cur, e->d_qkvz, 12288, Q4_E, B, NULL, st);
-            launch_gemm_b(L->ssm_beta_alpha, GGML_BF16, e->d_cur, e->d_ba, 64, Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->ssm_beta_alpha, GGML_BF16, e->d_cur, e->d_ba, 64, Q4_E, B, 1.0f, st);
             size_t conv_loff = (size_t)L->slot * 3 * Q4_GDN_CH;
             size_t ssm_loff  = (size_t)L->slot * Q4_GDN_HV * Q4_GDN_S * Q4_GDN_S;
             if (is_chunk) {
@@ -3059,14 +3241,14 @@ static void run_forward_b_ex(
                     e->d_gdn_ssm, gdn_ssm_slot_stride, ssm_loff, e->d_slots, e->d_wconv, e->d_ba, L->ssm_dt, L->ssm_a, e->d_o);
             }
             k_gdn_rmsnorm_gate_b<<<dim3(Q4_GDN_HV, B), Q4_GDN_S, 0, st>>>(e->d_o, L->ssm_norm, e->d_qkvz, e->eps);
-            launch_gemm_b(L->ssm_out, L->ssm_out_t, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->ssm_out, L->ssm_out_t, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_SSM_OUT, e->d_o, e->d_blk_out, Q4_E, Q4_GDN_VD, B, NULL, st);
         } else {
-            launch_gemm_b(L->attn_q, L->attn_q_t, e->d_cur, e->d_q_full, 8192, Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->attn_q, L->attn_q_t, e->d_cur, e->d_q_full, 8192, Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_Q, e->d_cur, e->d_q_full, 8192, Q4_E, B, NULL, st);
-            launch_gemm_b(L->attn_k, L->attn_k_t, e->d_cur, e->d_k_cur,  512,  Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->attn_k, L->attn_k_t, e->d_cur, e->d_k_cur,  512,  Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_K, e->d_cur, e->d_k_cur,  512,  Q4_E, B, NULL, st);
-            launch_gemm_b(L->attn_v, L->attn_v_t, e->d_cur, e->d_v_cur,  512,  Q4_E, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->attn_v, L->attn_v_t, e->d_cur, e->d_v_cur,  512,  Q4_E, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_V, e->d_cur, e->d_v_cur,  512,  Q4_E, B, NULL, st);
 
             k_qsa_qk_norm_rope_kv_paged_b<<<dim3(Q4_QSA_HQ + Q4_QSA_HKV, B), Q4_QSA_HD, 0, st>>>(
@@ -3077,13 +3259,13 @@ static void run_forward_b_ex(
 
             /* Native QSA Sparse Indexer (always maintains pooled keys; scores & selects Top-512 when pos >= 2052!) */
             if (L->idx_k_proj && L->idx_q_proj) {
-                launch_gemm_b(L->idx_k_proj, GGML_BF16, e->d_cur, e->d_idx_k, Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
+                launch_gemm_prefill_tc(e, is_chunk, L->idx_k_proj, GGML_BF16, e->d_cur, e->d_idx_k, Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
                 k_qsa_indexer_kpool<<<is_chunk ? 1 : B, Q4_QSA_IDX_D, 0, st>>>(
                     e->d_idx_k, e->d_qsa_k_raw_acc, L->idx_k_norm, e->d_pool_k,
                     e->d_page_table, e->max_lpages, L->slot, e->d_slots, e->d_positions,
                     d_pos_thw, e->d_qsa_pool_thw0, e->d_slot_rope_delta,
                     B, is_chunk, e->eps, e->rope_base);
-                launch_gemm_b(L->idx_q_proj, GGML_BF16, e->d_cur, e->d_idx_q, Q4_QSA_IDX_H * Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
+                launch_gemm_prefill_tc(e, is_chunk, L->idx_q_proj, GGML_BF16, e->d_cur, e->d_idx_q, Q4_QSA_IDX_H * Q4_QSA_IDX_D, Q4_E, B, 1.0f, st);
                 k_qsa_indexer_q_norm_rope_b<<<dim3(Q4_QSA_IDX_H, B), Q4_QSA_IDX_D, 0, st>>>(
                     e->d_idx_q, L->idx_q_norm, e->d_slots, e->d_positions,
                     d_pos_thw, e->d_slot_rope_delta, e->eps, e->rope_base);
@@ -3115,7 +3297,7 @@ static void run_forward_b_ex(
             cudaMemcpyAsync(e->d_kv_tap + (size_t)L->slot * 4096, e->d_o + (size_t)(B - 1) * 4096,
                             4096 * sizeof(float), cudaMemcpyDeviceToDevice, st);
 #endif
-            launch_gemm_b(L->attn_output, L->attn_output_t, e->d_o, e->d_blk_out, Q4_E, 4096, B, 1.0f, st);
+            launch_gemm_prefill_tc(e, is_chunk, L->attn_output, L->attn_output_t, e->d_o, e->d_blk_out, Q4_E, 4096, B, 1.0f, st);
             q4_lora_apply_hook(e, il, Q4_LORA_ATTN_OUTPUT, e->d_o, e->d_blk_out, Q4_E, 4096, B, NULL, st);
         }
 
@@ -3125,13 +3307,13 @@ static void run_forward_b_ex(
 
         /* HC FFN Mix */
         k_grouped_rmsnorm_b<<<dim3(Q4_HC, B), 256, 0, st>>>(e->d_res_hc, L->hc_ffn_norm, e->d_xn, Q4_E, Q4_HC, e->eps);
-        launch_gemm_b(L->hc_ffn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
+        launch_gemm_prefill_tc(e, is_chunk, L->hc_ffn_down_inject, GGML_BF16, e->d_xn, e->d_lo_inj, Q4_HC_LR + Q4_HC, Q4_HC_DIM, B, inv_hc, st);
         k_silu_compact_b<<<B, 256, 0, st>>>(e->d_lo_inj, e->d_cur_rot, Q4_HC_LR, Q4_HC_LR + Q4_HC);
-        launch_gemm_b(L->hc_ffn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
+        launch_gemm_prefill_tc(e, is_chunk, L->hc_ffn_up, GGML_BF16, e->d_cur_rot, e->d_hc_gate, Q4_HC_DIM, Q4_HC_LR, B, 1.0f, st);
         k_hc_pre_mix_b<<<dim3(Q4_E / 256, B), 256, 0, st>>>(e->d_xn, e->d_hc_gate, e->d_cur, Q4_E, Q4_HC);
 
         /* MoE Router + Parallel Top-K (with optional EMNLP 2026 Eq. 4 rescale) + Shared Expert Gate */
-        launch_gemm_b(L->ffn_gate_inp, GGML_F32, e->d_cur, e->d_router, e->n_exp, Q4_E, B, 1.0f, st);
+        launch_gemm_prefill_tc(e, is_chunk, L->ffn_gate_inp, GGML_F32, e->d_cur, e->d_router, e->n_exp, Q4_E, B, 1.0f, st);
         k_moe_router_select_and_shgate_b<<<B, 256, 0, st>>>(
             e->d_router, L->ffn_gate_inp_shexp, e->d_cur, e->d_topk_ids, e->d_topk_w, e->d_sh_gate,
             e->n_exp, e->moe_top_k, e->moe_eq4_rescale);
@@ -3349,6 +3531,9 @@ static void q4_destroy_v2_impl(Q4Engine *e) {
     Q4_CUFREE(e->d_temps);       Q4_CUFREE(e->d_top_ps);      Q4_CUFREE(e->d_seeds);
     Q4_CUFREE(e->d_ext_emb);     Q4_CUFREE(e->d_use_ext);     Q4_CUFREE(e->d_pos_thw);
     Q4_CUFREE(e->d_slot_rope_delta); Q4_CUFREE(e->d_qsa_pool_thw0);
+
+    Q4_CUFREE(e->d_tc_x_bf16);   Q4_CUFREE(e->d_tc_w_bf16);
+    if (e->cublas) { cublasDestroy(e->cublas); e->cublas = nullptr; }
 
     Q4_CUFREE(e->d_pool_k);
     Q4_CUFREE(e->d_kv_k16);      Q4_CUFREE(e->d_kv_v16);
@@ -3598,6 +3783,26 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
 #undef Q4_ALLOC
 #undef Q4_HALLOC
     if (!alloc_ok) { cudaGetLastError(); q4_destroy_v2_impl(e); return nullptr; }
+    {
+        const char *tcv = getenv("AWZEAL_PREFILL_TC");
+        int want_tc = (tcv && tcv[0] == '0') ? 0 : 1;
+        if (want_tc) {
+            if (cublasCreate(&e->cublas) == CUBLAS_STATUS_SUCCESS &&
+                cublasSetStream(e->cublas, e->stream) == CUBLAS_STATUS_SUCCESS &&
+                cudaMalloc((void **)&e->d_tc_x_bf16, (size_t)Q4_MAX_B * Q4_HC_DIM * sizeof(uint16_t)) == cudaSuccess &&
+                cudaMalloc((void **)&e->d_tc_w_bf16, (size_t)Q4_TC_W_SLAB_ELEMS * sizeof(uint16_t)) == cudaSuccess) {
+                e->use_tc_prefill = 1;
+                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: cuBLAS BF16/TF32 TensorCore (17 MiB scratch, B>=16)\n");
+            } else {
+                cudaGetLastError();
+                if (e->d_tc_x_bf16) { cudaFree(e->d_tc_x_bf16); e->d_tc_x_bf16 = nullptr; }
+                if (e->d_tc_w_bf16) { cudaFree(e->d_tc_w_bf16); e->d_tc_w_bf16 = nullptr; }
+                if (e->cublas)      { cublasDestroy(e->cublas); e->cublas = nullptr; }
+                e->use_tc_prefill = 0;
+                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: scalar warp fallback\n");
+            }
+        }
+    }
 #ifdef AWZEAL_PREFIX_KV_BUILD
     pkv_init(e);
 #endif
