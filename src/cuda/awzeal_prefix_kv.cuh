@@ -31,10 +31,12 @@
  *   never corrupt the other, and anchor eviction preserves 64-token prefill boundary snapshots.
  *
  * Page refcounting: pages have an implicit first holder; `extra_ref[p]` counts additional holders
- *   (forked slots / cache entries). ensure_slot_pages() is unchanged; q4_slot_reset() returns pages through
- *   pkv_release_page(), which only frees a page when its last holder drops it.
- *   Every KV writer (prefill chunk, B-row decode, spec-verify rows) additionally calls pkv_cow_range() on its
- *   write range, so a page with another holder is copied before it can be written (defence in depth for
+ *   (forked slots / cache entries). When the physical KV page pool is exhausted, `ensure_slot_pages()`,
+ *   `pkv_cow_range()`, and `pkv_map_prefix()` evict the oldest (LRU) saved prefix entries via
+ *   `pkv_evict_oldest()` / `pkv_reclaim_free_pages()` and retry allocation before failing with `-3` (`rc=-103`).
+ *   `q4_slot_reset()` returns pages through `pkv_release_page()`, which only frees a page when its last holder
+ *   drops it. Every KV writer (prefill chunk, B-row decode, spec-verify rows) additionally calls `pkv_cow_range()`
+ *   on its write range, so a page with another holder is copied before it can be written (defence in depth for
  *   speculative rollback / any rewind below the fork boundary; counter: q4_pkv_cow_write_pages()).
  *
  * Kill switch: AWZEAL_PREFIX_KV=0 -> e->pkv stays NULL, every q4_pkv_* entry point returns -1 and
@@ -159,6 +161,47 @@ static inline void pkv_addref(Q4Engine *e, int32_t phys) {
     if (phys >= 0 && phys < e->max_pages) s->extra_ref[phys]++;
 }
 
+static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
+    if (!en->used) return;
+    for (int i = 0; i < en->n_pages; i++) pkv_release_page(e, en->pages[i]);
+    free(en->toks); free(en->pages);
+    uint8_t *keep = en->d_state;      /* arena buffer stays allocated for reuse (stream-ordered reuse is safe) */
+    memset(en, 0, sizeof(*en));
+    en->d_state = keep;
+}
+
+/* Evict the single oldest (lowest LRU) saved prefix entry, optionally skipping `skip_entry`.
+ * Returns 1 if an entry was evicted, 0 if no evictable entry exists. */
+static int pkv_evict_oldest(Q4Engine *e, int skip_entry) {
+    PKVState *s = pkv_of(e);
+    if (!s || !s->ent) return 0;
+    int victim = -1;
+    uint64_t best_lru = ~0ull;
+    for (int i = 0; i < s->max_entries; i++) {
+        if (i == skip_entry || !s->ent[i].used) continue;
+        if (s->ent[i].lru < best_lru) {
+            best_lru = s->ent[i].lru;
+            victim = i;
+        }
+    }
+    if (victim < 0) return 0;
+    pkv_entry_free(e, &s->ent[victim]);
+    s->n_evicts++;
+    return 1;
+}
+
+/* Reclaim physical KV pages by evicting oldest saved prefixes until e->free_top >= need_free
+ * or no saved prefix entries remain. Returns 1 if e->free_top >= need_free, 0 otherwise. */
+static int pkv_reclaim_free_pages(Q4Engine *e, int need_free, int skip_entry) {
+    if (!e || need_free <= 0) return 1;
+    if (e->free_top >= need_free) return 1;
+    if (!pkv_of(e)) return 0;
+    while (e->free_top < need_free) {
+        if (!pkv_evict_oldest(e, skip_entry)) break;
+    }
+    return (e->free_top >= need_free) ? 1 : 0;
+}
+
 /* Device-to-device copy of ONE physical KV page (all QSA layers, K+V(+scales), pooled indexer keys). */
 static void pkv_copy_page(Q4Engine *e, int32_t dst, int32_t src) {
     cudaStream_t st = e->stream;
@@ -199,14 +242,18 @@ static void pkv_state_xfer(Q4Engine *e, int dir, int src_slot, int dst_slot, uin
 
 /* Map shared prefix pages into dst slot's page table. dst must be empty (reset).
  * Full pages [0, P/64) are shared (refcount++); a partial boundary page (P % 64) is copied-on-write.
+ * When no free page is available for the partial page, evicts oldest other saved prefixes before failing.
  * Returns number of shared pages, or <0 on error. */
-static int pkv_map_prefix(Q4Engine *e, const int32_t *src_pages, int P, int dst_slot) {
+static int pkv_map_prefix(Q4Engine *e, const int32_t *src_pages, int P, int dst_slot, int skip_entry = -1) {
     PKVState *s = pkv_of(e);
     int n_full = P / Q4_PAGE_SIZE;
     int partial = (P % Q4_PAGE_SIZE) ? 1 : 0;
     int need = n_full + partial;
     if (need > e->max_lpages) return -2;
-    if (partial && e->free_top < 1) return -3;
+    if (partial && e->free_top < 1) {
+        pkv_reclaim_free_pages(e, 1, skip_entry);
+        if (e->free_top < 1) return -3;
+    }
     int32_t *hrow = e->h_page_table + (size_t)dst_slot * e->max_lpages;
     for (int lp = 0; lp < n_full; lp++) {
         hrow[lp] = src_pages[lp];
@@ -251,6 +298,10 @@ static int pkv_cow_range(Q4Engine *e, int slot, int lo_pos, int hi_pos) {
     for (int lp = lp0; lp <= lp1; lp++) {
         const int32_t ph = hrow[lp];
         if (ph < 0 || ph >= e->max_pages || s->extra_ref[ph] <= 0) continue;   /* private page: write in place */
+        while (e->free_top < 1 && s->extra_ref[ph] > 0) {
+            if (!pkv_evict_oldest(e, -1)) break;
+        }
+        if (s->extra_ref[ph] <= 0) continue;   /* evicting oldest saved prefix(es) made ph private */
         if (e->free_top < 1) return -3;
         if (n == 0) cudaStreamSynchronize(e->stream);   /* rare path: drain queued page-table H2D before editing */
         const int32_t np = e->free_pages[--e->free_top];
@@ -314,15 +365,6 @@ static inline uint64_t pkv_hash_tokens(uint64_t lora_key, const int32_t *toks, i
     const int rem = P % PKV_BLOCK;
     if (rem > 0) h = pkv_hash_tail(h, toks + (size_t)n_full * PKV_BLOCK, rem);
     return h;
-}
-
-static void pkv_entry_free(Q4Engine *e, PKVEntry *en) {
-    if (!en->used) return;
-    for (int i = 0; i < en->n_pages; i++) pkv_release_page(e, en->pages[i]);
-    free(en->toks); free(en->pages);
-    uint8_t *keep = en->d_state;      /* arena buffer stays allocated for reuse (stream-ordered reuse is safe) */
-    memset(en, 0, sizeof(*en));
-    en->d_state = keep;
 }
 
 /* Pick free or LRU victim entry. When inserting a decode-time anchor (is_anchor != 0),
@@ -587,7 +629,7 @@ int q4_pkv_restore(void *handle, int entry, int dst_slot) {
             }
         }
     }
-    int rc = pkv_map_prefix(e, en->pages, en->P, dst_slot);
+    int rc = pkv_map_prefix(e, en->pages, en->P, dst_slot, entry);
     if (rc < 0) return rc;
     pkv_state_xfer(e, 2, -1, dst_slot, en->d_state);
     q4_df2_pkv_restore_hook(e, entry, dst_slot);

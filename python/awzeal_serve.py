@@ -2223,17 +2223,17 @@ def _parse_mistral_tool_calls_detailed(
                 if stop_tok in args_s:
                     args_s = args_s.split(stop_tok, 1)[0].strip()
             if not args_s:
-                args_obj: Any = {}
-            else:
-                try:
-                    val, _ = decoder.raw_decode(args_s)
-                    if not isinstance(val, dict):
-                        dropped += 1
-                        continue
-                    args_obj = val
-                except Exception:
+                dropped += 1
+                continue
+            try:
+                val, _ = decoder.raw_decode(args_s)
+                if not isinstance(val, dict):
                     dropped += 1
                     continue
+                args_obj: Any = val
+            except Exception:
+                dropped += 1
+                continue
             item = _format_tool_call_item(fn_name, args_obj)
             if call_id:
                 item["id"] = call_id
@@ -2348,22 +2348,23 @@ def _parse_tool_calls_detailed(
             for stop_tok in ("</s>", "[/TOOL_CALLS]"):
                 if stop_tok in seg:
                     seg = seg.split(stop_tok, 1)[0].strip()
-            args_obj: Any = {}
-            span_end = rest_start
-            if seg:
-                try:
-                    val, consumed = decoder.raw_decode(seg)
-                    if not isinstance(val, dict):
-                        dropped += 1
-                        remove_spans.append((bm.start(), next_start))
-                        continue
-                    args_obj = val
-                    ws_off = text.find(seg[0], rest_start, next_start)
-                    span_end = (ws_off + consumed) if ws_off != -1 else next_start
-                except Exception:
+            if not seg:
+                dropped += 1
+                remove_spans.append((bm.start(), next_start))
+                continue
+            try:
+                val, consumed = decoder.raw_decode(seg)
+                if not isinstance(val, dict):
                     dropped += 1
                     remove_spans.append((bm.start(), next_start))
                     continue
+                args_obj: Any = val
+                ws_off = text.find(seg[0], rest_start, next_start)
+                span_end = (ws_off + consumed) if ws_off != -1 else next_start
+            except Exception:
+                dropped += 1
+                remove_spans.append((bm.start(), next_start))
+                continue
             calls.append(_format_tool_call_item(fn_name, args_obj))
             remove_spans.append((bm.start(), span_end))
 
@@ -2395,14 +2396,23 @@ def _parse_tool_calls(
 class _StreamToolParser:
     """Incremental SSE parser separating reasoning_content, content, and tool_calls.
 
-    Never leaks partial <tool_call>, <function=, [TOOL_CALLS], or </think> tags into delta.content,
-    and emits each parsed OpenAI tool_call immediately when its delimiter completes.
+    Never leaks partial <tool_call>, <function=, [TOOL_CALLS], bare name[ARGS], or </think> tags
+    into delta.content, and emits each parsed OpenAI tool_call immediately when its delimiter completes.
     """
 
     _OPEN_GUARD = 12  # max(len("<tool_call>"), len("<function="), len("[TOOL_CALLS]"))
+    _BARE_ARGS_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.\-]*)\[ARGS\]")
+    _TRAILING_BARE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*(?:\[(?:A(?:R(?:G(?:S)?)?)?)?)?$")
 
     def __init__(self, tools: list[dict[str, Any]] | None = None, started_in_think: bool = False) -> None:
         self.tools = tools
+        self._offered_names: set[str] = set(_build_tool_param_schemas(tools).keys()) if tools else set()
+        self._open_prefixes: tuple[str, ...] = (
+            "<tool_call>",
+            "<function=",
+            "[TOOL_CALLS]",
+            *(f"{name}[ARGS]" for name in sorted(self._offered_names)),
+        )
         self.in_think = bool(started_in_think)
         self.in_tool_call = False
         self._tc_end_tag = "</tool_call>"
@@ -2410,6 +2420,28 @@ class _StreamToolParser:
         self.emitted_content = False
         self.emitted_tool_calls = 0
         self.dropped_tool_calls = 0
+
+    def _find_bare_args(self, text: str, start_at: int = 0) -> re.Match[str] | None:
+        for bm in self._BARE_ARGS_RE.finditer(text, start_at):
+            if not self._offered_names or bm.group(1) in self._offered_names:
+                return bm
+        return None
+
+    def _trailing_hold_len(self, text: str) -> int:
+        hold = 0
+        for tag in self._open_prefixes:
+            lim = min(len(text), len(tag) - 1)
+            for k in range(lim, hold, -1):
+                if text.endswith(tag[:k]):
+                    hold = k
+                    break
+        if not self._offered_names:
+            m_tail = self._TRAILING_BARE_IDENT_RE.search(text)
+            if m_tail:
+                tail_len = min(len(m_tail.group(0)), 64)
+                if tail_len > hold:
+                    hold = tail_len
+        return hold
 
     def feed(self, chunk: str) -> list[tuple[str, Any]]:
         if not chunk:
@@ -2439,12 +2471,15 @@ class _StreamToolParser:
                 self._buf = ""
             return events
 
+        decoder = json.JSONDecoder(strict=False)
         while self._buf:
             if not self.in_tool_call:
                 idx_tc = self._buf.find("<tool_call>")
                 idx_fn = self._buf.find("<function=")
                 idx_mc = self._buf.find("[TOOL_CALLS]")
-                starts = [i for i in (idx_tc, idx_fn, idx_mc) if i >= 0]
+                m_bare = self._find_bare_args(self._buf)
+                idx_bare = m_bare.start() if m_bare is not None else -1
+                starts = [i for i in (idx_tc, idx_fn, idx_mc, idx_bare) if i >= 0]
                 if starts:
                     pos = min(starts)
                     prefix = self._buf[:pos]
@@ -2453,27 +2488,110 @@ class _StreamToolParser:
                         self.emitted_content = True
                     self._buf = self._buf[pos:]
                     self.in_tool_call = True
-                    if self._buf.startswith("<tool_call>"):
+                    if pos == idx_tc:
                         self._tc_end_tag = "</tool_call>"
-                    elif self._buf.startswith("<function="):
+                    elif pos == idx_fn:
                         self._tc_end_tag = "</function>"
-                    else:
+                    elif pos == idx_mc:
                         self._tc_end_tag = "[TOOL_CALLS]"
+                    else:
+                        self._tc_end_tag = "[BARE_ARGS]"
                     continue
-                # Hold back tail so a partial tag split across chunks cannot leak
-                if len(self._buf) > self._OPEN_GUARD:
-                    safe = self._buf[:-self._OPEN_GUARD]
+                # Hold back tail so a partial tag or bare `name[ARGS]` split across chunks cannot leak
+                hold = self._trailing_hold_len(self._buf)
+                safe_n = len(self._buf) - hold
+                if safe_n > 0:
+                    safe = self._buf[:safe_n]
                     if self.emitted_content or safe.strip():
                         events.append(("content", safe))
                         self.emitted_content = True
-                        self._buf = self._buf[-self._OPEN_GUARD:]
-                    elif len(self._buf) > 32:
+                        self._buf = self._buf[safe_n:]
+                    elif len(self._buf) > max(32, hold):
                         # Long leading whitespace with no tag
                         events.append(("content", safe))
                         self.emitted_content = True
-                        self._buf = self._buf[-self._OPEN_GUARD:]
+                        self._buf = self._buf[safe_n:]
                 break
             else:
+                if self._tc_end_tag == "[BARE_ARGS]":
+                    bm = self._find_bare_args(self._buf)
+                    if bm is None or bm.start() != 0:
+                        self.in_tool_call = False
+                        continue
+                    fn_name = bm.group(1).strip()
+                    rest_start = bm.end()
+                    ws_len = len(self._buf[rest_start:]) - len(self._buf[rest_start:].lstrip())
+                    arg_pos = rest_start + ws_len
+                    after = self._buf[arg_pos:]
+                    if not after:
+                        break
+                    for stop_tok in ("</s>", "[/TOOL_CALLS]"):
+                        if after.startswith(stop_tok):
+                            # Empty arguments followed by stop token -> unreadable/truncated call
+                            self.dropped_tool_calls += 1
+                            self._buf = self._buf[arg_pos + len(stop_tok):]
+                            self.in_tool_call = False
+                            break
+                    else:
+                        if after.startswith("{"):
+                            try:
+                                val, consumed = decoder.raw_decode(after)
+                            except json.JSONDecodeError:
+                                # Check if a later delimiter/call already started; otherwise wait for more chunks
+                                next_delims = [
+                                    d for d in (
+                                        self._buf.find("[TOOL_CALLS]", arg_pos),
+                                        self._buf.find("<tool_call>", arg_pos),
+                                        self._buf.find("</s>", arg_pos),
+                                        self._buf.find("[/TOOL_CALLS]", arg_pos),
+                                    ) if d >= 0
+                                ]
+                                next_bm = self._find_bare_args(self._buf, arg_pos)
+                                if next_bm is not None:
+                                    next_delims.append(next_bm.start())
+                                if not next_delims:
+                                    break
+                                cut = min(next_delims)
+                                block = self._buf[:cut]
+                                self._buf = self._buf[cut:]
+                                self.in_tool_call = False
+                                cleaned, calls, dropped = _parse_tool_calls_detailed(block, tools=self.tools)
+                                self.dropped_tool_calls += dropped
+                                if cleaned:
+                                    events.append(("content", cleaned))
+                                    self.emitted_content = True
+                                for tc in calls:
+                                    events.append(("tool_call", tc))
+                                    self.emitted_tool_calls += 1
+                                continue
+                            if isinstance(val, dict):
+                                events.append(("tool_call", _format_tool_call_item(fn_name, val)))
+                                self.emitted_tool_calls += 1
+                            else:
+                                self.dropped_tool_calls += 1
+                            self._buf = self._buf[arg_pos + consumed:]
+                            self.in_tool_call = False
+                            continue
+                        # Non-JSON token right after `[ARGS]`: wait for next delimiter or finalize() to drop
+                        next_delims = [
+                            d for d in (
+                                self._buf.find("[TOOL_CALLS]", arg_pos),
+                                self._buf.find("<tool_call>", arg_pos),
+                                self._buf.find("</s>", arg_pos),
+                                self._buf.find("[/TOOL_CALLS]", arg_pos),
+                            ) if d >= 0
+                        ]
+                        next_bm = self._find_bare_args(self._buf, arg_pos)
+                        if next_bm is not None:
+                            next_delims.append(next_bm.start())
+                        if not next_delims:
+                            break
+                        cut = min(next_delims)
+                        self._buf = self._buf[cut:]
+                        self.dropped_tool_calls += 1
+                        self.in_tool_call = False
+                        continue
+                    continue
                 if self._tc_end_tag == "[TOOL_CALLS]":
                     next_mc = self._buf.find("[TOOL_CALLS]", len("[TOOL_CALLS]"))
                     if next_mc < 0:

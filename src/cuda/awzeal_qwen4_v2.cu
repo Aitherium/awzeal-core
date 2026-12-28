@@ -2963,6 +2963,10 @@ static size_t q4_kv_page_bytes_impl(const Q4Engine *e) {
     return kv + (size_t)Q4_N_QSA * Q4_POOL_PER_PAGE * Q4_QSA_IDX_D * sizeof(__half);
 }
 
+#ifdef AWZEAL_PREFIX_KV_BUILD
+static int pkv_reclaim_free_pages(Q4Engine *e, int need_free, int skip_entry);
+#endif
+
 static int ensure_slot_pages(Q4Engine *e, int slot, int max_pos) {
     if (slot < 0 || slot >= e->n_slots) return -1;
     int need_lp = (max_pos >> 6) + 1;
@@ -2970,7 +2974,12 @@ static int ensure_slot_pages(Q4Engine *e, int slot, int max_pos) {
     int have = e->slot_pages[slot];
     if (need_lp <= have) return 0;
     int add = need_lp - have;
-    if (e->free_top < add) return -3; /* out of physical KV pages */
+    if (e->free_top < add) {
+#ifdef AWZEAL_PREFIX_KV_BUILD
+        pkv_reclaim_free_pages(e, add, -1);
+#endif
+        if (e->free_top < add) return -3; /* out of physical KV pages */
+    }
     int32_t *hrow = e->h_page_table + (size_t)slot * e->max_lpages;
     for (int lp = have; lp < need_lp; lp++) {
         hrow[lp] = e->free_pages[--e->free_top];
@@ -3135,9 +3144,10 @@ static void launch_gemm_prefill_tc(
         return;
     }
     if (wtype == GGML_BF16) {
-        /* Skinny / unaligned BF16 matrices (e.g., HC 260x8192 or 8192x256) are faster on the
-         * vectorized uint4 grid.y-tiled kernel than cuBLAS TensorCore padding/dispatch. */
-        if (M >= 512 && K >= 512 && (M & 7) == 0 && (K & 7) == 0) {
+        /* Skinny / small BF16 matrices (HC 260x8192, 8192x256, and QSA indexer.q_proj 512x2048)
+         * stay on the exact-FP32-activation uint4 grid.y-tiled kernel to avoid 7-bit BF16
+         * activation quantization drift on sparse-attention indexer scoring. */
+        if (M > 512 && K >= 512 && (M & 7) == 0 && (K & 7) == 0) {
             const size_t x_elems = (size_t)B * (size_t)K;
             k_f32_to_bf16_tc<<<(unsigned)((x_elems + 255u) >> 8), 256, 0, st>>>(X, e->d_tc_x_bf16, x_elems);
             if (cublasGemmEx(
@@ -3798,22 +3808,28 @@ void *q4_create_v2(int max_ctx, int n_slots, int max_pages, int kv_quant, float 
     if (!alloc_ok) { cudaGetLastError(); q4_destroy_v2_impl(e); return nullptr; }
     {
         const char *tcv = getenv("AWZEAL_PREFILL_TC");
-        int want_tc = (tcv && tcv[0] == '0') ? 0 : 1;
+        const char *detv = getenv("AWZEAL_DETERMINISTIC");
+        int force_det = (detv && detv[0] != '\0' && detv[0] != '0') ? 1 : 0;
+        int want_tc = (force_det || (tcv && tcv[0] == '0')) ? 0 : 1;
         if (want_tc) {
             if (cublasCreate(&e->cublas) == CUBLAS_STATUS_SUCCESS &&
                 cublasSetStream(e->cublas, e->stream) == CUBLAS_STATUS_SUCCESS &&
                 cudaMalloc((void **)&e->d_tc_x_bf16, (size_t)Q4_MAX_B * Q4_HC_DIM * sizeof(uint16_t)) == cudaSuccess &&
                 cudaMalloc((void **)&e->d_tc_w_bf16, (size_t)Q4_TC_W_SLAB_ELEMS * sizeof(uint16_t)) == cudaSuccess) {
                 e->use_tc_prefill = 1;
-                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: cuBLAS BF16/TF32 TensorCore (17 MiB scratch, B>=16)\n");
+                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: cuBLAS FP16/BF16 TensorCore (17 MiB scratch, B>=16; set AWZEAL_DETERMINISTIC=1 or AWZEAL_PREFILL_TC=0 for exact FP32 prefill)\n");
             } else {
                 cudaGetLastError();
                 if (e->d_tc_x_bf16) { cudaFree(e->d_tc_x_bf16); e->d_tc_x_bf16 = nullptr; }
                 if (e->d_tc_w_bf16) { cudaFree(e->d_tc_w_bf16); e->d_tc_w_bf16 = nullptr; }
                 if (e->cublas)      { cublasDestroy(e->cublas); e->cublas = nullptr; }
                 e->use_tc_prefill = 0;
-                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: scalar warp fallback\n");
+                fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: scalar FP32 warp fallback\n");
             }
+        } else {
+            e->use_tc_prefill = 0;
+            fprintf(stderr, "[awzeal-qwen4-v2] Prefill GEMM: exact FP32 scalar warp (%s)\n",
+                    force_det ? "AWZEAL_DETERMINISTIC=1" : "AWZEAL_PREFILL_TC=0");
         }
     }
 #ifdef AWZEAL_PREFIX_KV_BUILD
