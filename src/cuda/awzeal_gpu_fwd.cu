@@ -8,9 +8,8 @@
  *   - Works on discrete GPUs (RTX 5090 sm_120, RTX 4070 sm_89) AND integrated unified
  *     GPUs (DGX Spark GB10 sm_121 zero-copy managed RAM).
  */
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <cublas_v2.h>
+#include "awzeal_hip_compat.h"
+#include "awzeal_blas_compat.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

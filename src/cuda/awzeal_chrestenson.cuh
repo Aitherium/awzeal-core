@@ -33,7 +33,7 @@
  */
 #pragma once
 
-#include <cuda_runtime.h>
+#include "awzeal_hip_compat.h"
 #include <stdint.h>
 #include <math.h>
 

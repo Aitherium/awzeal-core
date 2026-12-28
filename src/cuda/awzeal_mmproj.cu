@@ -13,9 +13,8 @@
  * Weight residency: ~919 MiB VRAM (FP16 default) or ~595 MiB (AWZEAL_MMPROJ_Q8_RESIDENT=1).
  */
 
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <cublas_v2.h>
+#include "awzeal_hip_compat.h"
+#include "awzeal_blas_compat.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -42,20 +42,56 @@ def get_json(url: str, timeout: float = 30.0, retries: int = 5) -> dict:
     return {}
 
 
-def gpu_snapshot() -> list[dict] | None:
-    """Local nvidia-smi view of whole-GPU load (other processes share the GPU)."""
-    if not shutil.which("nvidia-smi"):
-        return None
+def _read_int(path: str) -> int | None:
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
-                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+        with open(path, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
     except Exception:
         return None
+
+
+def gpu_snapshot() -> list[dict] | None:
+    """Local GPU load snapshot: nvidia-smi on NVIDIA, or AMDGPU DRM sysfs on AMD ROCm/Vulkan."""
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+                                   "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+            out = proc.stdout if proc.returncode == 0 else ""
+        except Exception:
+            out = ""
+        rows = []
+        for ln in out.strip().splitlines():
+            parts = [x.strip() for x in ln.split(",")]
+            if len(parts) == 4 and parts[1].isdigit():
+                n, u, mu, mt = parts
+                rows.append({"name": n, "util_pct": int(u), "mem_used_mib": int(mu), "mem_total_mib": int(mt)})
+        if rows:
+            return rows
+    import glob
     rows = []
-    for ln in out.strip().splitlines():
-        n, u, mu, mt = [x.strip() for x in ln.split(",")]
-        rows.append({"name": n, "util_pct": int(u), "mem_used_mib": int(mu), "mem_total_mib": int(mt)})
-    return rows
+    for dev_dir in sorted(glob.glob("/sys/class/drm/card*/device")):
+        try:
+            vendor = open(f"{dev_dir}/vendor", "r", encoding="utf-8").read().strip().lower()
+        except Exception:
+            continue
+        if vendor != "0x1002":
+            continue
+        vram_u = _read_int(f"{dev_dir}/mem_info_vram_used") or 0
+        vram_t = _read_int(f"{dev_dir}/mem_info_vram_total") or 0
+        gtt_u = _read_int(f"{dev_dir}/mem_info_gtt_used") or 0
+        gtt_t = _read_int(f"{dev_dir}/mem_info_gtt_total") or 0
+        busy = _read_int(f"{dev_dir}/gpu_busy_percent")
+        rows.append({
+            "name": f"amdgpu:{dev_dir.split('/')[4]}",
+            "util_pct": busy if busy is not None else -1,
+            "vram_used_mib": round(vram_u / (1024 * 1024)),
+            "vram_total_mib": round(vram_t / (1024 * 1024)),
+            "gtt_used_mib": round(gtt_u / (1024 * 1024)),
+            "gtt_total_mib": round(gtt_t / (1024 * 1024)),
+            "mem_used_mib": round((vram_u + gtt_u) / (1024 * 1024)),
+            "mem_total_mib": round((vram_t + gtt_t) / (1024 * 1024)),
+        })
+    return rows or None
 
 
 def active(h: dict) -> int:

@@ -26,9 +26,8 @@
  *          quantization, causes tq3's look-alike-distractor misses at 64K-128K, see kv3/RESULTS.md)
  */
 
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <cublas_v2.h>
+#include "awzeal_hip_compat.h"
+#include "awzeal_blas_compat.h"
 #ifdef _MSC_VER
 #include <intrin.h>
 #ifndef _OFF_T_DEFINED
@@ -4200,6 +4199,7 @@ static int q4_capture_routing_graph_bucket(Q4Engine *e, int slot_idx, int bi, in
 }
 
 int q4_capture_graph(void *handle) {
+    if (getenv("AWZEAL_NO_GRAPH") != nullptr) return -1;
     Q4Engine *e = (Q4Engine *)handle;
     if (!q4_layers_ready_for_graph(e)) return -1;
     e->graphs_enabled = 1;

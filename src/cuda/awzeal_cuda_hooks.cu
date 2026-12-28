@@ -9,8 +9,7 @@
  *   3. Resident persistent ring on integrated unified-memory GPUs (DGX Spark GB10, 3x faster).
  *   4. Warp-per-row coalesced K-tiling + __ldg() 32-bit loads for PTQ1_0, PQ2_0, Q1_0.
  */
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
+#include "awzeal_hip_compat.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +36,7 @@ __device__ __forceinline__ float d1_f16(uint32_t bits) {
 }
 
 __device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {
-#if __CUDA_ARCH__ >= 610
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(__HIP_DEVICE_COMPILE__)
     return __dp4a((int32_t)a, (int32_t)b, acc);
 #else
     int32_t s = acc;

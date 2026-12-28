@@ -9,7 +9,7 @@
  *   - Query-only llama_4_scaling: s(pos) = 1 + beta * log(1 + floor(pos / orig_max_pos))
  */
 
-#include <cuda_runtime.h>
+#include "awzeal_hip_compat.h"
 #include <math.h>
 #include <stdint.h>
 

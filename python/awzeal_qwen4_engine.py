@@ -797,7 +797,9 @@ def format_qwen4_messages(
     tools: Optional[List[dict]] = None,
     brief_thinking: bool = False,
     tool_choice: Any = None,
+    allow_vision: bool = False,
 ) -> str:
+    _ = allow_vision
     effective_tools: Optional[List[dict]] = list(tools) if tools else None
     tool_choice_note = ""
     if isinstance(tool_choice, str):
