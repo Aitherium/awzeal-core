@@ -87,7 +87,7 @@ Write-Host "[awzeal-win] Building libawzeal_qwen4_v2.dll (CUDA_ARCHS=$CudaArchs)
     -I"$RepoRoot\src" -I"$RepoRoot\src\cuda" `
     -DAWZEAL_PREFIX_KV_BUILD=1 -DAWZEAL_DET_TOPK=1 `
     -o "$OutPath\libawzeal_qwen4_v2.dll" `
-    "$RepoRoot\src\cuda\awzeal_qwen4_v2.cu" -lcublas
+    "$RepoRoot\src\cuda\awzeal_qwen4_v2_unified.cu" -lcublas
 if ($LASTEXITCODE -ne 0) { throw "nvcc failed building libawzeal_qwen4_v2.dll" }
 
 $cudaDefFile = Join-Path $RepoRoot "tools\libawzeal_cuda.def"
