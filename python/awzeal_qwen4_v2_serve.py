@@ -345,7 +345,16 @@ def _looks_like_tool_payload(raw_buf: str) -> bool:
             or "<invoke" in il
         )
     if low.startswith("<function=") or low.startswith("<invoke"):
-        return ">" in s
+        gt = s.find(">")
+        if gt == -1:
+            return False
+        after_gt = low[gt + 1:].lstrip()
+        return (
+            after_gt.startswith("<parameter=")
+            or "</function>" in after_gt
+            or "</invoke>" in after_gt
+            or after_gt.startswith("{")
+        )
     return False
 
 
@@ -429,6 +438,24 @@ class _Qwen4StreamFilter:
                         self._emit_content(out, full_block)
                     pending = rem
                     continue
+                if self._in_tool_closer in ("</function>", "</invoke>"):
+                    gt = self._tool_buf.find(">")
+                    if gt != -1:
+                        after_gt = self._tool_buf[gt + 1:].lstrip()
+                        if after_gt:
+                            al = after_gt.lower()
+                            valid_cont = (
+                                al.startswith("<parameter=")
+                                or al.startswith(self._in_tool_closer)
+                                or "<parameter=".startswith(al)
+                                or self._in_tool_closer.startswith(al)
+                            )
+                            if not valid_cont:
+                                literal = self._tool_buf
+                                self._tool_buf = ""
+                                self._in_tool_closer = None
+                                self._emit_content(out, literal)
+                                continue
                 break
 
             self._content_buf += pending

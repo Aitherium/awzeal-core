@@ -166,3 +166,112 @@ def test_health_returns_503_when_cuda_degraded_and_csrf_blocks_foreign_origin() 
         assert r3.status == 200
     finally:
         srv_ok.shutdown()
+
+
+def test_streamed_literal_function_tag_in_prose_never_cuts_off_answer() -> None:
+    prose = "To explain syntax, write <function=name> in a sentence and keep going cleanly."
+    sf = q4s._Qwen4StreamFilter(in_think=False, parse_tools=True)
+    deltas = []
+    for i in range(0, len(prose), 5):
+        deltas.extend(sf.feed(prose[i:i + 5]))
+    deltas.extend(sf.flush())
+    streamed = "".join(d.get("content", "") for d in deltas)
+    assert sf.dropped_tool_calls == 0
+    assert streamed == prose
+
+    # Real XML tool call still parses out cleanly
+    real_call = "Checking now. <function=add_todo><parameter=text>buy milk</parameter></function>"
+    sf2 = q4s._Qwen4StreamFilter(in_think=False, parse_tools=True)
+    deltas2 = []
+    for i in range(0, len(real_call), 6):
+        deltas2.extend(sf2.feed(real_call[i:i + 6]))
+    deltas2.extend(sf2.flush())
+    assert sf2.dropped_tool_calls == 0
+    assert "".join(d.get("content", "") for d in deltas2).strip() == "Checking now."
+
+
+def test_truncated_args_tool_call_reported_unreadable_in_awzeal_serve() -> None:
+    tools = [{"type": "function", "function": {"name": "add_todo", "parameters": {"type": "object"}}}]
+    # Bare truncated [ARGS]
+    cleaned, calls, dropped = aws._parse_tool_calls_detailed('add_todo[ARGS]{"text": "mi', tools=tools)
+    assert calls == []
+    assert dropped == 1
+    assert "add_todo[ARGS]" not in cleaned
+
+    # [TOOL_CALLS]-prefixed truncated [ARGS]
+    cleaned2, calls2, dropped2 = aws._parse_tool_calls_detailed('[TOOL_CALLS]add_todo[ARGS]{"text": "mi', tools=tools)
+    assert calls2 == []
+    assert dropped2 == 1
+
+
+def test_awzeal_serve_lora_missing_numpy_gives_clear_error(monkeypatch) -> None:
+    import builtins
+    real_import = builtins.__import__
+
+    def _no_numpy(name, *args, **kwargs):
+        if name == "numpy" or name.startswith("numpy."):
+            raise ModuleNotFoundError("No module named 'numpy'", name="numpy")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_numpy)
+    try:
+        aws._load_lora_adapter("/tmp/nonexistent.gguf")
+        raise AssertionError("expected ImportError")
+    except ImportError as exc:
+        assert "pip install numpy" in str(exc)
+
+
+def test_awzeal_serve_csrf_blocks_foreign_origin_on_chat_and_lora_adapters_without_key() -> None:
+    class _MiniEngine:
+        alias = "aithercore-14b"
+        model_path = "/tmp/stub.gguf"
+        mmproj_path = None
+        mmproj_ready = False
+        ctx = 8192
+        num_slots = 1
+        def list_lora_adapters(self):
+            return []
+        def set_default_lora_scales(self, items):
+            return items
+
+    class _MiniPlane:
+        class _Tel:
+            def health_summary(self):
+                return {}
+        telemetry = _Tel()
+
+    handler = aws.make_handler(
+        _MiniEngine(),
+        _MiniPlane(),
+        no_auth=True,
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        # Foreign Origin blocked on /v1/chat/completions
+        c.request("POST", "/v1/chat/completions", body="{}", headers={"Origin": "https://evil.example", "Content-Type": "application/json"})
+        r1 = c.getresponse(); r1.read()
+        assert r1.status == 403
+        # Foreign Origin blocked on /lora-adapters (POST and GET)
+        c.request("POST", "/lora-adapters", body="[]", headers={"Origin": "https://evil.example", "Content-Type": "application/json"})
+        r2 = c.getresponse(); r2.read()
+        assert r2.status == 403
+        c.request("GET", "/lora-adapters", headers={"Origin": "https://evil.example"})
+        r3 = c.getresponse(); r3.read()
+        assert r3.status == 403
+        # text/plain simple CSRF blocked on /v1/chat/completions and /lora-adapters
+        c.request("POST", "/v1/chat/completions", body="{}", headers={"Content-Type": "text/plain"})
+        r4 = c.getresponse(); r4.read()
+        assert r4.status == 415
+        c.request("POST", "/lora-adapters", body="[]", headers={"Content-Type": "text/plain"})
+        r5 = c.getresponse(); r5.read()
+        assert r5.status == 415
+        # Local GET /lora-adapters works
+        c.request("GET", "/lora-adapters")
+        r6 = c.getresponse(); r6.read()
+        assert r6.status == 200
+    finally:
+        srv.shutdown()
