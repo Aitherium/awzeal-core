@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import heapq
+import hmac
 import json
 import math
 import mmap
@@ -273,6 +274,174 @@ def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
     return []
 
 
+def _compute_lora_key(lora_scales: Optional[dict[int, float]]) -> int:
+    """Deterministic non-zero 64-bit Prefix-KV key for active per-request LoRA scales (0 when empty)."""
+    if not lora_scales:
+        return 0
+    h = 14695981039346656037
+    for aid, sc in sorted(lora_scales.items()):
+        part = f"{int(aid)}:{round(float(sc), 4):.4f}".encode("ascii")
+        for b in part:
+            h = ((h ^ b) * 1099511628211) & _MASK64
+    return h or 1
+
+
+def _has_unclosed_tool_call(text: str) -> bool:
+    """Return True if `text` opened a tool call tag (`<tool_call>`, `<function=`, `<invoke`) not yet closed."""
+    if not text:
+        return False
+    low = text.lower()
+    for open_tok, close_tok in (
+        ("<tool_call>", "</tool_call>"),
+        ("<function=", "</function>"),
+        ("<invoke", "</invoke>"),
+    ):
+        oi = low.rfind(open_tok)
+        if oi != -1 and low.find(close_tok, oi + len(open_tok)) == -1:
+            return True
+    return False
+
+
+_STREAM_TOOL_OPENERS: tuple[str, ...] = ("<tool_call>", "<function=", "<invoke", "<think>")
+_STREAM_TOOL_CLOSERS: tuple[tuple[str, str], ...] = (
+    ("<tool_call>", "</tool_call>"),
+    ("<function=", "</function>"),
+    ("<invoke", "</invoke>"),
+)
+
+
+def _trailing_tag_prefix_len(text: str, tags: tuple[str, ...]) -> int:
+    """Return length of the longest suffix of `text` that is a strict prefix of any tag in `tags`."""
+    if not text:
+        return 0
+    low = text.lower()
+    max_hold = 0
+    for tag in tags:
+        lim = min(len(low), len(tag) - 1)
+        for k in range(lim, 0, -1):
+            if low.endswith(tag[:k]):
+                if k > max_hold:
+                    max_hold = k
+                break
+    return max_hold
+
+
+class _Qwen4StreamFilter:
+    """Stateful SSE stream filter separating `<think>...</think>` into `reasoning_content`
+    and keeping `<tool_call>` / `<function=` / `<invoke` blocks out of `delta.content`."""
+
+    def __init__(self, *, in_think: bool = False, parse_tools: bool = False) -> None:
+        self.in_think = bool(in_think)
+        self.parse_tools = bool(parse_tools)
+        self._think_buf = ""
+        self._content_buf = ""
+        self._strip_leading_ws = False
+        self._in_tool_closer: Optional[str] = None
+        self._tool_buf = ""
+
+    def feed(self, delta: str) -> list[dict[str, str]]:
+        if not delta:
+            return []
+        out: list[dict[str, str]] = []
+        pending = delta
+        while pending:
+            if self.in_think:
+                self._think_buf += pending
+                pending = ""
+                low = self._think_buf.lower()
+                end_idx = low.find("</think>")
+                if end_idx != -1:
+                    r_chunk = self._think_buf[:end_idx]
+                    if r_chunk:
+                        out.append({"reasoning_content": r_chunk})
+                    rem = self._think_buf[end_idx + len("</think>"):]
+                    self._think_buf = ""
+                    self.in_think = False
+                    self._strip_leading_ws = True
+                    pending = rem
+                    continue
+                hold = _trailing_tag_prefix_len(self._think_buf, ("</think>",))
+                safe_n = len(self._think_buf) - hold
+                if safe_n > 0:
+                    out.append({"reasoning_content": self._think_buf[:safe_n]})
+                    self._think_buf = self._think_buf[safe_n:]
+                break
+
+            if self._in_tool_closer is not None:
+                self._tool_buf += pending
+                pending = ""
+                low = self._tool_buf.lower()
+                ci = low.find(self._in_tool_closer)
+                if ci != -1:
+                    rem = self._tool_buf[ci + len(self._in_tool_closer):]
+                    self._tool_buf = ""
+                    self._in_tool_closer = None
+                    self._strip_leading_ws = True
+                    pending = rem
+                    continue
+                break
+
+            self._content_buf += pending
+            pending = ""
+            if self._strip_leading_ws:
+                stripped = self._content_buf.lstrip("\r\n")
+                if stripped:
+                    self._content_buf = stripped
+                    self._strip_leading_ws = False
+                else:
+                    self._content_buf = ""
+                    break
+
+            tags = _STREAM_TOOL_OPENERS if self.parse_tools else ("<think>",)
+            low = self._content_buf.lower()
+            found_idx = -1
+            found_tag = ""
+            for tg in tags:
+                idx = low.find(tg)
+                if idx != -1 and (found_idx == -1 or idx < found_idx):
+                    found_idx = idx
+                    found_tag = tg
+            if found_idx != -1:
+                before = self._content_buf[:found_idx]
+                if before:
+                    out.append({"content": before})
+                after = self._content_buf[found_idx + len(found_tag):]
+                self._content_buf = ""
+                if found_tag == "<think>":
+                    self.in_think = True
+                    pending = after
+                else:
+                    closer = "</tool_call>"
+                    for op, cl in _STREAM_TOOL_CLOSERS:
+                        if op == found_tag:
+                            closer = cl
+                            break
+                    self._in_tool_closer = closer
+                    self._tool_buf = found_tag
+                    pending = after
+                continue
+
+            hold = _trailing_tag_prefix_len(self._content_buf, tags)
+            safe_n = len(self._content_buf) - hold
+            if safe_n > 0:
+                out.append({"content": self._content_buf[:safe_n]})
+                self._content_buf = self._content_buf[safe_n:]
+            break
+        return out
+
+    def flush(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        if self.in_think and self._think_buf:
+            out.append({"reasoning_content": self._think_buf})
+            self._think_buf = ""
+        if self._in_tool_closer is None and self._content_buf:
+            txt = self._content_buf.lstrip("\r\n") if self._strip_leading_ws else self._content_buf
+            if txt:
+                out.append({"content": txt})
+            self._content_buf = ""
+        return out
+
+
 def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
     reasoning_parts: list[str] = []
     cleaned = text
@@ -359,61 +528,174 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
         if tool_calls and "</tool_call>" in cleaned.lower():
             cleaned = re.sub(r"</tool_call>", "", cleaned, flags=re.IGNORECASE)
 
+        # 5. Rescue complete tool calls emitted inside `<think>` (e.g. if `reasoning_budget`
+        #    cut right after a `<tool_call>` or the model placed the call inside its thought block).
+        if not tool_calls and reasoning_parts:
+            new_reasoning: list[str] = []
+            for r_part in reasoning_parts:
+                r_clean = r_part
+                r_clean = _TOOL_CALL_RE.sub(_keep_tc, r_clean)
+                if not tool_calls and "<function=" in r_clean.lower():
+                    def _keep_r_fn(m: re.Match) -> str:
+                        parsed = _parse_xml_function_blocks(m.group(0))
+                        if parsed:
+                            tool_calls.extend(parsed)
+                            return ""
+                        return m.group(0)
+                    r_clean = _FUNC_BLOCK_RE.sub(_keep_r_fn, r_clean)
+                if not tool_calls and "<invoke" in r_clean.lower():
+                    def _keep_r_inv(m: re.Match) -> str:
+                        parsed = _parse_xml_function_blocks(m.group(0))
+                        if parsed:
+                            tool_calls.extend(parsed)
+                            return ""
+                        return m.group(0)
+                    r_clean = _INVOKE_BLOCK_RE.sub(_keep_r_inv, r_clean)
+                if r_clean.strip():
+                    new_reasoning.append(r_clean.strip())
+            if tool_calls:
+                reasoning_parts = new_reasoning
+
     return cleaned.strip() if (reasoning_parts or tool_calls) else cleaned, "\n\n".join(reasoning_parts).strip(), tool_calls
 
 
-def _sample_from_logits(logits_ptr, row_idx: int, greedy_id: int, temperature: float, top_p: float) -> int:
-    if temperature <= 1e-5:
+def _sample_from_logits(
+    logits_ptr,
+    row_idx: int,
+    greedy_id: int,
+    temperature: float,
+    top_p: float,
+    *,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    repetition_penalty: float = 1.0,
+    recent_ids: Optional[List[int]] = None,
+    rng: Optional[random.Random] = None,
+) -> int:
+    has_pen = (
+        bool(recent_ids)
+        and (
+            abs(presence_penalty) > 1e-6
+            or abs(frequency_penalty) > 1e-6
+            or abs(repetition_penalty - 1.0) > 1e-6
+        )
+    )
+    if temperature <= 1e-5 and not has_pen:
         return greedy_id
-    inv_t = 1.0 / max(temperature, 1e-5)
     off = row_idx * _VOCAB
+    rand_u = rng.random if rng is not None else random.random
     try:
         import numpy as np
         arr = np.ctypeslib.as_array(logits_ptr, shape=((row_idx + 1) * _VOCAB,))[off:off + _VOCAB]
-        lg = arr.astype(np.float64, copy=False) * inv_t
+        lg = arr.astype(np.float64, copy=True)
+        if has_pen and recent_ids:
+            counts: dict[int, int] = {}
+            for tid in recent_ids:
+                if 0 <= tid < _VOCAB:
+                    counts[tid] = counts.get(tid, 0) + 1
+            for tid, cnt in counts.items():
+                v = lg[tid]
+                if repetition_penalty != 1.0 and repetition_penalty > 0.0:
+                    v = (v / repetition_penalty) if v > 0.0 else (v * repetition_penalty)
+                if presence_penalty != 0.0:
+                    v -= presence_penalty
+                if frequency_penalty != 0.0:
+                    v -= frequency_penalty * cnt
+                lg[tid] = v
+        if temperature <= 1e-5:
+            return int(np.argmax(lg))
+        inv_t = 1.0 / max(temperature, 1e-5)
+        lg *= inv_t
         lg -= np.max(lg)
         probs = np.exp(lg)
         probs /= np.sum(probs)
-        if 0.0 < top_p < 1.0:
+        if top_k > 0 and top_k < _VOCAB:
+            order = np.argpartition(probs, -top_k)[-top_k:]
+            order = order[np.argsort(probs[order])[::-1]]
+        else:
             order = np.argsort(probs)[::-1]
-            cdf = np.cumsum(probs[order])
+        p_ord = probs[order]
+        if min_p > 0.0 and len(p_ord) > 1:
+            thresh = float(p_ord[0]) * float(min_p)
+            keep_n = int(np.sum(p_ord >= thresh))
+            keep_n = max(1, keep_n)
+            order = order[:keep_n]
+            p_ord = p_ord[:keep_n]
+        if 0.0 < top_p < 1.0 and len(p_ord) > 1:
+            p_norm = p_ord / np.sum(p_ord)
+            cdf = np.cumsum(p_norm)
             cut = int(np.searchsorted(cdf, top_p)) + 1
-            keep = order[:max(1, cut)]
-            p_keep = probs[keep]
-            p_keep /= np.sum(p_keep)
-            return int(np.random.choice(keep, p=p_keep))
-        return int(np.random.choice(_VOCAB, p=probs))
+            keep_n = max(1, min(len(order), cut))
+            order = order[:keep_n]
+            p_ord = p_ord[:keep_n]
+        s_p = float(np.sum(p_ord))
+        if s_p <= 0.0:
+            return int(order[0])
+        u = rand_u() * s_p
+        acc = 0.0
+        for idx, pv in zip(order, p_ord):
+            acc += float(pv)
+            if acc >= u:
+                return int(idx)
+        return int(order[-1])
     except ImportError:
-        vals = [logits_ptr[off + i] for i in range(_VOCAB)]
+        vals = [float(logits_ptr[off + i]) for i in range(_VOCAB)]
+        if has_pen and recent_ids:
+            counts = {}
+            for tid in recent_ids:
+                if 0 <= tid < _VOCAB:
+                    counts[tid] = counts.get(tid, 0) + 1
+            for tid, cnt in counts.items():
+                v = vals[tid]
+                if repetition_penalty != 1.0 and repetition_penalty > 0.0:
+                    v = (v / repetition_penalty) if v > 0.0 else (v * repetition_penalty)
+                if presence_penalty != 0.0:
+                    v -= presence_penalty
+                if frequency_penalty != 0.0:
+                    v -= frequency_penalty * cnt
+                vals[tid] = v
+        if temperature <= 1e-5:
+            return max(range(_VOCAB), key=vals.__getitem__)
+        inv_t = 1.0 / max(temperature, 1e-5)
         mx = max(vals)
         thresh = mx - 18.0 * max(temperature, 1e-5)
         cands = [(v, i) for i, v in enumerate(vals) if v >= thresh]
         if not cands:
             return greedy_id
         cands.sort(reverse=True)
-        if len(cands) > 128:
-            cands = cands[:128]
+        lim = min(top_k, len(cands)) if top_k > 0 else min(256, len(cands))
+        cands = cands[:max(1, lim)]
         exps = [math.exp((v - mx) * inv_t) for v, _ in cands]
         s = sum(exps) or 1.0
         probs_l = [e / s for e in exps]
-        if 0.0 < top_p < 1.0:
+        if min_p > 0.0 and len(probs_l) > 1:
+            mp_thresh = probs_l[0] * min_p
+            kept_pairs = [(p, ci) for p, ci in zip(probs_l, cands) if p >= mp_thresh]
+            if kept_pairs:
+                probs_l = [p for p, _ in kept_pairs]
+                cands = [ci for _, ci in kept_pairs]
+        if 0.0 < top_p < 1.0 and len(probs_l) > 1:
+            sp0 = sum(probs_l) or 1.0
             acc = 0.0
             kept_p, kept_i = [], []
             for p, (_, idx) in zip(probs_l, cands):
                 kept_p.append(p)
                 kept_i.append(idx)
-                acc += p
+                acc += p / sp0
                 if acc >= top_p:
                     break
             sp = sum(kept_p) or 1.0
-            r = random.random() * sp
+            r = rand_u() * sp
             c = 0.0
             for p, idx in zip(kept_p, kept_i):
                 c += p
                 if c >= r:
                     return idx
             return kept_i[-1]
-        r = random.random()
+        sp = sum(probs_l) or 1.0
+        r = rand_u() * sp
         c = 0.0
         for p, (_, idx) in zip(probs_l, cands):
             c += p
@@ -1267,6 +1549,13 @@ class _GenRequest:
     reasoning_budget: int = 0
     in_think: bool = False
     think_tokens: int = 0
+    top_k: int = 0
+    min_p: float = 0.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    repetition_penalty: float = 1.0
+    seed: Optional[int] = None
+    rng: Optional[random.Random] = None
 
     # Runtime slot state (owned exclusively by scheduler thread)
     slot: int = -1
@@ -1289,6 +1578,8 @@ class _GenRequest:
     vision_encode_ms: float = 0.0
     vision_tokens: int = 0
     lora_scales: dict[int, float] = field(default_factory=dict)
+    lora_key: int = 0
+    pkv_system_end: int = 0
     want_logprobs: bool = False
     top_logprobs: int = 0
     token_logprobs: List[dict[str, Any]] = field(default_factory=list)
@@ -1296,6 +1587,16 @@ class _GenRequest:
     t_last_progress: float = 0.0
     prefill_tokens_done: int = 0
     prefill_gpu_s: float = 0.0
+
+    def needs_host_sampling(self) -> bool:
+        return bool(
+            self.top_k > 0
+            or self.min_p > 0.0
+            or abs(self.presence_penalty) > 1e-6
+            or abs(self.frequency_penalty) > 1e-6
+            or abs(self.repetition_penalty - 1.0) > 1e-6
+            or self.seed is not None
+        )
 
 
 def build_prefill_progress_payload(req: Any, last_prefill_tps: float = 0.0) -> dict[str, Any]:
@@ -1388,10 +1689,12 @@ class _ContinuousBatchScheduler:
         pkv_dir: Any = None,
         pkv_max_disk_gib: Optional[float] = None,
         prefill_progress_interval_s: Optional[float] = None,
+        api_key: str = "",
     ) -> None:
         self.engine = engine
         self.model_id = model_id
         self.extra_aliases = [a.strip() for a in extra_aliases if a.strip() and a.strip() != model_id]
+        self.api_key = str(api_key or "").strip()
         self.started_at = time.time()
         self.requests_served = 0
         self.last_single_tps = 0.0
@@ -1446,6 +1749,7 @@ class _ContinuousBatchScheduler:
         self._gpu_lease: Optional[dict[str, Any]] = None
         self._cuda_fatal_error: Optional[str] = None
         pkv_kwargs: dict[str, Any] = {
+            "tokenizer": getattr(engine, "tok", None),
             "model_sig": compute_model_sig(
                 getattr(engine, "gguf_path", ""),
                 getattr(engine, "kv_quant_str", "fp16"),
@@ -1460,6 +1764,8 @@ class _ContinuousBatchScheduler:
         self._pkv = PrefixKV(engine.lib, engine.handle, **pkv_kwargs)
         _te_ids = engine.tok.encode("</think>")
         self._think_end_id: Optional[int] = int(_te_ids[-1]) if len(_te_ids) == 1 else None
+        _im_ids = engine.tok.encode("<|im_end|>")
+        self._im_end_id: Optional[int] = int(_im_ids[-1]) if len(_im_ids) == 1 else None
         self._worker = threading.Thread(target=self._run_loop, name="awzeal-v2-sched", daemon=True)
         self._worker.start()
 
@@ -1478,6 +1784,13 @@ class _ContinuousBatchScheduler:
         cancel_check: Optional[Any] = None,
         reasoning_budget: int = 0,
         in_think: bool = False,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        repetition_penalty: float = 1.0,
+        seed: Optional[int] = None,
+        is_chat: bool = True,
     ) -> _GenRequest:
         prompt_ids = self.engine.tok.encode(prompt_text)
         if not prompt_ids:
@@ -1486,6 +1799,15 @@ class _ContinuousBatchScheduler:
             prompt_ids = prompt_ids[-(self.engine.max_ctx - 8):]
         max_new = min(max_new_tokens, max(1, self.engine.max_ctx - len(prompt_ids) - 1))
         stop_strs = [s for s in (stop or []) if s]
+        scales_dict = dict(lora_scales or {})
+        pkv_system_end = 0
+        if is_chat and self._im_end_id is not None:
+            try:
+                first_end = prompt_ids.index(self._im_end_id)
+                if first_end >= 64:
+                    pkv_system_end = first_end + 1
+            except ValueError:
+                pkv_system_end = 0
         with self._cv:
             self._seq_counter += 1
             req = _GenRequest(
@@ -1501,7 +1823,16 @@ class _ContinuousBatchScheduler:
                 t_submit=time.perf_counter(),
                 reasoning_budget=max(0, int(reasoning_budget or 0)),
                 in_think=bool(in_think),
-                lora_scales=dict(lora_scales or {}),
+                top_k=max(0, int(top_k or 0)),
+                min_p=max(0.0, min(1.0, float(min_p or 0.0))),
+                presence_penalty=float(presence_penalty or 0.0),
+                frequency_penalty=float(frequency_penalty or 0.0),
+                repetition_penalty=float(repetition_penalty if repetition_penalty is not None else 1.0),
+                seed=(int(seed) if seed is not None else None),
+                rng=(random.Random(int(seed)) if seed is not None else None),
+                lora_scales=scales_dict,
+                lora_key=_compute_lora_key(scales_dict),
+                pkv_system_end=pkv_system_end,
                 want_logprobs=bool(want_logprobs),
                 top_logprobs=max(0, min(int(top_logprobs or 0), 20)),
             )
@@ -1919,8 +2250,9 @@ class _ContinuousBatchScheduler:
                 info["state"] = "prefill"
                 info["priority"] = req.priority
                 info["n_prompt"] = len(req.prompt_ids)
-                # Requests with an active LoRA adapter bypass base Prefix-KV cache so base states stay uncontaminated.
-                p_hit = 0 if req.lora_scales else self._pkv.admit(req, self._prefilling)
+                # Keyed Prefix-KV: base requests use lora_key=0, LoRA requests use a deterministic
+                # 64-bit lora_key so each adapter gets isolated Prefix-KV hits without contaminating base state.
+                p_hit = self._pkv.admit(req, self._prefilling)
                 if p_hit:
                     info["pos"] = p_hit
                     if p_hit < len(req.prompt_ids):
@@ -2049,8 +2381,7 @@ class _ContinuousBatchScheduler:
         req.prefill_pos += take
         req.prefill_tokens_done += take
         req.prefill_gpu_s += dt
-        if not req.lora_scales:
-            self._pkv.after_chunk(req)
+        self._pkv.after_chunk(req)
         self._slot_info[req.slot]["pos"] = req.prefill_pos
         if not is_last:
             now = time.perf_counter()
@@ -2065,7 +2396,24 @@ class _ContinuousBatchScheduler:
                 req.pos_thw_flat = None
             req.prefill_s = time.perf_counter() - req.t_prefill_start
             self._prefilling.remove(req)
-            if req.temperature > 1e-5:
+            if req.needs_host_sampling() and hasattr(lib, "q4_get_logits"):
+                lbuf = (ctypes.c_float * _VOCAB)()
+                lib.q4_get_logits(eng.handle, lbuf)
+                first_tok = _sample_from_logits(
+                    lbuf,
+                    0,
+                    greedy,
+                    req.temperature,
+                    req.top_p,
+                    top_k=req.top_k,
+                    min_p=req.min_p,
+                    presence_penalty=req.presence_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    repetition_penalty=req.repetition_penalty,
+                    recent_ids=req.gen_ids,
+                    rng=req.rng,
+                )
+            elif req.temperature > 1e-5:
                 rng_counter = (rng_counter + 0x9E3779B97F4A7C15) & _MASK64
                 first_tok = int(lib.q4_sample_last_gpu(eng.handle, req.temperature, req.top_p, rng_counter))
             else:
@@ -2150,11 +2498,35 @@ class _ContinuousBatchScheduler:
                         c_ple_b[base_p + j] = rv
 
                 eng.prepare_ple_carray(c_ple_b, B * eng.ple_n_heads)
+                use_host_sample = any(r.needs_host_sampling() for r in batch) and hasattr(lib, "q4_batch_decode")
                 t_step0 = time.perf_counter()
-                rc = lib.q4_batch_decode_sampled(
-                    eng.handle, B, c_slots, c_toks, c_pos,
-                    eng.ple_ptr, c_ple_b, c_temps, c_top_ps, c_seeds, c_out,
-                )
+                if use_host_sample:
+                    c_logits = (ctypes.c_float * (B * _VOCAB))()
+                    rc = lib.q4_batch_decode(
+                        eng.handle, B, c_slots, c_toks, c_pos,
+                        eng.ple_ptr, c_ple_b, c_out, c_logits,
+                    )
+                    if rc == 0:
+                        for bi, r in enumerate(batch):
+                            c_out[bi] = _sample_from_logits(
+                                c_logits,
+                                bi,
+                                int(c_out[bi]),
+                                r.temperature,
+                                r.top_p,
+                                top_k=r.top_k,
+                                min_p=r.min_p,
+                                presence_penalty=r.presence_penalty,
+                                frequency_penalty=r.frequency_penalty,
+                                repetition_penalty=r.repetition_penalty,
+                                recent_ids=r.gen_ids,
+                                rng=r.rng,
+                            )
+                else:
+                    rc = lib.q4_batch_decode_sampled(
+                        eng.handle, B, c_slots, c_toks, c_pos,
+                        eng.ple_ptr, c_ple_b, c_temps, c_top_ps, c_seeds, c_out,
+                    )
                 step_s = max(1e-6, time.perf_counter() - t_step0)
                 tick_gpu_s += step_s
                 self.stats["decode_steps"] += 1
@@ -2197,14 +2569,18 @@ class _ContinuousBatchScheduler:
                         continue
                     # Enforce reasoning_budget cleanly: once thinking reaches the token cap,
                     # inject </think> so the model immediately emits <tool_call> or final answer.
+                    # Never slice mid-tool-call: grant up to +96 grace tokens to finish an open call.
                     if r.in_think and self._think_end_id is not None:
                         if tok_id == self._think_end_id:
                             r.in_think = False
                         else:
                             r.think_tokens += 1
                             if r.reasoning_budget > 0 and r.think_tokens >= r.reasoning_budget:
-                                tok_id = self._think_end_id
-                                r.in_think = False
+                                if _has_unclosed_tool_call(r.emitted) and r.think_tokens < (r.reasoning_budget + 96):
+                                    pass
+                                else:
+                                    tok_id = self._think_end_id
+                                    r.in_think = False
                     if self._emit_token(r, tok_id):
                         self._finish_req(r)
                     else:
@@ -2266,8 +2642,33 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_auth(self, path: str) -> bool:
+            expected = getattr(sched, "api_key", "") or ""
+            if not expected:
+                return True
+            if path in ("/health", "/healthz") and os.environ.get("AWZEAL_AUTH_HEALTH", "0") != "1":
+                return True
+            auth = str(self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+                if hmac.compare_digest(token, expected):
+                    return True
+            self._send_json(
+                401,
+                {
+                    "error": {
+                        "code": "unauthorized",
+                        "type": "authentication_error",
+                        "message": "Invalid or missing Authorization: Bearer API key.",
+                    }
+                },
+            )
+            return False
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._check_auth(path):
+                return
             eng = sched.engine
             if path in ("/health", "/healthz"):
                 used_p, tot_p = eng.kv_stats()
@@ -2425,7 +2826,14 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         "aitherkvcache": akv,
                         "lora_supported": eng.lora_supported,
                         "logprobs_supported": eng.logprobs_supported,
-                        "prefix_kv_cache": "bypassed_when_lora_active",
+                        "prefix_kv_cache": (
+                            "keyed_per_lora"
+                            if (
+                                getattr(sched._pkv, "_has_keyed_lookup", False)
+                                and getattr(sched._pkv, "_has_keyed_insert", False)
+                            )
+                            else "bypassed_when_lora_active"
+                        ),
                     },
                 )
                 return
@@ -2433,6 +2841,8 @@ def _make_handler(sched: _ContinuousBatchScheduler):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._check_auth(path):
+                return
             eng = sched.engine
             if path in ("/v1/gpu/drain", "/v1/gpu/lease", "/v1/gpu/release"):
                 length = int(self.headers.get("Content-Length", "0"))
@@ -2562,11 +2972,47 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
             temperature = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 1.0))
+            top_k = int(body.get("top_k") or 0)
+            min_p = float(body.get("min_p") or 0.0)
+            presence_penalty = float(body.get("presence_penalty") or 0.0)
+            frequency_penalty = float(body.get("frequency_penalty") or 0.0)
+            repetition_penalty = float(
+                body.get("repetition_penalty")
+                if body.get("repetition_penalty") is not None
+                else (body.get("repeat_penalty") if body.get("repeat_penalty") is not None else 1.0)
+            )
+            raw_seed = body.get("seed")
+            req_seed = int(raw_seed) if (raw_seed is not None and not isinstance(raw_seed, bool)) else None
             stream = bool(body.get("stream", False))
             stop_raw = body.get("stop")
             stop = [stop_raw] if isinstance(stop_raw, str) else (list(stop_raw) if isinstance(stop_raw, list) else None)
             ctk = body.get("chat_template_kwargs") or {}
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+            tool_choice = body.get("tool_choice")
+            if tool_choice is not None:
+                valid_tc = (
+                    (isinstance(tool_choice, str) and tool_choice.strip().lower() in ("auto", "none", "required"))
+                    or (
+                        isinstance(tool_choice, dict)
+                        and tool_choice.get("type") == "function"
+                        and isinstance(tool_choice.get("function"), dict)
+                        and bool(str(tool_choice["function"].get("name") or "").strip())
+                    )
+                )
+                if not valid_tc:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "code": "invalid_tool_choice",
+                                "type": "invalid_request_error",
+                                "message": f"Unsupported tool_choice: {tool_choice!r}. Expected 'auto', 'none', 'required', or {{\"type\": \"function\", \"function\": {{\"name\": \"...\"}}}}.",
+                            }
+                        },
+                    )
+                    return
+                if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
+                    tools = None
             raw_rb = body.get("reasoning_budget", ctk.get("reasoning_budget"))
             explicit_think = "enable_thinking" in ctk
             if explicit_think:
@@ -2675,6 +3121,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                                 enable_thinking=enable_thinking,
                                 tools=tools,
                                 brief_thinking=brief_thinking,
+                                tool_choice=tool_choice,
                                 allow_vision=False,
                             )
                         except TypeError:
@@ -2684,13 +3131,22 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                                     enable_thinking=enable_thinking,
                                     tools=tools,
                                     brief_thinking=brief_thinking,
+                                    tool_choice=tool_choice,
                                 )
                             except TypeError:
-                                prompt_text = format_qwen4_messages(
-                                    messages,
-                                    enable_thinking=enable_thinking,
-                                    tools=tools,
-                                )
+                                try:
+                                    prompt_text = format_qwen4_messages(
+                                        messages,
+                                        enable_thinking=enable_thinking,
+                                        tools=tools,
+                                        brief_thinking=brief_thinking,
+                                    )
+                                except TypeError:
+                                    prompt_text = format_qwen4_messages(
+                                        messages,
+                                        enable_thinking=enable_thinking,
+                                        tools=tools,
+                                    )
                     except VisionUnavailableError as exc:
                         self._send_json(
                             400,
@@ -2710,6 +3166,13 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     cancel_check=self._client_gone,
                     reasoning_budget=reasoning_budget,
                     in_think=bool(enable_thinking and not is_raw_completion),
+                    top_k=top_k,
+                    min_p=min_p,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    repetition_penalty=repetition_penalty,
+                    seed=req_seed,
+                    is_chat=(not is_raw_completion),
                 )
 
             if not stream:
@@ -2798,6 +3261,14 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             err_msg: Optional[str] = None
             full_streamed: List[str] = []
             client_gone = False
+            stream_filter = (
+                None
+                if is_raw_completion
+                else _Qwen4StreamFilter(
+                    in_think=bool(enable_thinking),
+                    parse_tools=bool(tools),
+                )
+            )
             while True:
                 ev = self._next_event(req)
                 if ev is None:
@@ -2818,20 +3289,28 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         break
                 elif kind == "delta":
                     full_streamed.append(payload)
-                    chunk = {
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": sched.model_id,
-                        "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
-                    }
-                    try:
-                        _ensure_sse_headers()
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        req.cancelled.set()
-                        client_gone = True
+                    delta_objs = (
+                        [{"content": payload}]
+                        if stream_filter is None
+                        else stream_filter.feed(payload)
+                    )
+                    for d_obj in delta_objs:
+                        chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": sched.model_id,
+                            "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}],
+                        }
+                        try:
+                            _ensure_sse_headers()
+                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            req.cancelled.set()
+                            client_gone = True
+                            break
+                    if client_gone:
                         break
                 elif kind == "done":
                     stats = payload
@@ -2859,6 +3338,20 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 return
 
             _ensure_sse_headers()
+            if stream_filter is not None:
+                for d_obj in stream_filter.flush():
+                    chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": sched.model_id,
+                        "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}],
+                    }
+                    try:
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
 
             finish_reason = stats.get("finish_reason", "stop")
             if tools:
@@ -3009,6 +3502,8 @@ def main() -> int:
                     help="Optional LoRA adapter GGUF path (repeatable; always initialized at scale=0.0)")
     ap.add_argument("--lora-init-without-apply", action="store_true",
                     help="Compatibility flag with llama.cpp (awzeal always defaults LoRA scale to 0.0)")
+    ap.add_argument("--api-key", default=os.environ.get("AWZEAL_API_KEY", ""),
+                    help="Optional Bearer API key required on /v1/* and control endpoints (env AWZEAL_API_KEY)")
     args = ap.parse_args()
     if args.kv_3fs_dir:
         os.environ["AWZEAL_3FS_KV_DIR"] = args.kv_3fs_dir
@@ -3049,6 +3544,7 @@ def main() -> int:
         prefill_aging_tps=args.prefill_aging_tps,
         pkv_dir=args.pkv_dir,
         pkv_max_disk_gib=args.pkv_max_disk_gib,
+        api_key=args.api_key,
     )
     srv = ThreadingHTTPServer((args.host, args.port), _make_handler(sched))
     def _on_sigterm(_signum, _frame):

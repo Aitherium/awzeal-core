@@ -1599,6 +1599,7 @@ typedef struct {
     cudaGraphExec_t decode_argmax_graph;
     /* Zeal Batch v1.1: Bucketed Continuous-Batching CUDA Graphs (B in {1, 2, 4, 8}) */
     uint32_t num_slots;
+    uint32_t alloc_slots;
     uint32_t *d_batch_slots, *d_batch_pos;
     int32_t  *d_batch_argmax;
     uint32_t *h_batch_slots, *h_batch_pos;
@@ -2628,7 +2629,10 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
     const char *env_slots = getenv("AWZEAL_MAX_SLOTS");
     if (env_slots && atoi(env_slots) >= 1 && atoi(env_slots) <= 16) n_slots = (uint32_t)atoi(env_slots);
     gm->num_slots = n_slots;
-    size_t alloc_slots = (size_t)n_slots + 1u; /* +1 dummy scratch slot for CUDA Graph batch padding */
+    /* Only allocate +1 dummy padding slot when batching B > 1; single-slot (n_slots=1) always runs B=Bp=1,
+     * saving 50% KV VRAM so 32K FP16 KV on 14B models fits comfortably on 16 GB GPUs. */
+    size_t alloc_slots = (n_slots > 1u) ? ((size_t)n_slots + 1u) : 1u;
+    gm->alloc_slots = (uint32_t)alloc_slots;
 
     size_t KW = (size_t)(m->n_head_kv * m->head_dim);
     /* Auto-enable exact FP16 KV for mixed Q8_0 / Q4_K / Q6_K / PTQ2_A32 / mistral3 models; override with AWZEAL_KV_FP16=0/1. */
@@ -2647,8 +2651,8 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
             kv_need_total = 2 * alloc_slots * kv_f16_b;
             size_t vf = 0, vt = 0;
             if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vt > 0 && kv_need_total > vf) {
-                fprintf(stderr, "[awzeal-cuda] FATAL: FP16 KV cache (ctx=%lld, slots=%u+1, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
-                        (long long)m->ctx, n_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
+                fprintf(stderr, "[awzeal-cuda] FATAL: FP16 KV cache (ctx=%lld, slots=%u, alloc=%zu, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
+                        (long long)m->ctx, n_slots, alloc_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
                         (double)vf / (1024.0 * 1024.0 * 1024.0), (double)vt / (1024.0 * 1024.0 * 1024.0));
                 return -12;
             }
@@ -2669,8 +2673,8 @@ extern "C" int awzeal_cuda_attach_model(const bz_model_desc_t *desc, bz_gpu_hook
             kv_need_total = 2 * alloc_slots * (kv_q_b + kv_s_b);
             size_t vf = 0, vt = 0;
             if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vt > 0 && kv_need_total > vf) {
-                fprintf(stderr, "[awzeal-cuda] FATAL: TQ2 KV cache (ctx=%lld, slots=%u+1, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
-                        (long long)m->ctx, n_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
+                fprintf(stderr, "[awzeal-cuda] FATAL: TQ2 KV cache (ctx=%lld, slots=%u, alloc=%zu, %.3f GiB) exceeds free VRAM (%.3f / %.3f GiB)\n",
+                        (long long)m->ctx, n_slots, alloc_slots, (double)kv_need_total / (1024.0 * 1024.0 * 1024.0),
                         (double)vf / (1024.0 * 1024.0 * 1024.0), (double)vt / (1024.0 * 1024.0 * 1024.0));
                 return -12;
             }
@@ -2870,7 +2874,7 @@ extern "C" size_t awzeal_cuda_kv_total_bytes(void) {
     size_t slot_kv = g_gpu_model->kv_fp16
         ? (2u * g_gpu_model->kv_f16_bytes)
         : (2u * (g_gpu_model->kv_q_bytes + g_gpu_model->kv_s_bytes));
-    return ((size_t)g_gpu_model->num_slots + 1u) * slot_kv;
+    return (size_t)g_gpu_model->alloc_slots * slot_kv;
 }
 
 /* AitherKVCache /slots save & restore (dumps compressed TurboQuant KV + DeltaNet state) */

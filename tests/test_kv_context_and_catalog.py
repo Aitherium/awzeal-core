@@ -84,7 +84,7 @@ def test_bonsai_auto_ctx_aitherbits_4b_omni_cpu_and_cuda() -> None:
     assert cpu_res["kv_total_bytes"] == 262144 * 4224  # 1,107,296,256 B (~1.03 GiB)
     assert cpu_res["arena_mb"] > 1100
 
-    # CUDA 12 GiB GPU (11.4 GiB free), 1 slot (+1 dummy = 2 alloc slots): fits full 262K!
+    # CUDA 12 GiB GPU (11.4 GiB free), 1 slot (no +1 dummy slot when n_slots=1 -> alloc_slots=1): fits full 262K!
     cuda_res = bz_serve.resolve_bonsai_ctx_and_arena(
         "/models/AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf",
         ctx_spec="auto",
@@ -97,8 +97,8 @@ def test_bonsai_auto_ctx_aitherbits_4b_omni_cpu_and_cuda() -> None:
     )
     assert cuda_res["kv_quant"] == "tq2"
     assert cuda_res["ctx"] == 262144
-    assert cuda_res["alloc_slots"] == 2
-    assert cuda_res["kv_total_bytes"] == 2 * 262144 * 4224
+    assert cuda_res["alloc_slots"] == 1
+    assert cuda_res["kv_total_bytes"] == 262144 * 4224
 
 
 def test_bonsai_auto_ctx_aithercore_14b_and_honest_train_ceiling() -> None:

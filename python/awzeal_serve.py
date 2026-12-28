@@ -2924,7 +2924,9 @@ def resolve_bonsai_ctx_and_arena(
     rec_per_slot = n_rec * (max(1, conv_k - 1) * conv_ch + dt_rank * d_state * d_state) * 4
 
     if is_cuda:
-        alloc_slots = n_slots + 1  # +1 dummy scratch slot for CUDA Graph batch padding
+        # Only reserve +1 dummy scratch slot when batching B > 1; single-slot (n_slots=1) runs B=Bp=1
+        # and halves KV VRAM so 32K FP16 KV on 14B models fits comfortably on 16 GB GPUs.
+        alloc_slots = (n_slots + 1) if n_slots > 1 else 1
         free_vram = free_vram_override if free_vram_override is not None else query_free_vram_bytes(cuda_lib_path)[0]
         weights_bytes = int(meta.get("model_bytes") or 0)
         scratch_bytes = 350 * 1024 * 1024
@@ -3011,6 +3013,40 @@ def resolve_bonsai_ctx_and_arena(
     }
 
 
+def compute_slot_prefix_reuse(
+    pids: Sequence[int] | None,
+    cached: Sequence[int] | None,
+    *,
+    is_pure_attn: bool = False,
+) -> int:
+    """Return reusable prefix token count for `pids` against a slot's `cached` token IDs.
+
+    - Pure-attention models (`is_pure_attn=True`, `n_rec == 0`): KV at positions `[0..lcp-1]`
+      is 100% bit-exact for ANY common prefix, up to `len(pids) - 1` (leaving >=1 token to
+      compute logits). Covers repeated prompts, new conversations sharing a system+tools
+      prefix, and multi-turn / tool-result continuations.
+    - Hybrid DeltaNet/SSM models (`is_pure_attn=False`, `n_rec > 0`): recurrent state cannot
+      be rewound, so reuse is exact iff `pids` strictly extends `cached`.
+    """
+    if not pids or not cached:
+        return 0
+    n_p = len(pids)
+    n_c = len(cached)
+    if n_p <= 1:
+        return 0
+    if is_pure_attn:
+        limit = min(n_p - 1, n_c)
+        i = 0
+        while i + 64 <= limit and pids[i : i + 64] == cached[i : i + 64]:
+            i += 64
+        while i < limit and pids[i] == cached[i]:
+            i += 1
+        return i
+    if n_p > n_c and list(pids[:n_c]) == list(cached):
+        return n_c
+    return 0
+
+
 def _engine_kv_metadata(engine: Any) -> dict[str, Any]:
     """Return truthful AitherKVCache & context metadata for /v1/models, /health, /props, /slots."""
     ctx = int(getattr(engine, "ctx", 4096) or 4096)
@@ -3022,7 +3058,7 @@ def _engine_kv_metadata(engine: Any) -> dict[str, Any]:
     bpt = int(getattr(engine, "kv_bytes_per_token", 0) or 0)
     fp16_bpt = int(getattr(engine, "kv_fp16_bytes_per_token", 0) or bpt)
     num_slots = int(getattr(engine, "num_slots", 1) or 1)
-    alloc_slots = (num_slots + 1) if has_cuda else 1
+    alloc_slots = ((num_slots + 1) if num_slots > 1 else 1) if has_cuda else 1
     kv_total = int(getattr(engine, "kv_total_bytes", 0) or (alloc_slots * ctx * bpt))
     ratio = round(fp16_bpt / bpt, 2) if (bpt > 0 and fp16_bpt > 0) else (7.53 if kv_quant == "tq2" else 1.0)
     has_yarn = bool(getattr(engine, "has_yarn", False))
@@ -6625,7 +6661,32 @@ class AwzealBonsaiEngine:
                             continue
                         remaining_pending.append(req)
                     else:
-                        free_s = next((s for s in range(max_b) if s not in in_use_slots), None)
+                        free_slots = [s for s in range(max_b) if s not in in_use_slots]
+                        free_s = None
+                        if free_slots:
+                            free_s = free_slots[0]
+                            req_pids = req.get("prompt_ids")
+                            if (
+                                len(free_slots) > 1
+                                and req_pids
+                                and req.get("prompt_embds") is None
+                                and int(req.get("rope_delta") or 0) == 0
+                            ):
+                                _is_pure_attn = int(self._gguf_meta.get("n_rec") or 0) == 0
+                                _req_vlk = self._versioned_lora_key(req_lk)
+                                best_reuse = -1
+                                with self._slot_cache_lock:
+                                    for cand_s in free_slots:
+                                        if self._slot_cached_lora.get(cand_s, ()) != _req_vlk:
+                                            continue
+                                        rlen = compute_slot_prefix_reuse(
+                                            req_pids,
+                                            self._slot_cached_ids.get(cand_s),
+                                            is_pure_attn=_is_pure_attn,
+                                        )
+                                        if rlen > best_reuse:
+                                            best_reuse = rlen
+                                            free_s = cand_s
                         if free_s is not None:
                             req["slot"] = free_s
                             in_use_slots.add(free_s)
@@ -6671,11 +6732,15 @@ class AwzealBonsaiEngine:
                 else:
                     t0 = time.monotonic()
                     req["prefill_t0"] = t0
-                    # Exact-tail KV + Gated DeltaNet prefix continuation:
-                    # 48/64 layers are recurrent DeltaNet SSM; continuation is 100% bit-exact iff
-                    # the new prompt strictly extends the exact token sequence already evaluated in `slot`.
+                    # KV prefix reuse:
+                    # - Pure-attention models (n_rec == 0, e.g. AitherCore 3B/8B/14B): ANY common
+                    #   prefix [0..lcp-1] is 100% bit-exact in KV cache (new conversations share the
+                    #   system+tools prefix; tool follow-ups and repeated prompts reuse ~95-99%).
+                    # - Hybrid DeltaNet models (n_rec > 0): recurrent SSM state cannot be rewound, so
+                    #   continuation is bit-exact iff the new prompt strictly extends `cached`.
                     reuse_len = 0
                     req_vlk = self._versioned_lora_key(tuple(req.get("lora_key") or ()))
+                    is_pure_attn = int(self._gguf_meta.get("n_rec") or 0) == 0
                     with self._slot_cache_lock:
                         cached = self._slot_cached_ids.get(slot)
                         cached_lk = self._slot_cached_lora.get(slot, ())
@@ -6685,10 +6750,8 @@ class AwzealBonsaiEngine:
                             and pids
                             and cached
                             and cached_lk == req_vlk
-                            and n_p > len(cached)
-                            and pids[: len(cached)] == cached
                         ):
-                            reuse_len = len(cached)
+                            reuse_len = compute_slot_prefix_reuse(pids, cached, is_pure_attn=is_pure_attn)
                         # Fail-closed: invalidate cache before mutating GPU KV/SSM state
                         self._slot_cached_ids[slot] = []
                         self._slot_cached_lora.pop(slot, None)
