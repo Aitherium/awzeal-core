@@ -617,10 +617,21 @@ __global__ void k_f32_to_bf16_tc(const float * __restrict__ src, uint16_t * __re
     if (i < n) dst[i] = d_f32_to_bf16_rn(src[i]);
 }
 
-/* 1 warp (32 lanes) per block_q4_K (256 weights) -> coalesced BF16 slab [M, K]. */
-__global__ void k_dequant_q4k_to_bf16(
+__global__ void k_f32_to_fp16_tc(const float * __restrict__ src, __half * __restrict__ dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = src[i];
+        if (v > 65504.0f) v = 65504.0f;
+        else if (v < -65504.0f) v = -65504.0f;
+        dst[i] = __float2half(v);
+    }
+}
+
+/* 1 warp (32 lanes) per block_q4_K (256 weights) -> coalesced FP16 slab [M, K].
+ * Uses FP16 (10-bit mantissa) instead of BF16 (7-bit) for ~8x tighter prefill parity. */
+__global__ void k_dequant_q4k_to_fp16(
     const block_q4_K * __restrict__ W,
-    uint16_t * __restrict__ out,
+    __half * __restrict__ out,
     size_t total_blks
 ) {
     const int wid = threadIdx.x >> 5;
@@ -628,7 +639,7 @@ __global__ void k_dequant_q4k_to_bf16(
     const size_t gwarp = (size_t)blockIdx.x * WARPS_PER_BLK + (size_t)wid;
     if (gwarp >= total_blks) return;
     const block_q4_K *blk = W + gwarp;
-    uint16_t *dst = out + (gwarp << 8);
+    __half *dst = out + (gwarp << 8);
     const float d   = d_fp16(__ldg(&blk->d));
     const float min = d_fp16(__ldg(&blk->dmin));
     #pragma unroll
@@ -639,15 +650,15 @@ __global__ void k_dequant_q4k_to_bf16(
         const float d1 = d * (float)sc1, mm1 = min * (float)m1;
         const float d2 = d * (float)sc2, mm2 = min * (float)m2;
         const uint8_t qv = __ldg(&blk->qs[g * 32 + lane]);
-        dst[g * 64 + lane]      = d_f32_to_bf16_rn(d1 * (float)(qv & 0x0F) - mm1);
-        dst[g * 64 + 32 + lane] = d_f32_to_bf16_rn(d2 * (float)(qv >> 4)   - mm2);
+        dst[g * 64 + lane]      = __float2half(d1 * (float)(qv & 0x0F) - mm1);
+        dst[g * 64 + 32 + lane] = __float2half(d2 * (float)(qv >> 4)   - mm2);
     }
 }
 
-/* 1 warp (32 lanes) per block_q6_K (256 weights) -> coalesced BF16 slab [M, K]. */
-__global__ void k_dequant_q6k_to_bf16(
+/* 1 warp (32 lanes) per block_q6_K (256 weights) -> coalesced FP16 slab [M, K]. */
+__global__ void k_dequant_q6k_to_fp16(
     const block_q6_K * __restrict__ W,
-    uint16_t * __restrict__ out,
+    __half * __restrict__ out,
     size_t total_blks
 ) {
     const int wid = threadIdx.x >> 5;
@@ -655,7 +666,7 @@ __global__ void k_dequant_q6k_to_bf16(
     const size_t gwarp = (size_t)blockIdx.x * WARPS_PER_BLK + (size_t)wid;
     if (gwarp >= total_blks) return;
     const block_q6_K *blk = W + gwarp;
-    uint16_t *dst = out + (gwarp << 8);
+    __half *dst = out + (gwarp << 8);
     const float d = d_fp16(__ldg(&blk->d));
     const int is = lane >> 4;
     #pragma unroll
@@ -671,10 +682,10 @@ __global__ void k_dequant_q6k_to_bf16(
         const float w3 = d * (float)(sc[is + 4] * ((int)((ql0 >> 4)   | (((qhv >> 4) & 3) << 4)) - 32));
         const float w4 = d * (float)(sc[is + 6] * ((int)((ql1 >> 4)   | (((qhv >> 6) & 3) << 4)) - 32));
         const int kh = half * 128 + lane;
-        dst[kh +  0] = d_f32_to_bf16_rn(w1);
-        dst[kh + 32] = d_f32_to_bf16_rn(w2);
-        dst[kh + 64] = d_f32_to_bf16_rn(w3);
-        dst[kh + 96] = d_f32_to_bf16_rn(w4);
+        dst[kh +  0] = __float2half(w1);
+        dst[kh + 32] = __float2half(w2);
+        dst[kh + 64] = __float2half(w3);
+        dst[kh + 96] = __float2half(w4);
     }
 }
 
@@ -3110,13 +3121,14 @@ static void launch_gemm_prefill_tc(
     const float alpha = scale;
     const float beta  = 0.0f;
     if (wtype == GGML_F32 && M >= 256 && K >= 1024) {
+        /* Exact FP32 compute (not TF32) so MoE router top-k selection stays deterministic. */
         if (cublasGemmEx(
                 e->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 M, B, K,
                 &alpha, W, CUDA_R_32F, K,
                 X, CUDA_R_32F, K,
                 &beta, Y, CUDA_R_32F, M,
-                CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
             return;
         }
         launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
@@ -3143,7 +3155,9 @@ static void launch_gemm_prefill_tc(
     }
     if ((wtype == GGML_Q4_K || wtype == GGML_Q6_K) && M >= 512 && K >= 1024 && (K & 255) == 0) {
         const size_t x_elems = (size_t)B * (size_t)K;
-        k_f32_to_bf16_tc<<<(unsigned)((x_elems + 255u) >> 8), 256, 0, st>>>(X, e->d_tc_x_bf16, x_elems);
+        __half *x_fp16 = (__half *)e->d_tc_x_bf16;
+        __half *w_fp16 = (__half *)e->d_tc_w_bf16;
+        k_f32_to_fp16_tc<<<(unsigned)((x_elems + 255u) >> 8), 256, 0, st>>>(X, x_fp16, x_elems);
         const int nb = K >> 8;
         int m_slab = (int)((size_t)Q4_TC_W_SLAB_ELEMS / (size_t)K);
         if (m_slab < 1) m_slab = 1;
@@ -3153,17 +3167,17 @@ static void launch_gemm_prefill_tc(
             size_t total_blks = (size_t)m_cur * (size_t)nb;
             unsigned grid = (unsigned)((total_blks + (size_t)WARPS_PER_BLK - 1u) / (size_t)WARPS_PER_BLK);
             if (wtype == GGML_Q4_K) {
-                k_dequant_q4k_to_bf16<<<grid, tpb, 0, st>>>(
-                    (const block_q4_K *)W + (size_t)m0 * (size_t)nb, e->d_tc_w_bf16, total_blks);
+                k_dequant_q4k_to_fp16<<<grid, tpb, 0, st>>>(
+                    (const block_q4_K *)W + (size_t)m0 * (size_t)nb, w_fp16, total_blks);
             } else {
-                k_dequant_q6k_to_bf16<<<grid, tpb, 0, st>>>(
-                    (const block_q6_K *)W + (size_t)m0 * (size_t)nb, e->d_tc_w_bf16, total_blks);
+                k_dequant_q6k_to_fp16<<<grid, tpb, 0, st>>>(
+                    (const block_q6_K *)W + (size_t)m0 * (size_t)nb, w_fp16, total_blks);
             }
             if (cublasGemmEx(
                     e->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                     m_cur, B, K,
-                    &alpha, e->d_tc_w_bf16, CUDA_R_16BF, K,
-                    e->d_tc_x_bf16, CUDA_R_16BF, K,
+                    &alpha, w_fp16, CUDA_R_16F, K,
+                    x_fp16, CUDA_R_16F, K,
                     &beta, Y + m0, CUDA_R_32F, M,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                 launch_gemm_b(W, wtype, X, Y, M, K, B, scale, st);
