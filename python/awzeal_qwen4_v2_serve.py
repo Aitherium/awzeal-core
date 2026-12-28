@@ -201,7 +201,25 @@ def _make_tool_call(name: str, args_val: Any) -> dict[str, Any]:
     }
 
 
-def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
+def _extract_offered_tool_names(tools: Any) -> Optional[set[str]]:
+    """Return the set of tool names offered in an OpenAI `tools` payload, or None when unrestricted."""
+    if not tools or not isinstance(tools, list):
+        return None
+    names: set[str] = set()
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = str(fn.get("name") or "").strip()
+        if name:
+            names.add(name)
+    return names if names else None
+
+
+def _parse_xml_function_blocks(
+    text: str,
+    allowed_tool_names: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
     """Parse one or more `<function=name><parameter=k>v</parameter></function>` blocks into OpenAI tool_calls."""
     matches = list(_FUNC_BLOCK_RE.finditer(text))
     if not matches and "<function=" in text and "</parameter>" in text:
@@ -212,6 +230,8 @@ def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
     for fm in matches:
         fn_name = fm.group(1).strip()
         if not fn_name:
+            continue
+        if allowed_tool_names is not None and fn_name not in allowed_tool_names:
             continue
         body = fm.group(2)
         p_matches = list(_PARAM_SAFE_RE.finditer(body))
@@ -229,6 +249,8 @@ def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
             fn_name = im.group(1).strip()
             if not fn_name:
                 continue
+            if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                continue
             params = {}
             for pm in _INVOKE_PARAM_RE.finditer(im.group(2)):
                 key = pm.group(1).strip()
@@ -238,7 +260,10 @@ def _parse_xml_function_blocks(text: str) -> list[dict[str, Any]]:
     return calls
 
 
-def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
+def _parse_single_tool_block(
+    inner: str,
+    allowed_tool_names: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
     """Parse a single `<tool_call>` body: JSON, bracketed `[name]\\n{json}`, or XML `<function=...>`."""
     trimmed = inner.strip()
     if not trimmed:
@@ -248,7 +273,10 @@ def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
     try:
         obj = json.loads(trimmed)
         if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
-            return [_make_tool_call(obj["name"].strip(), obj.get("arguments", {}))]
+            fn_name = obj["name"].strip()
+            if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                return []
+            return [_make_tool_call(fn_name, obj.get("arguments", {}))]
     except Exception:
         pass
 
@@ -257,6 +285,8 @@ def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
         close_br = trimmed.find("]")
         fn_name = trimmed[1:close_br].strip()
         if fn_name and _BRACKET_NAME_RE.match(fn_name):
+            if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                return []
             after = trimmed[close_br + 1:].strip()
             if not after:
                 return [_make_tool_call(fn_name, {})]
@@ -269,7 +299,7 @@ def _parse_single_tool_block(inner: str) -> list[dict[str, Any]]:
 
     # 3. Qwen / AitherZeal XML format: <function=name> or <invoke name="name">
     if "<function=" in trimmed.lower() or "<invoke" in trimmed.lower():
-        return _parse_xml_function_blocks(trimmed)
+        return _parse_xml_function_blocks(trimmed, allowed_tool_names=allowed_tool_names)
 
     return []
 
@@ -365,9 +395,16 @@ class _Qwen4StreamFilter:
     Protects literal `<think>` and `<tool_call>` tags written in ordinary prose from
     swallowing the rest of an answer, and tracks dropped/unparseable tool-call payloads."""
 
-    def __init__(self, *, in_think: bool = False, parse_tools: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        in_think: bool = False,
+        parse_tools: bool = False,
+        allowed_tool_names: Optional[set[str]] = None,
+    ) -> None:
         self.in_think = bool(in_think)
         self.parse_tools = bool(parse_tools)
+        self.allowed_tool_names = set(allowed_tool_names) if allowed_tool_names is not None else None
         self._think_buf = ""
         self._content_buf = ""
         self._strip_leading_ws = False
@@ -422,15 +459,20 @@ class _Qwen4StreamFilter:
                     self._tool_buf = ""
                     self._in_tool_closer = None
                     inner = full_block
-                    if inner.lower().startswith("<tool_call>") and inner.lower().endswith("</tool_call>"):
+                    is_wrapped = inner.lower().startswith("<tool_call>")
+                    if is_wrapped and inner.lower().endswith("</tool_call>"):
                         inner = inner[len("<tool_call>"):-len("</tool_call>")]
                     parsed = (
-                        _parse_single_tool_block(inner)
-                        if full_block.lower().startswith("<tool_call>")
-                        else _parse_xml_function_blocks(full_block)
+                        _parse_single_tool_block(inner, allowed_tool_names=self.allowed_tool_names)
+                        if is_wrapped
+                        else _parse_xml_function_blocks(full_block, allowed_tool_names=self.allowed_tool_names)
                     )
                     if parsed:
                         self._strip_leading_ws = True
+                    elif not is_wrapped and self.allowed_tool_names is not None:
+                        # Bare <function=name>...</function> or <invoke ...> for an unoffered tool:
+                        # preserve literal prose rather than emitting or faulting on a bogus tool call.
+                        self._emit_content(out, full_block)
                     elif _looks_like_tool_payload(full_block):
                         self.dropped_tool_calls += 1
                         self._strip_leading_ws = True
@@ -441,6 +483,21 @@ class _Qwen4StreamFilter:
                 if self._in_tool_closer in ("</function>", "</invoke>"):
                     gt = self._tool_buf.find(">")
                     if gt != -1:
+                        if self.allowed_tool_names is not None:
+                            open_hdr = self._tool_buf[:gt + 1]
+                            hdr_name: Optional[str] = None
+                            if open_hdr.lower().startswith("<function="):
+                                hdr_name = open_hdr[len("<function="):-1].strip()
+                            else:
+                                m_inv = re.match(r'<invoke\s+name=["\']([^"\']+)["\']\s*>$', open_hdr, re.IGNORECASE)
+                                if m_inv:
+                                    hdr_name = m_inv.group(1).strip()
+                            if hdr_name is not None and hdr_name not in self.allowed_tool_names:
+                                literal = self._tool_buf
+                                self._tool_buf = ""
+                                self._in_tool_closer = None
+                                self._emit_content(out, literal)
+                                continue
                         after_gt = self._tool_buf[gt + 1:].lstrip()
                         if after_gt:
                             al = after_gt.lower()
@@ -533,7 +590,9 @@ class _Qwen4StreamFilter:
 
 
 def _extract_reasoning_and_tool_calls_detailed(
-    text: str, parse_tools: bool
+    text: str,
+    parse_tools: bool,
+    allowed_tool_names: Optional[set[str]] = None,
 ) -> tuple[str, str, list[dict[str, Any]], int]:
     reasoning_parts: list[str] = []
     cleaned = text
@@ -574,7 +633,7 @@ def _extract_reasoning_and_tool_calls_detailed(
         # 1. Paired <tool_call>...</tool_call> blocks (JSON, bracketed, or XML <function=...>)
         def _keep_tc(m: re.Match) -> str:
             nonlocal dropped_tool_calls
-            parsed = _parse_single_tool_block(m.group(1))
+            parsed = _parse_single_tool_block(m.group(1), allowed_tool_names=allowed_tool_names)
             if parsed:
                 tool_calls.extend(parsed)
                 return ""
@@ -589,7 +648,10 @@ def _extract_reasoning_and_tool_calls_detailed(
         if not tool_calls and "<function=" in cleaned.lower():
             def _keep_fn(m: re.Match) -> str:
                 nonlocal dropped_tool_calls
-                parsed = _parse_xml_function_blocks(m.group(0))
+                fn_name = m.group(1).strip()
+                if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                    return m.group(0)
+                parsed = _parse_xml_function_blocks(m.group(0), allowed_tool_names=allowed_tool_names)
                 if parsed:
                     tool_calls.extend(parsed)
                     return ""
@@ -601,7 +663,10 @@ def _extract_reasoning_and_tool_calls_detailed(
         if not tool_calls and "<invoke" in cleaned.lower():
             def _keep_inv(m: re.Match) -> str:
                 nonlocal dropped_tool_calls
-                parsed = _parse_xml_function_blocks(m.group(0))
+                fn_name = m.group(1).strip()
+                if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                    return m.group(0)
+                parsed = _parse_xml_function_blocks(m.group(0), allowed_tool_names=allowed_tool_names)
                 if parsed:
                     tool_calls.extend(parsed)
                     return ""
@@ -622,7 +687,9 @@ def _extract_reasoning_and_tool_calls_detailed(
                 matched = False
                 open_br = prefix.rfind("[")
                 if open_br != -1:
-                    parsed = _parse_single_tool_block(prefix[open_br:])
+                    parsed = _parse_single_tool_block(
+                        prefix[open_br:], allowed_tool_names=allowed_tool_names
+                    )
                     if parsed:
                         out_parts.append(prefix[:open_br])
                         tool_calls.extend(parsed)
@@ -639,7 +706,9 @@ def _extract_reasoning_and_tool_calls_detailed(
             tail_block = cleaned[oi:]
             if "</tool_call>" not in tail_block.lower() and _looks_like_tool_payload(tail_block):
                 inner_tail = tail_block[len("<tool_call>"):].strip()
-                parsed_tail = _parse_single_tool_block(inner_tail)
+                parsed_tail = _parse_single_tool_block(
+                    inner_tail, allowed_tool_names=allowed_tool_names
+                )
                 if parsed_tail:
                     tool_calls.extend(parsed_tail)
                     cleaned = cleaned[:oi]
@@ -659,7 +728,12 @@ def _extract_reasoning_and_tool_calls_detailed(
                 r_clean = _TOOL_CALL_RE.sub(_keep_tc, r_clean)
                 if not tool_calls and "<function=" in r_clean.lower():
                     def _keep_r_fn(m: re.Match) -> str:
-                        parsed = _parse_xml_function_blocks(m.group(0))
+                        fn_name = m.group(1).strip()
+                        if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                            return m.group(0)
+                        parsed = _parse_xml_function_blocks(
+                            m.group(0), allowed_tool_names=allowed_tool_names
+                        )
                         if parsed:
                             tool_calls.extend(parsed)
                             return ""
@@ -667,7 +741,12 @@ def _extract_reasoning_and_tool_calls_detailed(
                     r_clean = _FUNC_BLOCK_RE.sub(_keep_r_fn, r_clean)
                 if not tool_calls and "<invoke" in r_clean.lower():
                     def _keep_r_inv(m: re.Match) -> str:
-                        parsed = _parse_xml_function_blocks(m.group(0))
+                        fn_name = m.group(1).strip()
+                        if allowed_tool_names is not None and fn_name not in allowed_tool_names:
+                            return m.group(0)
+                        parsed = _parse_xml_function_blocks(
+                            m.group(0), allowed_tool_names=allowed_tool_names
+                        )
                         if parsed:
                             tool_calls.extend(parsed)
                             return ""
@@ -682,8 +761,14 @@ def _extract_reasoning_and_tool_calls_detailed(
     return final_clean, "\n\n".join(reasoning_parts).strip(), tool_calls, dropped_tool_calls
 
 
-def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
-    cleaned, reasoning, tool_calls, _dropped = _extract_reasoning_and_tool_calls_detailed(text, parse_tools)
+def _extract_reasoning_and_tool_calls(
+    text: str,
+    parse_tools: bool,
+    allowed_tool_names: Optional[set[str]] = None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    cleaned, reasoning, tool_calls, _dropped = _extract_reasoning_and_tool_calls_detailed(
+        text, parse_tools, allowed_tool_names=allowed_tool_names
+    )
     return cleaned, reasoning, tool_calls
 
 
@@ -3380,8 +3465,9 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     self._send_json(503, {"error": err_msg})
                     return
                 raw_text = stats.get("text", "")
+                allowed_tool_names = _extract_offered_tool_names(tools)
                 cleaned, reasoning, parsed_calls, dropped_calls = _extract_reasoning_and_tool_calls_detailed(
-                    raw_text, bool(tools)
+                    raw_text, bool(tools), allowed_tool_names=allowed_tool_names
                 )
                 msg_obj: dict[str, Any] = {"role": "assistant", "content": cleaned}
                 if reasoning:
@@ -3458,12 +3544,14 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             err_msg: Optional[str] = None
             full_streamed: List[str] = []
             client_gone = False
+            allowed_tool_names = _extract_offered_tool_names(tools)
             stream_filter = (
                 None
                 if is_raw_completion
                 else _Qwen4StreamFilter(
                     in_think=bool(enable_thinking),
                     parse_tools=bool(tools),
+                    allowed_tool_names=allowed_tool_names,
                 )
             )
             while True:
@@ -3554,7 +3642,9 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             dropped_calls = 0
             if tools:
                 raw_text = "".join(full_streamed) or stats.get("text", "")
-                _c, _r, parsed_calls, dropped_calls = _extract_reasoning_and_tool_calls_detailed(raw_text, True)
+                _c, _r, parsed_calls, dropped_calls = _extract_reasoning_and_tool_calls_detailed(
+                    raw_text, True, allowed_tool_names=allowed_tool_names
+                )
                 if stream_filter is not None and stream_filter.dropped_tool_calls > dropped_calls:
                     dropped_calls = stream_filter.dropped_tool_calls
                 if parsed_calls:
@@ -3713,7 +3803,14 @@ def main() -> int:
                     help="Compatibility flag with llama.cpp (awzeal always defaults LoRA scale to 0.0)")
     ap.add_argument("--api-key", default=os.environ.get("AWZEAL_API_KEY", ""),
                     help="Optional Bearer API key required on /v1/* and control endpoints (env AWZEAL_API_KEY)")
+    ap.add_argument("--deterministic", "--no-prefill-tc", dest="deterministic", action="store_true",
+                    default=(os.environ.get("AWZEAL_DETERMINISTIC", "0").strip() not in ("", "0")),
+                    help="Disable FP16/BF16 TensorCore prefill (sets AWZEAL_DETERMINISTIC=1, AWZEAL_PREFILL_TC=0) "
+                         "for bit-exact FP32 temp=0 parity across prefill chunk boundaries and releases")
     args = ap.parse_args()
+    if args.deterministic:
+        os.environ["AWZEAL_DETERMINISTIC"] = "1"
+        os.environ["AWZEAL_PREFILL_TC"] = "0"
     if args.kv_3fs_dir:
         os.environ["AWZEAL_3FS_KV_DIR"] = args.kv_3fs_dir
         os.environ["AWZEAL_3FS_KV_MAX_MB"] = str(args.kv_3fs_max_mb)
