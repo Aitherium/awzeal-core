@@ -4113,7 +4113,11 @@ int32_t q4_prefill_chunk(
     if (compute_last_logits) {
         cudaMemcpyAsync(&next_tok, e->d_out_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
     }
-    cudaStreamSynchronize(e->stream);
+    cudaError_t err = cudaStreamSynchronize(e->stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[awzeal-qwen4-v2] q4_prefill_chunk CUDA error: %s\n", cudaGetErrorString(err));
+        return -50;
+    }
     return next_tok;
 }
 
@@ -4178,7 +4182,11 @@ int q4_batch_decode(
     if (out_logits_opt) {
         cudaMemcpyAsync(out_logits_opt, e->d_logits, (size_t)B * Q4_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, e->stream);
     }
-    cudaStreamSynchronize(e->stream);
+    cudaError_t err = cudaStreamSynchronize(e->stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[awzeal-qwen4-v2] q4_batch_decode CUDA error: %s\n", cudaGetErrorString(err));
+        return -50;
+    }
     memcpy(out_greedy, e->h_out_toks, (size_t)B * sizeof(int32_t));
     return 0;
 }
@@ -4258,7 +4266,11 @@ int q4_batch_decode_sampled(
 #endif
 
     cudaMemcpyAsync(e->h_out_toks, e->d_out_toks, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
-    cudaStreamSynchronize(e->stream);
+    cudaError_t err = cudaStreamSynchronize(e->stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[awzeal-qwen4-v2] q4_batch_decode_sampled CUDA error: %s\n", cudaGetErrorString(err));
+        return -50;
+    }
     memcpy(out_toks, e->h_out_toks, (size_t)B * sizeof(int32_t));
     return 0;
 }
@@ -4402,7 +4414,11 @@ int32_t q4_prefill_mm_chunk(
     if (compute_last_logits) {
         cudaMemcpyAsync(&next_tok, e->d_out_toks, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
     }
-    cudaStreamSynchronize(e->stream);
+    cudaError_t err = cudaStreamSynchronize(e->stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[awzeal-qwen4-v2] q4_prefill_mm_chunk CUDA error: %s\n", cudaGetErrorString(err));
+        return -50;
+    }
     return next_tok;
 }
 

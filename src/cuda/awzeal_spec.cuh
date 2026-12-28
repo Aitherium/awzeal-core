@@ -661,7 +661,7 @@ static void run_forward_spec(Q4Engine *e, SpecCtx *sc, int B) {
             e->d_router, L->ffn_gate_inp_shexp, e->d_cur, e->d_topk_ids, e->d_topk_w, e->d_sh_gate,
             e->n_exp, e->moe_top_k, e->moe_eq4_rescale);
         SPEC_PROF_MARK(7);
-        q4_launch_moe_routed_and_shared(e, L, B, mch, st);
+        q4_launch_moe_routed_and_shared(e, L, il, B, mch, st);
 
         SPEC_PROF_MARK(8);
         k_hc_combine_b<<<dim3(Q4_E / 256, B), 256, 0, st>>>(
@@ -1103,7 +1103,7 @@ int32_t q4_spec_self_draft_step(void *handle, int slot, int32_t tok, int pos,
         if (top_k_exp < Q4_TOPK)
             k_spec_truncate_topk<<<1, 1, 0, st>>>(e->d_topk_ids, e->d_topk_w, 1, top_k_exp);
 
-        q4_launch_moe_routed_and_shared(e, L, 1, 1, st);
+        q4_launch_moe_routed_and_shared(e, L, il, 1, 1, st);
 
         k_hc_combine_b<<<dim3(Q4_E / 256, 1), 256, 0, st>>>(
             e->d_res_hc, e->d_blk_out, e->d_lo_inj, Q4_E, Q4_HC, Q4_HC_LR + Q4_HC, Q4_HC_LR);

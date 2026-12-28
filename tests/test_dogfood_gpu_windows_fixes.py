@@ -323,6 +323,8 @@ def test_g12_awzeal_qwen4_v2_def_exports_all_q4_symbols() -> None:
         REPO_ROOT / "src" / "cuda" / "awzeal_prefix_kv.cuh",
         REPO_ROOT / "src" / "cuda" / "awzeal_mtp.cuh",
         REPO_ROOT / "src" / "cuda" / "awzeal_dflash2.cuh",
+        REPO_ROOT / "src" / "cuda" / "awzeal_spec.cuh",
+        REPO_ROOT / "src" / "cuda" / "awzeal_qwen4_v2_unified.cu",
     ]
     source_syms = _extract_extern_c_defs(cu_files, skip_ifdefs={"AWZEAL_KV_TAP"})
     q4_syms = {s for s in source_syms if s.startswith("q4_")}

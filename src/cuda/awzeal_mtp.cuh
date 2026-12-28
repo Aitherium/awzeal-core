@@ -43,7 +43,13 @@
 #define MTP_B40_SPLITS 32
 #define MTP_MAX_STEPS  8
 #define MTP_MAX_DRAFTS 7
-#define MTP_MAX_B      16
+#ifndef MTP_MAX_B
+#ifdef Q4_MAX_B
+#define MTP_MAX_B      Q4_MAX_B
+#else
+#define MTP_MAX_B      64
+#endif
+#endif
 #define MTP_SPLITS     16
 #define MTP_DEF_KV_WIN 20480
 #define MTP_FULL_VOCAB 248320
@@ -356,7 +362,7 @@ __global__ void k_mtp_gemm_q8_b(
     }
 }
 
-static inline void mtp_launch_q8_b(
+static inline void mtp_launch_q8_b_tile(
     const block_q8_0 *W, const float *X, const float *res_h, const float *step_row,
     float *Y, int M, int K, int B, int accum_into_y, cudaStream_t st
 ) {
@@ -366,6 +372,23 @@ static inline void mtp_launch_q8_b(
     else if (B <= 4) k_mtp_gemm_q8_b<4> <<<blocks, tpb, 0, st>>>(W, X, res_h, step_row, Y, M, K, B, accum_into_y);
     else if (B <= 8) k_mtp_gemm_q8_b<8> <<<blocks, tpb, 0, st>>>(W, X, res_h, step_row, Y, M, K, B, accum_into_y);
     else             k_mtp_gemm_q8_b<16><<<blocks, tpb, 0, st>>>(W, X, res_h, step_row, Y, M, K, B, accum_into_y);
+}
+
+static inline void mtp_launch_q8_b(
+    const block_q8_0 *W, const float *X, const float *res_h, const float *step_row,
+    float *Y, int M, int K, int B, int accum_into_y, cudaStream_t st
+) {
+    for (int off = 0; off < B; off += 16) {
+        int b_sub = (B - off > 16) ? 16 : (B - off);
+        mtp_launch_q8_b_tile(
+            W,
+            X + (size_t)off * K,
+            res_h ? (res_h + (size_t)off * M) : nullptr,
+            step_row,
+            Y + (size_t)off * M,
+            M, K, b_sub, accum_into_y, st
+        );
+    }
 }
 
 /* Single-stream RMSNorm [B, 2048] + optional fused FWHT-512 output [B, 2048].
@@ -1739,9 +1762,10 @@ static inline void q4_mtp_slot_reset_hook(Q4Engine *e, int slot) {
 }
 
 /* Hook 2: called inside q4_prefill_chunk right after run_forward_b(e, B, 1, slot, logits_mode) */
-static inline void q4_mtp_on_prefill_subchunk(Q4Engine *e, int slot, int sub_start_pos, const int32_t *sub_toks, int B) {
-    MtpCtx *mc = (MtpCtx *)e->mtp;
-    if (!mc || !mc->ready || B <= 0 || slot < 0 || slot >= e->n_slots) return;
+static inline void q4_mtp_on_prefill_subchunk_slice(
+    Q4Engine *e, MtpCtx *mc, int slot, int sub_start_pos, const int32_t *sub_toks,
+    const float *d_res_hc_slice, int B
+) {
     cudaStream_t st = e->stream;
     MtpSlotHost *ms = &mc->slots[slot];
     const size_t h_dim = mc->is_blk40 ? (size_t)Q4_HC_DIM : (size_t)MTP_E;
@@ -1756,10 +1780,13 @@ static inline void q4_mtp_on_prefill_subchunk(Q4Engine *e, int slot, int sub_sta
     const float *d_sub_h = nullptr;
     if (mc->is_blk40) {
         /* blk.40 consumes the raw 4-stream HC residual e->d_res_hc [B, 8192] directly (zero HC collapse overhead!). */
-        d_sub_h = e->d_res_hc;
+        d_sub_h = d_res_hc_slice;
     } else {
         float *d_tmp = mc->d_hc_gate;
+        float *saved_res_hc = e->d_res_hc;
+        e->d_res_hc = (float *)d_res_hc_slice;
         mtp_compute_target_h_from_res_hc(e, mc, B, d_tmp);
+        e->d_res_hc = saved_res_hc;
         d_sub_h = d_tmp;
     }
 
@@ -1796,6 +1823,26 @@ static inline void q4_mtp_on_prefill_subchunk(Q4Engine *e, int slot, int sub_sta
         cudaMemcpyAsync(mc->d_batch_pos,  mc->h_batch_pos,  (size_t)n_pairs * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         mtp_populate_kv_batch(e, mc, slot, n_pairs);
         ms->eagle_kv_pos = sub_start_pos + B - 1;
+    }
+}
+
+static inline void q4_mtp_on_prefill_subchunk(Q4Engine *e, int slot, int sub_start_pos, const int32_t *sub_toks, int B) {
+    MtpCtx *mc = (MtpCtx *)e->mtp;
+    if (!mc || !mc->ready || B <= 0 || slot < 0 || slot >= e->n_slots) return;
+    if (B <= MTP_MAX_B) {
+        q4_mtp_on_prefill_subchunk_slice(e, mc, slot, sub_start_pos, sub_toks, e->d_res_hc, B);
+        return;
+    }
+    int done = 0;
+    while (done < B) {
+        if (done > 0) cudaStreamSynchronize(e->stream);
+        int sb = B - done;
+        if (sb > MTP_MAX_B) sb = MTP_MAX_B;
+        q4_mtp_on_prefill_subchunk_slice(
+            e, mc, slot, sub_start_pos + done, sub_toks + done,
+            e->d_res_hc + (size_t)done * Q4_HC_DIM, sb
+        );
+        done += sb;
     }
 }
 
@@ -2292,7 +2339,11 @@ int q4_mtp_propose(
         mtp_launch_draft_chain(e, mc, 1);
         cudaMemcpyAsync(mc->h_out_drafts, mc->d_out_drafts, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(mc->h_out_probs,  mc->d_out_probs,  sizeof(float),   cudaMemcpyDeviceToHost, st);
-        if (mtp_sync_stream_fast(mc, st) != cudaSuccess) return 0;
+        cudaError_t err1 = mtp_sync_stream_fast(mc, st);
+        if (err1 != cudaSuccess) {
+            fprintf(stderr, "[awzeal-mtp] propose stage1 CUDA error: %s\n", cudaGetErrorString(err1));
+            return 0;
+        }
 
         ms->eagle_kv_pos = target_pos;
         mc->n_propose_calls++;
@@ -2307,7 +2358,11 @@ int q4_mtp_propose(
             mtp_launch_tail_chain(e, mc, d_cap);
             cudaMemcpyAsync(mc->h_out_drafts + 1, mc->d_out_drafts + 1, (size_t)(d_cap - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(mc->h_out_probs  + 1, mc->d_out_probs  + 1, (size_t)(d_cap - 1) * sizeof(float),   cudaMemcpyDeviceToHost, st);
-            if (mtp_sync_stream_fast(mc, st) != cudaSuccess) return 0;
+            cudaError_t err2 = mtp_sync_stream_fast(mc, st);
+            if (err2 != cudaSuccess) {
+                fprintf(stderr, "[awzeal-mtp] propose stage2 CUDA error: %s\n", cudaGetErrorString(err2));
+                return 0;
+            }
             n_exec = d_cap;
             float p1 = mc->h_out_probs[1];
             if (p1 < 0.20f) {
@@ -2342,7 +2397,11 @@ int q4_mtp_propose(
 
         cudaMemcpyAsync(mc->h_out_drafts, mc->d_out_drafts, (size_t)d * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(mc->h_out_probs,  mc->d_out_probs,  (size_t)d * sizeof(float),   cudaMemcpyDeviceToHost, st);
-        if (mtp_sync_stream_fast(mc, st) != cudaSuccess) return 0;
+        cudaError_t errf = mtp_sync_stream_fast(mc, st);
+        if (errf != cudaSuccess) {
+            fprintf(stderr, "[awzeal-mtp] propose fixed CUDA error: %s\n", cudaGetErrorString(errf));
+            return 0;
+        }
 
         ms->eagle_kv_pos = target_pos;
         mc->n_propose_calls++;

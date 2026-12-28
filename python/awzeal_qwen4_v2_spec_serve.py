@@ -270,6 +270,8 @@ class SpecScheduler(base._ContinuousBatchScheduler):
         c_ple = self._c_spec_ple
         n_ple = len(ple)
         c_ple[:n_ple] = ple
+        if hasattr(eng, "prepare_ple_carray"):
+            eng.prepare_ple_carray(c_ple, n_ple)
         t0 = time.perf_counter()
         n = lib.q4_spec_step(eng.handle, r.slot, c_toks, pos, kw, eng.ple_ptr,
                              c_ple, eff_temp, r.top_p, rng_counter, self._spec_emit)
@@ -445,6 +447,8 @@ class SpecScheduler(base._ContinuousBatchScheduler):
                         base_p = bi * eng.ple_n_heads
                         for j, rv in enumerate(prows):
                             c_ple_b[base_p + j] = rv
+                    if hasattr(eng, "prepare_ple_carray"):
+                        eng.prepare_ple_carray(c_ple_b, batch_len * eng.ple_n_heads)
                     t_step0 = time.perf_counter()
                     if use_host_sample:
                         if self._host_logits_b is None:
