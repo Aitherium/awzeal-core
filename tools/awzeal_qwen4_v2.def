@@ -101,10 +101,28 @@ EXPORTS
     q4_route_stats_get
     q4_route_stats_reset
     q4_routing_graph_slots_used
+    q4_sam_append
+    q4_sam_create
+    q4_sam_free
+    q4_sam_load_idioms
+    q4_sam_propose
+    q4_sam_reset
     q4_sample_last_gpu
     q4_set_moe_routing
     q4_set_n_experts
     q4_set_ple_type
     q4_set_slot_rope_delta
     q4_slot_reset
+    q4_spec_commit
+    q4_spec_dump_state
+    q4_spec_free
+    q4_spec_get_logits
+    q4_spec_init
+    q4_spec_self_draft_step
+    q4_spec_state_floats
+    q4_spec_stats
+    q4_spec_step
+    q4_spec_verify
     q4_step
+    q4_unified_abi
+    q4_unified_features

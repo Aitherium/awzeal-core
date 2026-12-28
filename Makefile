@@ -173,6 +173,12 @@ $(BUILD)/libawzeal_stillness.so: src/stillness/awzeal_stillness.c src/cuda/awzea
 $(BUILD)/test_stillness_parity: tests/stillness/test_stillness_parity.c $(BUILD)/libawzeal_stillness.so | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -Isrc -o $@ tests/stillness/test_stillness_parity.c -L$(BUILD) -lawzeal_stillness $(RPATH_ORIGIN) -lm
 
+# Unified AitherZeal-35B library (Prefix-KV + CoW + MTP + Speculative Decode + LB2B)
+$(BUILD)/libawzeal_qwen4_v2.so: src/cuda/awzeal_qwen4_v2_unified.cu src/cuda/awzeal_qwen4_v2.cu \
+                                src/cuda/awzeal_prefix_kv.cuh src/cuda/awzeal_mtp.cuh \
+                                src/cuda/awzeal_spec.cuh | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DAWZEAL_PREFIX_KV_BUILD=1 -DAWZEAL_DET_TOPK=1 -o $@ $< -lcublas
+
 $(BUILD)/libawzeal_%.so: src/cuda/awzeal_%.cu | $(BUILD)
 	@if grep -q 'NvInfer' $<; then \
 	  echo $(NVCC) $(NVCC_FLAGS) -I$(TRT_INC) -o $@ $< -L$(TRT_LIB) $(TRT_LDLIB) -lcublas; \
