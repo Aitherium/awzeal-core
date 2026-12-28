@@ -34,7 +34,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore[import-not-found]
+except ImportError as _np_exc:  # pragma: no cover - exercised by unit test via monkeypatch
+    raise ImportError(
+        "Loading --lora GGUF adapters requires numpy. Install it with: pip install numpy"
+    ) from _np_exc
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3

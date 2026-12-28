@@ -326,9 +326,35 @@ def _trailing_tag_prefix_len(text: str, tags: tuple[str, ...]) -> int:
     return max_hold
 
 
+def _looks_like_tool_payload(raw_buf: str) -> bool:
+    """Return True if a buffered tool-tag block looks like an actual tool-call payload (JSON/XML/bracketed),
+    rather than literal prose mentioning `<tool_call>`."""
+    s = (raw_buf or "").strip()
+    low = s.lower()
+    if low.startswith("<tool_call>"):
+        inner = s[len("<tool_call>"):].strip()
+        if inner.lower().endswith("</tool_call>"):
+            inner = inner[:-len("</tool_call>")].strip()
+        if not inner:
+            return False
+        il = inner.lower()
+        return (
+            inner.startswith("{")
+            or inner.startswith("[")
+            or "<function=" in il
+            or "<invoke" in il
+        )
+    if low.startswith("<function=") or low.startswith("<invoke"):
+        return ">" in s
+    return False
+
+
 class _Qwen4StreamFilter:
     """Stateful SSE stream filter separating `<think>...</think>` into `reasoning_content`
-    and keeping `<tool_call>` / `<function=` / `<invoke` blocks out of `delta.content`."""
+    and keeping `<tool_call>` / `<function=` / `<invoke` blocks out of `delta.content`.
+
+    Protects literal `<think>` and `<tool_call>` tags written in ordinary prose from
+    swallowing the rest of an answer, and tracks dropped/unparseable tool-call payloads."""
 
     def __init__(self, *, in_think: bool = False, parse_tools: bool = False) -> None:
         self.in_think = bool(in_think)
@@ -338,6 +364,14 @@ class _Qwen4StreamFilter:
         self._strip_leading_ws = False
         self._in_tool_closer: Optional[str] = None
         self._tool_buf = ""
+        self._emitted_content = False
+        self.dropped_tool_calls = 0
+
+    def _emit_content(self, out: list[dict[str, str]], text: str) -> None:
+        if text:
+            if text.strip():
+                self._emitted_content = True
+            out.append({"content": text})
 
     def feed(self, delta: str) -> list[dict[str, str]]:
         if not delta:
@@ -373,10 +407,26 @@ class _Qwen4StreamFilter:
                 low = self._tool_buf.lower()
                 ci = low.find(self._in_tool_closer)
                 if ci != -1:
-                    rem = self._tool_buf[ci + len(self._in_tool_closer):]
+                    block_end = ci + len(self._in_tool_closer)
+                    full_block = self._tool_buf[:block_end]
+                    rem = self._tool_buf[block_end:]
                     self._tool_buf = ""
                     self._in_tool_closer = None
-                    self._strip_leading_ws = True
+                    inner = full_block
+                    if inner.lower().startswith("<tool_call>") and inner.lower().endswith("</tool_call>"):
+                        inner = inner[len("<tool_call>"):-len("</tool_call>")]
+                    parsed = (
+                        _parse_single_tool_block(inner)
+                        if full_block.lower().startswith("<tool_call>")
+                        else _parse_xml_function_blocks(full_block)
+                    )
+                    if parsed:
+                        self._strip_leading_ws = True
+                    elif _looks_like_tool_payload(full_block):
+                        self.dropped_tool_calls += 1
+                        self._strip_leading_ws = True
+                    else:
+                        self._emit_content(out, full_block)
                     pending = rem
                     continue
                 break
@@ -403,14 +453,20 @@ class _Qwen4StreamFilter:
                     found_tag = tg
             if found_idx != -1:
                 before = self._content_buf[:found_idx]
-                if before:
-                    out.append({"content": before})
                 after = self._content_buf[found_idx + len(found_tag):]
                 self._content_buf = ""
                 if found_tag == "<think>":
-                    self.in_think = True
-                    pending = after
+                    if self._emitted_content or before.strip():
+                        self._emit_content(out, before + found_tag)
+                        pending = after
+                    else:
+                        if before:
+                            self._emit_content(out, before)
+                        self.in_think = True
+                        pending = after
                 else:
+                    if before:
+                        self._emit_content(out, before)
                     closer = "</tool_call>"
                     for op, cl in _STREAM_TOOL_CLOSERS:
                         if op == found_tag:
@@ -424,7 +480,7 @@ class _Qwen4StreamFilter:
             hold = _trailing_tag_prefix_len(self._content_buf, tags)
             safe_n = len(self._content_buf) - hold
             if safe_n > 0:
-                out.append({"content": self._content_buf[:safe_n]})
+                self._emit_content(out, self._content_buf[:safe_n])
                 self._content_buf = self._content_buf[safe_n:]
             break
         return out
@@ -434,25 +490,43 @@ class _Qwen4StreamFilter:
         if self.in_think and self._think_buf:
             out.append({"reasoning_content": self._think_buf})
             self._think_buf = ""
+        if self._in_tool_closer is not None and self._tool_buf:
+            if _looks_like_tool_payload(self._tool_buf):
+                self.dropped_tool_calls += 1
+            else:
+                self._emit_content(out, self._tool_buf)
+            self._tool_buf = ""
+            self._in_tool_closer = None
         if self._in_tool_closer is None and self._content_buf:
             txt = self._content_buf.lstrip("\r\n") if self._strip_leading_ws else self._content_buf
             if txt:
-                out.append({"content": txt})
+                self._emit_content(out, txt)
             self._content_buf = ""
         return out
 
 
-def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
+def _extract_reasoning_and_tool_calls_detailed(
+    text: str, parse_tools: bool
+) -> tuple[str, str, list[dict[str, Any]], int]:
     reasoning_parts: list[str] = []
     cleaned = text
+    dropped_tool_calls = 0
 
-    def _keep_think(m: re.Match) -> str:
-        part = m.group(1).strip()
-        if part:
-            reasoning_parts.append(part)
-        return ""
+    # Only extract leading `<think>...</think>` blocks at turn start so literal `<think>`
+    # mentions inside ordinary prose never get stripped or swallow trailing content.
+    while True:
+        lead = cleaned.lstrip()
+        if not lead.lower().startswith("<think>"):
+            break
+        m = _THINK_BLOCK_RE.match(lead)
+        if m:
+            part = m.group(1).strip()
+            if part:
+                reasoning_parts.append(part)
+            cleaned = lead[m.end():]
+            continue
+        break
 
-    cleaned = _THINK_BLOCK_RE.sub(_keep_think, cleaned)
     low_clean = cleaned.lower()
     end_idx = low_clean.find("</think>")
     start_idx = low_clean.find("<think>")
@@ -462,7 +536,7 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
         if part:
             reasoning_parts.append(part)
         cleaned = cleaned[end_idx + len("</think>"):]
-    elif start_idx != -1 and "</think>" not in low_clean:
+    elif start_idx != -1 and "</think>" not in low_clean and cleaned[:start_idx].strip() == "":
         part = cleaned[start_idx + len("<think>"):].strip()
         if part:
             reasoning_parts.append(part)
@@ -472,9 +546,13 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
     if parse_tools:
         # 1. Paired <tool_call>...</tool_call> blocks (JSON, bracketed, or XML <function=...>)
         def _keep_tc(m: re.Match) -> str:
+            nonlocal dropped_tool_calls
             parsed = _parse_single_tool_block(m.group(1))
             if parsed:
                 tool_calls.extend(parsed)
+                return ""
+            if _looks_like_tool_payload(m.group(0)):
+                dropped_tool_calls += 1
                 return ""
             return m.group(0)
 
@@ -483,21 +561,25 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
         # 2. Bare `<function=name>...</function>` or `<invoke name="...">...</invoke>` outside `<tool_call>`
         if not tool_calls and "<function=" in cleaned.lower():
             def _keep_fn(m: re.Match) -> str:
+                nonlocal dropped_tool_calls
                 parsed = _parse_xml_function_blocks(m.group(0))
                 if parsed:
                     tool_calls.extend(parsed)
                     return ""
-                return m.group(0)
+                dropped_tool_calls += 1
+                return ""
 
             cleaned = _FUNC_BLOCK_RE.sub(_keep_fn, cleaned)
 
         if not tool_calls and "<invoke" in cleaned.lower():
             def _keep_inv(m: re.Match) -> str:
+                nonlocal dropped_tool_calls
                 parsed = _parse_xml_function_blocks(m.group(0))
                 if parsed:
                     tool_calls.extend(parsed)
                     return ""
-                return m.group(0)
+                dropped_tool_calls += 1
+                return ""
 
             cleaned = _INVOKE_BLOCK_RE.sub(_keep_inv, cleaned)
 
@@ -524,12 +606,25 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
             out_parts.append(cur)
             cleaned = "".join(out_parts)
 
-        # 4. Strip any orphaned closing `</tool_call>` tags when tool calls were extracted
+        # 4. Detect unclosed/truncated `<tool_call>` payloads at EOF
+        if not tool_calls and "<tool_call>" in cleaned.lower():
+            oi = cleaned.lower().rfind("<tool_call>")
+            tail_block = cleaned[oi:]
+            if "</tool_call>" not in tail_block.lower() and _looks_like_tool_payload(tail_block):
+                inner_tail = tail_block[len("<tool_call>"):].strip()
+                parsed_tail = _parse_single_tool_block(inner_tail)
+                if parsed_tail:
+                    tool_calls.extend(parsed_tail)
+                    cleaned = cleaned[:oi]
+                else:
+                    dropped_tool_calls += 1
+                    cleaned = cleaned[:oi]
+
+        # 5. Strip any orphaned closing `</tool_call>` tags when tool calls were extracted
         if tool_calls and "</tool_call>" in cleaned.lower():
             cleaned = re.sub(r"</tool_call>", "", cleaned, flags=re.IGNORECASE)
 
-        # 5. Rescue complete tool calls emitted inside `<think>` (e.g. if `reasoning_budget`
-        #    cut right after a `<tool_call>` or the model placed the call inside its thought block).
+        # 6. Rescue complete tool calls emitted inside `<think>`
         if not tool_calls and reasoning_parts:
             new_reasoning: list[str] = []
             for r_part in reasoning_parts:
@@ -556,7 +651,13 @@ def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str
             if tool_calls:
                 reasoning_parts = new_reasoning
 
-    return cleaned.strip() if (reasoning_parts or tool_calls) else cleaned, "\n\n".join(reasoning_parts).strip(), tool_calls
+    final_clean = cleaned.strip() if (reasoning_parts or tool_calls or dropped_tool_calls) else cleaned
+    return final_clean, "\n\n".join(reasoning_parts).strip(), tool_calls, dropped_tool_calls
+
+
+def _extract_reasoning_and_tool_calls(text: str, parse_tools: bool) -> tuple[str, str, list[dict[str, Any]]]:
+    cleaned, reasoning, tool_calls, _dropped = _extract_reasoning_and_tool_calls_detailed(text, parse_tools)
+    return cleaned, reasoning, tool_calls
 
 
 def _sample_from_logits(
@@ -2642,17 +2743,76 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _check_auth(self, path: str) -> bool:
+        def _is_loopback_origin(self, origin: str) -> bool:
+            o = origin.strip().lower().rstrip("/")
+            if not o:
+                return True
+            allowed_extra = {
+                x.strip().lower().rstrip("/")
+                for x in os.environ.get("AWZEAL_ALLOW_CORS_ORIGINS", "").split(",")
+                if x.strip()
+            }
+            if o in allowed_extra:
+                return True
+            return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", o))
+
+        def _check_auth(self, path: str, *, is_mutation: bool = False) -> bool:
             expected = getattr(sched, "api_key", "") or ""
+            auth = str(self.headers.get("Authorization") or "").strip()
+            has_valid_bearer = (
+                bool(expected)
+                and auth.lower().startswith("bearer ")
+                and hmac.compare_digest(auth[7:].strip(), expected)
+            )
+            # Browser CSRF guard (active even when --api-key is unset): reject foreign Origin /
+            # cross-site fetch headers and browser simple-request Content-Types on mutating endpoints.
+            if not has_valid_bearer:
+                origin = str(self.headers.get("Origin") or "").strip()
+                if origin and not self._is_loopback_origin(origin):
+                    self._send_json(
+                        403,
+                        {
+                            "error": {
+                                "code": "forbidden_origin",
+                                "type": "permission_error",
+                                "message": f"Cross-origin request from {origin!r} rejected.",
+                            }
+                        },
+                    )
+                    return False
+                sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_fetch == "cross-site":
+                    self._send_json(
+                        403,
+                        {
+                            "error": {
+                                "code": "forbidden_cross_site",
+                                "type": "permission_error",
+                                "message": "Cross-site browser request rejected.",
+                            }
+                        },
+                    )
+                    return False
+                if is_mutation:
+                    ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+                        self._send_json(
+                            415,
+                            {
+                                "error": {
+                                    "code": "unsupported_media_type",
+                                    "type": "invalid_request_error",
+                                    "message": "Content-Type: application/json required.",
+                                }
+                            },
+                        )
+                        return False
             if not expected:
                 return True
             if path in ("/health", "/healthz") and os.environ.get("AWZEAL_AUTH_HEALTH", "0") != "1":
                 return True
-            auth = str(self.headers.get("Authorization") or "").strip()
-            if auth.lower().startswith("bearer "):
-                token = auth[7:].strip()
-                if hmac.compare_digest(token, expected):
-                    return True
+            if has_valid_bearer:
+                return True
             self._send_json(
                 401,
                 {
@@ -2679,7 +2839,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 pkv_obj = getattr(sched, "_pkv", None)
                 pf_snap_fn = getattr(sched, "prefill_progress_snapshot", None)
                 self._send_json(
-                    200,
+                    503 if cuda_err else 200,
                     {
                         "status": "degraded" if cuda_err else "ok",
                         "cuda_healthy": cuda_err is None,
@@ -2842,7 +3002,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
         def do_POST(self) -> None:
             eng = sched.engine
             path = self.path.split("?", 1)[0]
-            if not self._check_auth(path):
+            if not self._check_auth(path, is_mutation=True):
                 return
             eng = sched.engine
             if path in ("/v1/gpu/drain", "/v1/gpu/lease", "/v1/gpu/release"):
@@ -3193,7 +3353,9 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     self._send_json(503, {"error": err_msg})
                     return
                 raw_text = stats.get("text", "")
-                cleaned, reasoning, parsed_calls = _extract_reasoning_and_tool_calls(raw_text, bool(tools))
+                cleaned, reasoning, parsed_calls, dropped_calls = _extract_reasoning_and_tool_calls_detailed(
+                    raw_text, bool(tools)
+                )
                 msg_obj: dict[str, Any] = {"role": "assistant", "content": cleaned}
                 if reasoning:
                     msg_obj["reasoning_content"] = reasoning
@@ -3201,6 +3363,13 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 if parsed_calls:
                     msg_obj["tool_calls"] = parsed_calls
                     finish_reason = "tool_calls"
+                elif dropped_calls > 0:
+                    finish_reason = "tool_call_parse_error"
+                    print(
+                        f"[awzeal-qwen4-v2] WARNING: dropped {dropped_calls} unparseable tool call(s) on {cid}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 choice_obj: dict[str, Any] = (
                     {"index": 0, "text": raw_text, "finish_reason": finish_reason}
                     if is_raw_completion
@@ -3208,39 +3377,39 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 )
                 if stats.get("token_logprobs") is not None:
                     choice_obj["logprobs"] = {"content": stats["token_logprobs"]}
-                self._send_json(
-                    200,
-                    {
-                        "id": cid,
-                        "object": "text_completion" if is_raw_completion else "chat.completion",
-                        "created": created,
-                        "model": sched.model_id,
-                        "choices": [choice_obj],
-                        "lora_applied": stats.get("lora_applied") or [],
-                        "usage": {
-                            "prompt_tokens": stats.get("prompt_tokens", 0),
-                            "completion_tokens": stats.get("completion_tokens", 0),
-                            "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
-                            "prompt_tokens_details": {
-                                "cached_tokens": int(stats.get("cached_tokens", 0)),
-                            },
-                        },
-                        "timings": {
-                            "cache_n": int(stats.get("cached_tokens", 0)),
-                            "prompt_ms": stats.get("prefill_ms", 0.0),
-                            "predicted_ms": stats.get("decode_ms", 0.0),
-                            "predicted_per_second": stats.get("decode_tps", 0.0),
-                            **(
-                                {
-                                    "vision_encode_ms": stats.get("vision_encode_ms", 0.0),
-                                    "vision_tokens": stats.get("vision_tokens", 0),
-                                }
-                                if stats.get("vision_tokens", 0) > 0
-                                else {}
-                            ),
+                resp_body: dict[str, Any] = {
+                    "id": cid,
+                    "object": "text_completion" if is_raw_completion else "chat.completion",
+                    "created": created,
+                    "model": sched.model_id,
+                    "choices": [choice_obj],
+                    "lora_applied": stats.get("lora_applied") or [],
+                    "usage": {
+                        "prompt_tokens": stats.get("prompt_tokens", 0),
+                        "completion_tokens": stats.get("completion_tokens", 0),
+                        "total_tokens": stats.get("prompt_tokens", 0) + stats.get("completion_tokens", 0),
+                        "prompt_tokens_details": {
+                            "cached_tokens": int(stats.get("cached_tokens", 0)),
                         },
                     },
-                )
+                    "timings": {
+                        "cache_n": int(stats.get("cached_tokens", 0)),
+                        "prompt_ms": stats.get("prefill_ms", 0.0),
+                        "predicted_ms": stats.get("decode_ms", 0.0),
+                        "predicted_per_second": stats.get("decode_tps", 0.0),
+                        **(
+                            {
+                                "vision_encode_ms": stats.get("vision_encode_ms", 0.0),
+                                "vision_tokens": stats.get("vision_tokens", 0),
+                            }
+                            if stats.get("vision_tokens", 0) > 0
+                            else {}
+                        ),
+                    },
+                }
+                if dropped_calls > 0:
+                    resp_body["tool_call_parse_errors"] = dropped_calls
+                self._send_json(200, resp_body)
                 return
 
             # Streaming SSE (concurrent across all N slots!)
@@ -3355,9 +3524,12 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                         return
 
             finish_reason = stats.get("finish_reason", "stop")
+            dropped_calls = 0
             if tools:
                 raw_text = "".join(full_streamed) or stats.get("text", "")
-                _c, _r, parsed_calls = _extract_reasoning_and_tool_calls(raw_text, True)
+                _c, _r, parsed_calls, dropped_calls = _extract_reasoning_and_tool_calls_detailed(raw_text, True)
+                if stream_filter is not None and stream_filter.dropped_tool_calls > dropped_calls:
+                    dropped_calls = stream_filter.dropped_tool_calls
                 if parsed_calls:
                     finish_reason = "tool_calls"
                     for idx, tc in enumerate(parsed_calls):
@@ -3374,8 +3546,15 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             return
+                elif dropped_calls > 0:
+                    finish_reason = "tool_call_parse_error"
+                    print(
+                        f"[awzeal-qwen4-v2] WARNING: dropped {dropped_calls} unparseable tool call(s) on {cid}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-            final_chunk = {
+            final_chunk: dict[str, Any] = {
                 "id": cid,
                 "object": "chat.completion.chunk",
                 "created": created,
@@ -3404,6 +3583,8 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     ),
                 },
             }
+            if dropped_calls > 0:
+                final_chunk["tool_call_parse_errors"] = dropped_calls
             try:
                 self.wfile.write(f"data: {json.dumps(final_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 self.wfile.flush()
