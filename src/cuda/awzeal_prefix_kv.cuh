@@ -1423,19 +1423,14 @@ int q4_pkv_import_entry(void *handle, const void *src, size_t len) {
         }
     }
 
+    /* Reclaim oldest L1 prefix entries if needed so long L2 blobs can always import cleanly. */
+    if (e->free_top < hdr.n_pages) {
+        pkv_reclaim_free_pages(e, hdr.n_pages, -1);
+    }
+    if (e->free_top < hdr.n_pages) return -3;
+
     const int victim = pkv_pick_victim(s, hdr.is_anchor);
     if (victim < 0) return -6;
-
-    /* Count pages available after evicting victim (fail closed if insufficient free pages) */
-    int avail_pages = e->free_top;
-    if (s->ent[victim].used) {
-        for (int i = 0; i < s->ent[victim].n_pages; i++) {
-            const int32_t ph = s->ent[victim].pages[i];
-            if (ph >= 0 && ph < e->max_pages && s->extra_ref[ph] <= 0) avail_pages++;
-        }
-    }
-    if (avail_pages < hdr.n_pages) return -3;
-
     if (s->ent[victim].used) {
         pkv_entry_free(e, &s->ent[victim]);
         s->n_evicts++;

@@ -192,10 +192,20 @@ fn handle_health(state: &AppState) -> Response<RespBody> {
         snap.last_prefill_tps
     };
 
+    let kv_pool_critical = snap.kv_pages_total < 64
+        || (snap.kv_pages_total > 0 && snap.kv_pages_used >= snap.kv_pages_total && active_slots == 0);
+    let kv_pool_healthy = !kv_pool_critical && snap.kv_pages_total >= info.n_slots.max(1) * 32;
+    let http_status = if kv_pool_critical {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+
     json_response(
-        StatusCode::OK,
+        http_status,
         &json!({
-            "status": "ok",
+            "status": if kv_pool_critical { "degraded" } else { "ok" },
+            "kv_pool_healthy": kv_pool_healthy,
             "engine": info.engine_name,
             "runtime": "rust-awzeal-d",
             "model": sched.model_id,

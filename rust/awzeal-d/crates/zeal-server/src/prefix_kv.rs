@@ -4,8 +4,12 @@
 //! and in-flight leader/follower deduplication on the dedicated GPU scheduler thread.
 
 use crate::backend::MoeRoutingConfig;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 pub const PKV_PAGE: usize = 64;
 
@@ -105,6 +109,46 @@ fn pkv_mix(mut h: u64, v: u64) -> u64 {
     h
 }
 
+#[inline]
+pub fn pkv_seed_hash(lora_key: u64) -> u64 {
+    if lora_key == 0 {
+        0
+    } else {
+        pkv_mix(0x4C6F_5241_504B_5601, lora_key)
+    }
+}
+
+/// Chained 64-token block hash matching `pkv_hash_block()` in `src/cuda/awzeal_prefix_kv.cuh` bit-for-bit.
+#[inline]
+pub fn pkv_hash_block(prev: u64, block: &[i32]) -> u64 {
+    debug_assert_eq!(block.len(), PKV_PAGE);
+    let mut h = pkv_mix(prev, 0xA17E_5EED);
+    for &t in block {
+        h = pkv_mix(h, (t as u32) as u64);
+    }
+    h
+}
+
+/// Deterministic 24-byte L2 3FS-KV blob key scoped by `(model_sig, prefix_len, chained_block_hash)`.
+#[inline]
+pub fn pkv_l2_blob_key(model_sig: u64, prefix_len: usize, block_hash: u64) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(b"PKV1");
+    out[4..12].copy_from_slice(&model_sig.to_le_bytes());
+    out[12..16].copy_from_slice(&(prefix_len as u32).to_le_bytes());
+    out[16..24].copy_from_slice(&block_hash.to_le_bytes());
+    out
+}
+
+/// Deterministic 16-byte L2 3FS-KV radix root key `(model_sig, first_block_hash)`.
+#[inline]
+pub fn pkv_l2_root_key(model_sig: u64, first_block_hash: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&model_sig.to_le_bytes());
+    out[8..16].copy_from_slice(&first_block_hash.to_le_bytes());
+    out
+}
+
 /// Canonical 64-bit Prefix-KV fingerprint for active per-request LoRA scales.
 /// Returns `0` when no adapter has non-zero scale (base model).
 /// Matches `pkv_compute_slot_lora_key()` in `src/cuda/awzeal_prefix_kv.cuh` bit-for-bit.
@@ -158,10 +202,76 @@ pub fn compute_pkv_key(
     if h == 0 { 2 } else { h }
 }
 
+/// Result delivered by a background L2 3FS-KV read worker thread.
+pub type L2FetchResult = Result<Option<Vec<u8>>, String>;
+
+/// In-flight non-blocking L2 3FS-KV NVMe read handle attached to a prefilling request
+/// so active GPU decode slots never stall while disk I/O runs.
+#[derive(Clone)]
+pub struct PendingL2Rehydrate {
+    pub prefix_len: usize,
+    pub lora_key: u64,
+    pub fallback_l1: Option<(usize, i32)>,
+    pub started_at: Instant,
+    rx: Arc<Mutex<Option<Receiver<L2FetchResult>>>>,
+}
+
+impl std::fmt::Debug for PendingL2Rehydrate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingL2Rehydrate")
+            .field("prefix_len", &self.prefix_len)
+            .field("lora_key", &self.lora_key)
+            .field("fallback_l1", &self.fallback_l1)
+            .finish()
+    }
+}
+
+impl PendingL2Rehydrate {
+    pub fn new(
+        prefix_len: usize,
+        lora_key: u64,
+        fallback_l1: Option<(usize, i32)>,
+        rx: Receiver<L2FetchResult>,
+    ) -> Self {
+        Self {
+            prefix_len,
+            lora_key,
+            fallback_l1,
+            started_at: Instant::now(),
+            rx: Arc::new(Mutex::new(Some(rx))),
+        }
+    }
+
+    pub fn try_take(&self) -> Option<L2FetchResult> {
+        let mut guard = self.rx.lock();
+        let rx = guard.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                *guard = None;
+                Some(res)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *guard = None;
+                Some(Err("L2 read worker disconnected".to_string()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L2PollOutcome {
+    /// Background NVMe read is still in flight; scheduler should run other active slots.
+    Pending,
+    /// Request is ready to proceed with prefill (`restored_tokens == 0` on fallback miss).
+    Ready(usize),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PrefixKvReqState {
     pub snaps: BTreeSet<usize>,
     pub wait_leader: Option<(u64, usize)>, // (leader_seq_no, shared_boundary_pos)
+    pub pending_l2: Option<PendingL2Rehydrate>,
     pub cached_tokens: usize,
     /// Optional upper bound on snapshot positions (set when `recall_context` is active so
     /// turn-local ephemeral recall tokens never pollute the shared Prefix-KV radix tree).
@@ -192,6 +302,8 @@ pub struct PrefixKvPolicyStats {
     pub anchor_insert_fail: u64,
     pub anchor_hits: u64,
     pub anchor_hit_tokens: u64,
+    pub l2_hits: u64,
+    pub l2_hit_tokens: u64,
 }
 
 pub trait PrefixKvOps {
@@ -203,6 +315,42 @@ pub trait PrefixKvOps {
     fn pkv_restore(&mut self, entry_id: i32, slot: usize) -> i32;
     fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32;
     fn pkv_stats(&self) -> Option<[i64; 16]>;
+    /// Optional synchronous L2 NVMe/3FS rehydration fallback (used by tests / non-async backends).
+    fn pkv_l2_rehydrate(
+        &mut self,
+        _ids: &[i32],
+        _max_p: usize,
+        _min_p: usize,
+        _lora_key: u64,
+    ) -> Option<(usize, i32)> {
+        None
+    }
+    /// Optional non-blocking L2 probe + background NVMe read launcher.
+    /// Runs only an in-memory index check on the GPU thread and offloads disk I/O to a worker thread.
+    fn pkv_l2_start_rehydrate(
+        &mut self,
+        _ids: &[i32],
+        _max_p: usize,
+        _min_p: usize,
+        _lora_key: u64,
+        _fallback_l1: Option<(usize, i32)>,
+    ) -> Option<PendingL2Rehydrate> {
+        None
+    }
+    /// Import a background-fetched L2 blob into GPU L1 on the GPU thread (fast H2D DMA only).
+    fn pkv_l2_import_blob(
+        &mut self,
+        _blob: &[u8],
+        _expected_p: usize,
+        _lora_key: u64,
+        _io_elapsed_ms: f64,
+    ) -> Option<i32> {
+        None
+    }
+    /// Optional L2 NVMe/3FS tier telemetry JSON object surfaced under `prefix_kv.l2_3fs`.
+    fn pkv_l2_stats(&self) -> Option<Value> {
+        None
+    }
 }
 
 pub struct PrefillView<'a> {
@@ -398,14 +546,70 @@ impl PrefixKvPolicy {
             return 0;
         }
         let max_p = prompt_ids.len() - 1;
-        let Some((p, ent)) = backend.pkv_lookup(&prompt_ids[..max_p], max_p, lora_key) else {
+        let l1 = backend.pkv_lookup(&prompt_ids[..max_p], max_p, lora_key);
+        let l1_p = l1.map(|(p, _)| p).unwrap_or(0);
+        let min_l2_p = l1_p.max(*prefill_pos);
+        if max_p >= min_l2_p + PKV_PAGE {
+            if let Some(pending) =
+                backend.pkv_l2_start_rehydrate(&prompt_ids[..max_p], max_p, min_l2_p, lora_key, l1)
+            {
+                state.pending_l2 = Some(pending);
+                state.wait_leader = None;
+                return 0;
+            }
+        }
+        let (p, ent, from_l2) = if max_p >= min_l2_p + PKV_PAGE {
+            if let Some((lp, lent)) =
+                backend.pkv_l2_rehydrate(&prompt_ids[..max_p], max_p, min_l2_p, lora_key)
+            {
+                if lp > min_l2_p {
+                    (lp, lent, true)
+                } else if let Some((p1, e1)) = l1 {
+                    (p1, e1, false)
+                } else {
+                    return 0;
+                }
+            } else if let Some((p1, e1)) = l1 {
+                (p1, e1, false)
+            } else {
+                return 0;
+            }
+        } else if let Some((p1, e1)) = l1 {
+            (p1, e1, false)
+        } else {
             return 0;
         };
+        self.apply_restored_entry(
+            backend,
+            slot,
+            prompt_ids,
+            prefill_pos,
+            hist,
+            state,
+            p,
+            ent,
+            from_l2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restored_entry<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        prompt_ids: &[i32],
+        prefill_pos: &mut usize,
+        hist: &mut Vec<i32>,
+        state: &mut PrefixKvReqState,
+        p: usize,
+        ent: i32,
+        from_l2: bool,
+    ) -> usize {
         if p <= *prefill_pos {
             return 0;
         }
         let rp = backend.pkv_restore(ent, slot);
-        if rp as usize != p {
+        if rp <= 0 || rp as usize != p {
             return 0;
         }
         *prefill_pos = p;
@@ -416,11 +620,77 @@ impl PrefixKvPolicy {
         state.snaps.retain(|&s| s > p);
         self.stats.hits += 1;
         self.stats.hit_tokens += p as u64;
+        if from_l2 {
+            self.stats.l2_hits += 1;
+            self.stats.l2_hit_tokens += p as u64;
+        }
         if (p % PKV_PAGE) != 0 || self.anchor_entries.contains(&ent) {
             self.stats.anchor_hits += 1;
             self.stats.anchor_hit_tokens += p as u64;
         }
         p
+    }
+
+    /// Poll an in-flight async L2 rehydration without blocking the GPU scheduler thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_pending_l2<B: PrefixKvOps + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        slot: usize,
+        lora_key: u64,
+        prompt_ids: &[i32],
+        prefill_pos: &mut usize,
+        hist: &mut Vec<i32>,
+        state: &mut PrefixKvReqState,
+    ) -> L2PollOutcome {
+        let Some(pending) = state.pending_l2.clone() else {
+            return L2PollOutcome::Ready(0);
+        };
+        let Some(fetch_res) = pending.try_take() else {
+            return L2PollOutcome::Pending;
+        };
+        state.pending_l2 = None;
+        let io_ms = pending.started_at.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(Some(blob)) = fetch_res {
+            if let Some(ent) = backend.pkv_l2_import_blob(&blob, pending.prefix_len, lora_key, io_ms)
+            {
+                let restored = self.apply_restored_entry(
+                    backend,
+                    slot,
+                    prompt_ids,
+                    prefill_pos,
+                    hist,
+                    state,
+                    pending.prefix_len,
+                    ent,
+                    true,
+                );
+                if restored > 0 {
+                    return L2PollOutcome::Ready(restored);
+                }
+            }
+        }
+        if let Some((p1, _)) = pending.fallback_l1 {
+            if p1 > *prefill_pos && prompt_ids.len() > 1 {
+                let max_p = prompt_ids.len() - 1;
+                if let Some((lp, lent)) = backend.pkv_lookup(&prompt_ids[..max_p], max_p, lora_key)
+                {
+                    let restored = self.apply_restored_entry(
+                        backend,
+                        slot,
+                        prompt_ids,
+                        prefill_pos,
+                        hist,
+                        state,
+                        lp,
+                        lent,
+                        false,
+                    );
+                    return L2PollOutcome::Ready(restored);
+                }
+            }
+        }
+        L2PollOutcome::Ready(0)
     }
 
     /// Called immediately after slot assignment & reset.
@@ -441,6 +711,7 @@ impl PrefixKvPolicy {
     ) -> (usize, Option<(u64, usize)>) {
         state.snaps.clear();
         state.wait_leader = None;
+        state.pending_l2 = None;
         state.cached_tokens = 0;
         state.pending_anchor = None;
         state.anchor_snapped.clear();
@@ -458,7 +729,7 @@ impl PrefixKvPolicy {
         }
 
         let restored = self.try_restore(backend, slot, lora_key, prompt_ids, prefill_pos, hist, state);
-        if restored > 0 {
+        if restored > 0 || state.pending_l2.is_some() {
             return (restored, None);
         }
         if n <= self.min_tokens {
@@ -637,9 +908,17 @@ impl PrefixKvPolicy {
             "policy_anchor_hit_tokens".into(),
             json!(self.stats.anchor_hit_tokens),
         );
+        obj.insert("policy_l2_hits".into(), json!(self.stats.l2_hits));
+        obj.insert(
+            "policy_l2_hit_tokens".into(),
+            json!(self.stats.l2_hit_tokens),
+        );
         obj.insert("anchors_enabled".into(), json!(self.anchors_enabled()));
         obj.insert("anchor_token_ids".into(), json!(self.anchor_token_ids));
         obj.insert("min_tokens".into(), json!(self.min_tokens));
+        if let Some(l2) = backend.pkv_l2_stats() {
+            obj.insert("l2_3fs".into(), l2);
+        }
         Value::Object(obj)
     }
 }
@@ -1287,5 +1566,111 @@ mod tests {
         assert_eq!(pkv.admit(&mut backend, 10, 1, false, 0, &toks, &mut p0, &mut h0, &mut s0, &[]).0, 0);
         let (mut p1, mut h1, mut s1) = (0, Vec::new(), PrefixKvReqState::default());
         assert_eq!(pkv.admit(&mut backend, 11, 1, false, k_lora, &toks, &mut p1, &mut h1, &mut s1, &[]).0, 75);
+    }
+
+    #[test]
+    fn pkv_l2_rehydrates_on_l1_miss_and_beats_shorter_l1_hit() {
+        struct L2DummyPkv {
+            l1: Vec<(u64, Vec<i32>, usize)>,
+            l2: Vec<(u64, Vec<i32>, usize)>,
+            rehydrates: usize,
+        }
+        impl PrefixKvOps for L2DummyPkv {
+            fn pkv_enabled(&self) -> bool { true }
+            fn pkv_lora_keyed(&self) -> bool { true }
+            fn pkv_lookup(&self, ids: &[i32], max_p: usize, lora_key: u64) -> Option<(usize, i32)> {
+                let mut best: Option<(usize, i32)> = None;
+                for (idx, (lk, toks, p)) in self.l1.iter().enumerate() {
+                    if *lk == lora_key && *p <= max_p && ids.len() >= *p && ids[..*p] == toks[..*p]
+                        && best.map(|(bp, _)| *p > bp).unwrap_or(true) {
+                        best = Some((*p, idx as i32));
+                    }
+                }
+                best
+            }
+            fn pkv_restore(&mut self, entry_id: i32, _slot: usize) -> i32 {
+                self.l1.get(entry_id as usize).map(|(_, _, p)| *p as i32).unwrap_or(0)
+            }
+            fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
+                self.l1.push((lora_key, ids[..p].to_vec(), p));
+                (self.l1.len() - 1) as i32
+            }
+            fn pkv_stats(&self) -> Option<[i64; 16]> { None }
+            fn pkv_l2_rehydrate(&mut self, ids: &[i32], max_p: usize, min_p: usize, lora_key: u64) -> Option<(usize, i32)> {
+                let mut best: Option<(usize, Vec<i32>)> = None;
+                for (lk, toks, p) in &self.l2 {
+                    if *lk == lora_key && *p > min_p && *p <= max_p && ids.len() >= *p && ids[..*p] == toks[..*p]
+                        && best.as_ref().map(|(bp, _)| *p > *bp).unwrap_or(true) {
+                        best = Some((*p, toks.clone()));
+                    }
+                }
+                let (p, toks) = best?;
+                self.rehydrates += 1;
+                self.l1.push((lora_key, toks, p));
+                Some((p, (self.l1.len() - 1) as i32))
+            }
+            fn pkv_l2_stats(&self) -> Option<Value> {
+                Some(json!({ "enabled": true, "rehydrate_hits": self.rehydrates }))
+            }
+        }
+        let prompt: Vec<i32> = (0..300).collect();
+        let mut backend = L2DummyPkv {
+            l1: vec![(0, prompt[..128].to_vec(), 128)],
+            l2: vec![(0, prompt[..256].to_vec(), 256)],
+            rehydrates: 0,
+        };
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let (mut pos, mut hist, mut st) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit, _) = pkv.admit(&mut backend, 1, 0, false, 0, &prompt, &mut pos, &mut hist, &mut st, &[]);
+        assert_eq!(hit, 256);
+        assert_eq!(pkv.stats.l2_hits, 1);
+        assert_eq!(pkv.stats.l2_hit_tokens, 256);
+        let stats = pkv.stats_json(&backend);
+        assert_eq!(stats["policy_l2_hits"], json!(1));
+        assert_eq!(stats["l2_3fs"]["enabled"], json!(true));
+    }
+
+    #[test]
+    fn pkv_async_l2_rehydrate_yields_until_ready_then_restores() {
+        struct AsyncL2Dummy {
+            l1: Vec<(u64, Vec<i32>, usize)>,
+            tx_hold: Option<std::sync::mpsc::Sender<L2FetchResult>>,
+        }
+        impl PrefixKvOps for AsyncL2Dummy {
+            fn pkv_enabled(&self) -> bool { true }
+            fn pkv_lora_keyed(&self) -> bool { true }
+            fn pkv_lookup(&self, _ids: &[i32], _max_p: usize, _lk: u64) -> Option<(usize, i32)> { None }
+            fn pkv_restore(&mut self, entry_id: i32, _slot: usize) -> i32 {
+                self.l1.get(entry_id as usize).map(|(_, _, p)| *p as i32).unwrap_or(0)
+            }
+            fn pkv_insert(&mut self, _slot: usize, ids: &[i32], p: usize, lk: u64) -> i32 {
+                self.l1.push((lk, ids[..p].to_vec(), p));
+                (self.l1.len() - 1) as i32
+            }
+            fn pkv_stats(&self) -> Option<[i64; 16]> { None }
+            fn pkv_l2_start_rehydrate(
+                &mut self, _ids: &[i32], _max_p: usize, _min_p: usize, lora_key: u64, fallback_l1: Option<(usize, i32)>,
+            ) -> Option<PendingL2Rehydrate> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.tx_hold = Some(tx);
+                Some(PendingL2Rehydrate::new(256, lora_key, fallback_l1, rx))
+            }
+            fn pkv_l2_import_blob(&mut self, _blob: &[u8], expected_p: usize, lora_key: u64, _io_ms: f64) -> Option<i32> {
+                self.l1.push((lora_key, vec![0; expected_p], expected_p));
+                Some((self.l1.len() - 1) as i32)
+            }
+        }
+        let prompt: Vec<i32> = (0..300).collect();
+        let mut backend = AsyncL2Dummy { l1: Vec::new(), tx_hold: None };
+        let mut pkv = PrefixKvPolicy::new(true, 128);
+        let (mut pos, mut hist, mut st) = (0, Vec::new(), PrefixKvReqState::default());
+        let (hit, _) = pkv.admit(&mut backend, 1, 0, false, 0, &prompt, &mut pos, &mut hist, &mut st, &[]);
+        assert_eq!(hit, 0);
+        assert!(st.pending_l2.is_some());
+        assert_eq!(pkv.poll_pending_l2(&mut backend, 0, 0, &prompt, &mut pos, &mut hist, &mut st), L2PollOutcome::Pending);
+        backend.tx_hold.take().unwrap().send(Ok(Some(vec![1, 2, 3, 4]))).unwrap();
+        assert_eq!(pkv.poll_pending_l2(&mut backend, 0, 0, &prompt, &mut pos, &mut hist, &mut st), L2PollOutcome::Ready(256));
+        assert_eq!(pos, 256);
+        assert_eq!(pkv.stats.l2_hits, 1);
     }
 }

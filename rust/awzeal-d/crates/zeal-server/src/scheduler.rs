@@ -30,7 +30,8 @@ use crate::lora_manager::{
 };
 use crate::train_plane::TrainPlaneCoordinator;
 use crate::prefix_kv::{
-    PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key, resolve_anchor_token_ids_from_env,
+    L2PollOutcome, PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key,
+    resolve_anchor_token_ids_from_env,
 };
 use crate::priority::{PRIORITY_LABELS, PrioritySpec};
 use crate::audio::AudioPrefillData;
@@ -1914,12 +1915,35 @@ impl<B: InferenceBackend> SchedRunner<B> {
             .collect();
         let boosted_leaders = PrefixKvPolicy::leaders_of_waiting_interactive(&views);
 
-        // Determine runnable indices (also tries restore on followers whose leader reached boundary)
+        // Determine runnable indices (polls async L2 NVMe rehydrations & leader-waiting followers)
         let mut runnable_indices = Vec::new();
         for idx in 0..self.prefilling.len() {
             let Some(slot) = self.prefilling[idx].slot else {
                 continue;
             };
+            if self.prefilling[idx].pkv.pending_l2.is_some() {
+                let r = &mut self.prefilling[idx];
+                match self.pkv.poll_pending_l2(
+                    &mut self.backend,
+                    slot,
+                    r.lora_key,
+                    &r.prompt_ids,
+                    &mut r.prefill_pos,
+                    &mut r.hist,
+                    &mut r.pkv,
+                ) {
+                    L2PollOutcome::Pending => continue,
+                    L2PollOutcome::Ready(restored) => {
+                        if restored > 0 {
+                            self.slot_info[slot].pos = restored;
+                            if !r.lora_scales.is_empty() {
+                                let scales = r.lora_scales.clone();
+                                self.apply_req_lora(slot, &scales);
+                            }
+                        }
+                    }
+                }
+            }
             let ok = if self.prefilling[idx].pkv.wait_leader.is_some() {
                 // Borrow without conflicting with views by cloning only needed summary
                 let lead_info: Vec<(u64, Option<usize>, usize)> = self
@@ -2754,6 +2778,15 @@ impl<B: InferenceBackend> SchedRunner<B> {
                 self.stats.max_tick_gpu_s = tick_gpu_s;
             }
             self.publish_snapshot();
+            if tick_gpu_s == 0.0 && self.decoding.is_empty() && !self.prefilling.is_empty() {
+                // Only async L2 NVMe rehydrations or waiting followers are in flight: yield briefly
+                // instead of spinning 100% CPU while disk I/O finishes on the worker pool.
+                let (lock, cv) = &*self.inbox;
+                let mut inbox = lock.lock();
+                if !inbox.stop && inbox.pending.is_empty() && inbox.admin_cmds.is_empty() {
+                    cv.wait_for(&mut inbox, Duration::from_millis(2));
+                }
+            }
         }
 
         // Graceful shutdown: drain remaining requests cleanly
