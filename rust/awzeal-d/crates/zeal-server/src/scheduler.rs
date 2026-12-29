@@ -28,6 +28,7 @@ use crate::lora_manager::{
     LoraUnloadResponse, contains_control_chars, default_adapter_name, validate_lora_path,
     verify_awseal_dir,
 };
+use crate::train_plane::TrainPlaneCoordinator;
 use crate::prefix_kv::{
     PrefillView, PrefixKvPolicy, PrefixKvReqState, compute_pkv_key, resolve_anchor_token_ids_from_env,
 };
@@ -313,6 +314,7 @@ pub struct ContinuousBatchScheduler {
     snapshot: Arc<RwLock<SchedulerSnapshot>>,
     lora_registry: Arc<RwLock<LoraRegistry>>,
     lora_hotload_cfg: Arc<RwLock<LoraHotloadConfig>>,
+    train_plane: Arc<TrainPlaneCoordinator>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -551,8 +553,13 @@ impl ContinuousBatchScheduler {
             snapshot,
             lora_registry,
             lora_hotload_cfg,
+            train_plane: Arc::new(TrainPlaneCoordinator::new()),
             worker: Mutex::new(Some(handle)),
         })
+    }
+
+    pub fn train_plane(&self) -> &TrainPlaneCoordinator {
+        &self.train_plane
     }
 
     pub fn lora_hotload_config(&self) -> LoraHotloadConfig {

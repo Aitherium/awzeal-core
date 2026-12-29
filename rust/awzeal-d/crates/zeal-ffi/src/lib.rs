@@ -9,6 +9,7 @@ pub mod ffi;
 pub mod gguf;
 pub mod kv_3fs;
 pub mod lora;
+pub mod lora_train;
 pub mod ple;
 pub mod sampling;
 pub mod stillness;
@@ -36,6 +37,9 @@ pub use kv_3fs::{
     DEFAULT_3FS_KV_LIB_PATH,
 };
 pub use lora::{load_lora_gguf, lora_target_id, LoraAdapterGguf, LoraAdapterInfo, LoraPair};
+pub use lora_train::{
+    kl_divergence_bootstrap, KlGateVerdict, LoraAdapterState, LoraParamScope,
+};
 pub use ple::{
     ple_row_bytes_for_ggml_type, ple_type_name, read_available_ram_gib, read_host_ram_gib,
     resolve_ple_profile, PleConfig, PleHasher, PleMode, PleProfile, PleTable, PleTableStats,

@@ -13,6 +13,9 @@ use crate::ephemeral_recall::{
     extract_surprisal_spans, parse_recall_context,
 };
 use crate::lora_manager::{LoraLoadRequest, check_admin_auth};
+use crate::train_plane::{
+    TrainKlProbeRequest, TrainPlaneCoordinator, TrainResumeRequest, TrainYieldRequest,
+};
 use crate::nvml::NvmlReader;
 use crate::reflex_vision::{EYE_PATCH_BYTES, ReflexVisionRuntime};
 use crate::stillness::StillnessRuntime;
@@ -131,6 +134,14 @@ pub async fn handle_request(
         (Method::POST, "/v1/loras/load") => handle_post_v1_lora_load(req, &headers, state).await,
         (Method::DELETE, p) if p.starts_with("/v1/loras/") => {
             handle_delete_v1_lora(p, &headers, state).await
+        }
+        (Method::GET, "/v1/train/status") => handle_get_v1_train_status(&state),
+        (Method::POST, "/v1/train/yield") => handle_post_v1_train_yield(req, &headers, state).await,
+        (Method::POST, "/v1/train/resume") => {
+            handle_post_v1_train_resume(req, &headers, state).await
+        }
+        (Method::POST, "/v1/train/kl-probe") => {
+            handle_post_v1_train_kl_probe(req, &headers, state).await
         }
         (Method::GET, "/v1/usage" | "/usage") => handle_usage(&state, query.as_deref()),
         (Method::GET, "/v1/scheduler/status" | "/scheduler") => handle_scheduler_status(&state),
@@ -449,6 +460,143 @@ async fn handle_delete_v1_lora(
     match state.scheduler.unload_lora(id).await {
         Ok(resp) => json_response(StatusCode::OK, &json!(resp)),
         Err((status, msg)) => json_response(status, &json!({ "ok": false, "error": msg })),
+    }
+}
+
+fn handle_get_v1_train_status(state: &AppState) -> Response<RespBody> {
+    let st = state.scheduler.train_plane().status();
+    let nv = state.nvml.read();
+    let loras = state.scheduler.list_lora_adapters();
+    let vram_free_mb = match (nv.vram_total_mb, nv.vram_used_mb) {
+        (Some(tot), Some(used)) => Some((tot - used).max(0.0)),
+        _ => None,
+    };
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "yield": st,
+            "loaded_loras": loras.len(),
+            "nvml": {
+                "available": nv.nvml_available,
+                "gpu_name": nv.gpu_name,
+                "vram_used_mb": nv.vram_used_mb,
+                "vram_total_mb": nv.vram_total_mb,
+                "vram_free_mb": vram_free_mb,
+            },
+        }),
+    )
+}
+
+async fn handle_post_v1_train_yield(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: TrainYieldRequest = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+            );
+        }
+    };
+    match state.scheduler.train_plane().acquire_yield(parsed) {
+        Ok(st) => json_response(StatusCode::OK, &json!({ "ok": true, "yield": st })),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT);
+            json_response(status, &json!({ "ok": false, "error": msg }))
+        }
+    }
+}
+
+async fn handle_post_v1_train_resume(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: TrainResumeRequest = if raw.is_empty() {
+        TrainResumeRequest {
+            lease_token: String::new(),
+            force: false,
+        }
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+                );
+            }
+        }
+    };
+    match state.scheduler.train_plane().release_yield(parsed) {
+        Ok(st) => json_response(StatusCode::OK, &json!({ "ok": true, "yield": st })),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT);
+            json_response(status, &json!({ "ok": false, "error": msg }))
+        }
+    }
+}
+
+async fn handle_post_v1_train_kl_probe(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: TrainKlProbeRequest = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+            );
+        }
+    };
+    match TrainPlaneCoordinator::evaluate_kl_probe(&parsed) {
+        Ok(verdict) => json_response(StatusCode::OK, &json!({ "ok": true, "verdict": verdict })),
+        Err(msg) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg })),
     }
 }
 
