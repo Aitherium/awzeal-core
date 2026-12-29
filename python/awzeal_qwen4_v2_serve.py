@@ -138,6 +138,13 @@ except ImportError:  # pragma: no cover
     def gguf_expert_count(meta, tensors=None, default=256):  # type: ignore[misc]
         return int(meta.get("qwen4exp.expert_count", default))
 from awzeal_prefix_kv import PrefixKV, compute_model_sig
+from awzeal_constrained import (
+    TokenConstraint,
+    build_request_constraint,
+    normalize_offered_tools,
+    parse_response_format,
+    validate_json_against_schema,
+)
 
 _THINK_BLOCK_RE = re.compile(r"<think>([\s\S]*?)</think>", re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>", re.IGNORECASE)
@@ -786,6 +793,8 @@ def _sample_from_logits(
     repetition_penalty: float = 1.0,
     recent_ids: Optional[List[int]] = None,
     rng: Optional[random.Random] = None,
+    constraint: Optional[Any] = None,
+    vocab_size: int = _VOCAB,
 ) -> int:
     has_pen = (
         bool(recent_ids)
@@ -795,18 +804,23 @@ def _sample_from_logits(
             or abs(repetition_penalty - 1.0) > 1e-6
         )
     )
-    if temperature <= 1e-5 and not has_pen:
+    if temperature <= 1e-5 and not has_pen and constraint is None:
         return greedy_id
-    off = row_idx * _VOCAB
+    V = int(vocab_size) if vocab_size and vocab_size > 0 else _VOCAB
+    off = row_idx * V
     rand_u = rng.random if rng is not None else random.random
+    allowed_mask = None
+    allowed_ids = None
+    if constraint is not None:
+        allowed_mask, allowed_ids = constraint.allowed_tokens()
     try:
         import numpy as np
-        arr = np.ctypeslib.as_array(logits_ptr, shape=((row_idx + 1) * _VOCAB,))[off:off + _VOCAB]
+        arr = np.ctypeslib.as_array(logits_ptr, shape=((row_idx + 1) * V,))[off:off + V]
         lg = arr.astype(np.float64, copy=True)
         if has_pen and recent_ids:
             counts: dict[int, int] = {}
             for tid in recent_ids:
-                if 0 <= tid < _VOCAB:
+                if 0 <= tid < V:
                     counts[tid] = counts.get(tid, 0) + 1
             for tid, cnt in counts.items():
                 v = lg[tid]
@@ -817,6 +831,51 @@ def _sample_from_logits(
                 if frequency_penalty != 0.0:
                     v -= frequency_penalty * cnt
                 lg[tid] = v
+        if allowed_mask is not None:
+            m = allowed_mask[:V] if len(allowed_mask) >= V else allowed_mask
+            if len(m) == V and bool(np.any(m)):
+                lg[~m] = -np.inf
+        elif allowed_ids is not None:
+            valid_list = [int(i) for i in allowed_ids if 0 <= int(i) < V]
+            if valid_list:
+                # Fast sparse mask: extract only valid logits when allowed set is small
+                sub_ids = np.asarray(valid_list, dtype=np.int64)
+                sub_lg = lg[sub_ids]
+                if temperature <= 1e-5:
+                    return int(sub_ids[int(np.argmax(sub_lg))])
+                inv_t = 1.0 / max(temperature, 1e-5)
+                sub_lg = sub_lg * inv_t
+                sub_lg -= np.max(sub_lg)
+                probs = np.exp(sub_lg)
+                probs /= np.sum(probs)
+                if top_k > 0 and top_k < len(probs):
+                    order = np.argpartition(probs, -top_k)[-top_k:]
+                    order = order[np.argsort(probs[order])[::-1]]
+                else:
+                    order = np.argsort(probs)[::-1]
+                p_ord = probs[order]
+                if min_p > 0.0 and len(p_ord) > 1:
+                    thresh = float(p_ord[0]) * float(min_p)
+                    keep_n = max(1, int(np.sum(p_ord >= thresh)))
+                    order = order[:keep_n]
+                    p_ord = p_ord[:keep_n]
+                if 0.0 < top_p < 1.0 and len(p_ord) > 1:
+                    p_norm = p_ord / np.sum(p_ord)
+                    cdf = np.cumsum(p_norm)
+                    cut = int(np.searchsorted(cdf, top_p)) + 1
+                    keep_n = max(1, min(len(order), cut))
+                    order = order[:keep_n]
+                    p_ord = p_ord[:keep_n]
+                s_p = float(np.sum(p_ord))
+                if s_p <= 0.0:
+                    return int(sub_ids[int(order[0])])
+                u = rand_u() * s_p
+                acc = 0.0
+                for o_idx, pv in zip(order, p_ord):
+                    acc += float(pv)
+                    if acc >= u:
+                        return int(sub_ids[int(o_idx)])
+                return int(sub_ids[int(order[-1])])
         if temperature <= 1e-5:
             return int(np.argmax(lg))
         inv_t = 1.0 / max(temperature, 1e-5)
@@ -824,7 +883,7 @@ def _sample_from_logits(
         lg -= np.max(lg)
         probs = np.exp(lg)
         probs /= np.sum(probs)
-        if top_k > 0 and top_k < _VOCAB:
+        if top_k > 0 and top_k < V:
             order = np.argpartition(probs, -top_k)[-top_k:]
             order = order[np.argsort(probs[order])[::-1]]
         else:
@@ -854,29 +913,39 @@ def _sample_from_logits(
                 return int(idx)
         return int(order[-1])
     except ImportError:
-        vals = [float(logits_ptr[off + i]) for i in range(_VOCAB)]
+        valid_set: Optional[set[int]] = None
+        if allowed_ids is not None:
+            valid_set = {int(i) for i in allowed_ids if 0 <= int(i) < V}
+        elif allowed_mask is not None:
+            valid_set = {i for i in range(min(V, len(allowed_mask))) if allowed_mask[i]}
+        if valid_set:
+            cand_indices = sorted(valid_set)
+            vals_map = {i: float(logits_ptr[off + i]) for i in cand_indices}
+        else:
+            cand_indices = list(range(V))
+            vals_map = {i: float(logits_ptr[off + i]) for i in cand_indices}
         if has_pen and recent_ids:
             counts = {}
             for tid in recent_ids:
-                if 0 <= tid < _VOCAB:
+                if tid in vals_map:
                     counts[tid] = counts.get(tid, 0) + 1
             for tid, cnt in counts.items():
-                v = vals[tid]
+                v = vals_map[tid]
                 if repetition_penalty != 1.0 and repetition_penalty > 0.0:
                     v = (v / repetition_penalty) if v > 0.0 else (v * repetition_penalty)
                 if presence_penalty != 0.0:
                     v -= presence_penalty
                 if frequency_penalty != 0.0:
                     v -= frequency_penalty * cnt
-                vals[tid] = v
+                vals_map[tid] = v
         if temperature <= 1e-5:
-            return max(range(_VOCAB), key=vals.__getitem__)
+            return max(cand_indices, key=vals_map.__getitem__)
         inv_t = 1.0 / max(temperature, 1e-5)
-        mx = max(vals)
+        mx = max(vals_map.values())
         thresh = mx - 18.0 * max(temperature, 1e-5)
-        cands = [(v, i) for i, v in enumerate(vals) if v >= thresh]
+        cands = [(v, i) for i, v in vals_map.items() if v >= thresh]
         if not cands:
-            return greedy_id
+            return max(cand_indices, key=vals_map.__getitem__)
         cands.sort(reverse=True)
         lim = min(top_k, len(cands)) if top_k > 0 else min(256, len(cands))
         cands = cands[:max(1, lim)]
@@ -1800,10 +1869,12 @@ class _GenRequest:
     t_last_progress: float = 0.0
     prefill_tokens_done: int = 0
     prefill_gpu_s: float = 0.0
+    constraint: Optional[Any] = None
 
     def needs_host_sampling(self) -> bool:
         return bool(
-            self.top_k > 0
+            self.constraint is not None
+            or self.top_k > 0
             or self.min_p > 0.0
             or abs(self.presence_penalty) > 1e-6
             or abs(self.frequency_penalty) > 1e-6
@@ -2004,6 +2075,7 @@ class _ContinuousBatchScheduler:
         repetition_penalty: float = 1.0,
         seed: Optional[int] = None,
         is_chat: bool = True,
+        constraint: Optional[Any] = None,
     ) -> _GenRequest:
         prompt_ids = self.engine.tok.encode(prompt_text)
         if not prompt_ids:
@@ -2048,6 +2120,7 @@ class _ContinuousBatchScheduler:
                 pkv_system_end=pkv_system_end,
                 want_logprobs=bool(want_logprobs),
                 top_logprobs=max(0, min(int(top_logprobs or 0), 20)),
+                constraint=constraint,
             )
             heapq.heappush(self._pending, (priority, self._seq_counter, req))
             self._cv.notify()
@@ -2062,6 +2135,7 @@ class _ContinuousBatchScheduler:
         stop: Optional[List[str]],
         priority: int = 1,
         cancel_check: Optional[Any] = None,
+        constraint: Optional[Any] = None,
     ) -> _GenRequest:
         prompt_ids = list(mm_prefill.prompt_ids)
         max_new = min(max_new_tokens, max(1, self.engine.max_ctx - len(prompt_ids) - 1))
@@ -2086,6 +2160,7 @@ class _ContinuousBatchScheduler:
                 rope_delta=int(mm_prefill.rope_delta),
                 vision_encode_ms=float(mm_prefill.vision_encode_ms),
                 vision_tokens=int(mm_prefill.vision_tokens),
+                constraint=constraint,
             )
             heapq.heappush(self._pending, (priority, self._seq_counter, req))
             self._cv.notify()
@@ -2625,6 +2700,7 @@ class _ContinuousBatchScheduler:
                     repetition_penalty=req.repetition_penalty,
                     recent_ids=req.gen_ids,
                     rng=req.rng,
+                    constraint=req.constraint,
                 )
             elif req.temperature > 1e-5:
                 rng_counter = (rng_counter + 0x9E3779B97F4A7C15) & _MASK64
@@ -2638,6 +2714,13 @@ class _ContinuousBatchScheduler:
                 req.out_q.put(("error", err_msg))
                 self._finish_req(req, "error")
                 return dt, rng_counter
+            if req.in_think and self._think_end_id is not None:
+                if first_tok == self._think_end_id:
+                    req.in_think = False
+                else:
+                    req.think_tokens += 1
+            if req.constraint is not None:
+                req.constraint.advance(first_tok)
             if req.want_logprobs:
                 lp_entry = eng.read_topk_logprobs(0, req.top_logprobs or 5, first_tok)
                 if lp_entry is not None:
@@ -2734,6 +2817,7 @@ class _ContinuousBatchScheduler:
                                 repetition_penalty=r.repetition_penalty,
                                 recent_ids=r.gen_ids,
                                 rng=r.rng,
+                                constraint=r.constraint,
                             )
                 else:
                     rc = lib.q4_batch_decode_sampled(
@@ -2794,6 +2878,8 @@ class _ContinuousBatchScheduler:
                                 else:
                                     tok_id = self._think_end_id
                                     r.in_think = False
+                    if r.constraint is not None:
+                        r.constraint.advance(tok_id)
                     if self._emit_token(r, tok_id):
                         self._finish_req(r)
                     else:
@@ -3286,6 +3372,22 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     return
                 if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
                     tools = None
+            response_format = body.get("response_format")
+            if response_format is not None:
+                try:
+                    parse_response_format(response_format)
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "code": "invalid_response_format",
+                                "type": "invalid_request_error",
+                                "message": str(exc),
+                            }
+                        },
+                    )
+                    return
             raw_rb = body.get("reasoning_budget", ctk.get("reasoning_budget"))
             explicit_think = "enable_thinking" in ctk
             if explicit_think:
@@ -3304,6 +3406,38 @@ def _make_handler(sched: _ContinuousBatchScheduler):
             else:
                 reasoning_budget = 0
             brief_thinking = bool(enable_thinking and 0 < reasoning_budget <= 256)
+
+            req_constraint: Optional[TokenConstraint] = None
+            if not is_raw_completion:
+                # Cap thinking budget when a binding constraint is active so small max_tokens
+                # still leaves room for the required tool call or structured JSON payload.
+                eff_constraint_rb = reasoning_budget
+                if enable_thinking and eff_constraint_rb > 0 and max_tokens > 32:
+                    eff_constraint_rb = min(eff_constraint_rb, max(16, max_tokens // 2))
+                try:
+                    req_constraint = build_request_constraint(
+                        tokenizer=getattr(sched.engine, "tok", None),
+                        stop_ids=getattr(sched.engine, "stop_ids", None),
+                        vocab_size=_VOCAB,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        response_format=response_format,
+                        enable_thinking=enable_thinking,
+                        reasoning_budget=eff_constraint_rb,
+                    )
+                except ValueError as exc:
+                    err_code = "invalid_tool_choice" if tool_choice is not None else "invalid_response_format"
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "code": err_code,
+                                "type": "invalid_request_error",
+                                "message": str(exc),
+                            }
+                        },
+                    )
+                    return
 
             # Interactive priority detection (matches AitherOS MicroScheduler headers)
             hp = (self.headers.get("X-Priority") or "").lower()
@@ -3382,6 +3516,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 req = sched.submit_multimodal(
                     mm_prefill, max_tokens, temperature, top_p, stop,
                     priority=prio, cancel_check=self._client_gone,
+                    constraint=req_constraint,
                 )
             else:
                 if is_raw_completion:
@@ -3446,6 +3581,7 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                     repetition_penalty=repetition_penalty,
                     seed=req_seed,
                     is_chat=(not is_raw_completion),
+                    constraint=req_constraint,
                 )
 
             if not stream:

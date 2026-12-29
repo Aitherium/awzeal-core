@@ -53,6 +53,23 @@ DEFAULT_ANCHOR_TOKENS: tuple[str, ...] = (
 DEFAULT_MAX_ANCHORS_PER_REQ = 8
 DEFAULT_DISK_MIN_TOKENS = 512
 DEFAULT_MAX_DISK_GIB = 8.0
+
+
+def _atomic_replace(src: str, dst: str) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows sharing locks."""
+    if sys.platform != "win32":
+        os.replace(src, dst)
+        return
+    delay = 0.005
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(delay)
+            delay *= 2.0
 PKV_DISK_INDEX_FILENAME = "index.json"
 PKV_DISK_INDEX_VERSION = 1
 _DISABLE_TOKENS = frozenset({"", "0", "off", "none", "false", "disabled"})
@@ -606,7 +623,7 @@ class PrefixKV:
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, separators=(",", ":"))
                 fh.flush()
-            os.replace(tmp_path, idx_path)
+            _atomic_replace(tmp_path, idx_path)
         except OSError:
             try:
                 if os.path.exists(tmp_path):
@@ -673,7 +690,7 @@ class PrefixKV:
                         with open(tmp_path, "wb") as fh:
                             fh.write(raw_bytes)
                             fh.flush()
-                        os.replace(tmp_path, fpath)
+                        _atomic_replace(tmp_path, fpath)
                     except OSError:
                         try:
                             if os.path.exists(tmp_path):
