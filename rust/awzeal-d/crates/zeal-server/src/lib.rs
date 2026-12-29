@@ -18,5 +18,6 @@ pub mod scheduler;
 pub mod speculative;
 pub mod stillness;
 pub mod stream_parser;
+pub mod train_plane;
 pub mod vision;
 pub mod worldmodel;
