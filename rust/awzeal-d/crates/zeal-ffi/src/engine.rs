@@ -505,10 +505,12 @@ impl Qwen4Engine {
         };
         let mut state_overhead: usize =
             (n_slots + 1) * (66 * 1024 * 1024) + (110 * 1024 * 1024);
-        if lib.q4_pkv_enabled.is_some() && cfg.pkv_reserve_entries > 0 {
-            state_overhead =
-                state_overhead.saturating_add(cfg.pkv_reserve_entries * 66_179_072);
-        }
+        let pkv_entry_bytes: usize = 66_179_072;
+        let mut effective_pkv_entries = if lib.q4_pkv_enabled.is_some() {
+            cfg.pkv_reserve_entries
+        } else {
+            0
+        };
         if lib.q4_spec_step.is_some() && cfg.spec_reserve_k >= 2 {
             state_overhead =
                 state_overhead.saturating_add((cfg.spec_reserve_k - 1) * 66_179_072);
@@ -541,6 +543,34 @@ impl Qwen4Engine {
         }
 
         let headroom_bytes = (headroom_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+        // Never let the Prefix-KV DeltaNet snapshot arena starve the physical KV page pool
+        // down to the 64 MiB floor (319 pages). Automatically shrink AWZEAL_PKV_MAX_ENTRIES
+        // first until at least max(n_slots * 32 pages, 256 MiB) is available for KV pages.
+        let min_kv_bytes = (n_slots.saturating_mul(32).saturating_mul(bytes_per_page))
+            .max(256 * 1024 * 1024);
+        let base_budget = free_b
+            .saturating_sub(weights_bytes)
+            .saturating_sub(state_overhead)
+            .saturating_sub(headroom_bytes);
+        if effective_pkv_entries > 0 {
+            let pkv_bytes = effective_pkv_entries.saturating_mul(pkv_entry_bytes);
+            if base_budget.saturating_sub(pkv_bytes) < min_kv_bytes {
+                let max_pkv_bytes = base_budget.saturating_sub(min_kv_bytes);
+                let shrunk = max_pkv_bytes / pkv_entry_bytes;
+                eprintln!(
+                    "[awzeal-ffi] VRAM tight at boot (free={:.2} GiB, base_budget={:.2} GiB): shrinking AWZEAL_PKV_MAX_ENTRIES {} -> {} to protect KV page pool",
+                    free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                    base_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                    effective_pkv_entries,
+                    shrunk,
+                );
+                effective_pkv_entries = shrunk;
+                std::env::set_var("AWZEAL_PKV_MAX_ENTRIES", effective_pkv_entries.to_string());
+            }
+            state_overhead =
+                state_overhead.saturating_add(effective_pkv_entries.saturating_mul(pkv_entry_bytes));
+        }
+
         let avail_for_kv = free_b
             .saturating_sub(weights_bytes)
             .saturating_sub(state_overhead)

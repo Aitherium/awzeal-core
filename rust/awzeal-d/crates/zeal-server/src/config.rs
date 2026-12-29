@@ -177,6 +177,14 @@ pub struct Cli {
     #[arg(long = "kv-3fs-max-mb", env = "AWZEAL_3FS_KV_MAX_MB", default_value_t = 4096)]
     pub kv_3fs_max_mb: usize,
 
+    /// Minimum prefix length in tokens eligible to spill into L2 3FS-KV (avoids NVMe churn on short prompts)
+    #[arg(long = "kv-3fs-min-tokens", env = "AWZEAL_3FS_MIN_TOKENS", default_value_t = 2048)]
+    pub kv_3fs_min_tokens: usize,
+
+    /// Minimum sightings before spilling an eligible prefix to L2 3FS-KV (1 = immediate, 2 = repeat-only)
+    #[arg(long = "kv-3fs-admission-hits", env = "AWZEAL_3FS_ADMISSION_HITS", default_value_t = 1)]
+    pub kv_3fs_admission_hits: u32,
+
     /// Optional external GGUF file holding per_layer_token_embd.weight (e.g. BF16 or Q8_0 engram sidecar)
     #[arg(long = "ple-file", alias = "ple", env = "AWZEAL_PLE_FILE", default_value = "")]
     pub ple_file: String,

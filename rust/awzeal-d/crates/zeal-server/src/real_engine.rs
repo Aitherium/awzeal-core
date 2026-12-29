@@ -5,12 +5,23 @@
 
 use crate::backend::{EngineInfo, InferenceBackend, MoeRoutingConfig, PromptTokenizer, SamplingParams};
 use crate::config::{Cli, KvQuant, PkvConfig, PleMode, SpecConfig};
-use crate::prefix_kv::PrefixKvOps;
+use crate::prefix_kv::{
+    L2FetchResult, PKV_PAGE, PendingL2Rehydrate, PrefixKvOps, pkv_hash_block, pkv_l2_blob_key,
+    pkv_l2_root_key, pkv_seed_hash,
+};
 use crate::speculative::SpecBackendOps;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::time::Instant;
+use zeal_ffi::kv_3fs::{
+    AWZEAL_3FS_FLAG_SYNC_ON_WRITE, DEFAULT_3FS_KV_LIB_PATH, ThreeFsDetectInfo, ThreeFsKvLib,
+    ThreeFsKvStore, ThreeFsReadMode,
+};
 use zeal_ffi::{
     ChatMessage, EngineConfig, IncrementalUtf8Decoder, Q4_MAX_BATCH, Qwen4Engine,
     Qwen4Tokenizer, SamDrafter as FfiSamDrafter, SamplerScratch,
@@ -204,10 +215,420 @@ impl PromptTokenizer for RealTokenizer {
     }
 }
 
+struct L2SpillJob {
+    key: [u8; 24],
+    root: [u8; 16],
+    depth: u32,
+    lora_key: u64,
+    blob: Vec<u8>,
+}
+
+struct L2ReadJob {
+    key: [u8; 24],
+    lora_key: u64,
+    reply_tx: Sender<L2FetchResult>,
+}
+
+#[derive(Default)]
+struct L2Counters {
+    spills_enqueued: AtomicU64,
+    spills_written: AtomicU64,
+    spills_deduped: AtomicU64,
+    spills_skipped_short: AtomicU64,
+    spills_skipped_admission: AtomicU64,
+    spills_dropped: AtomicU64,
+    spill_errors: AtomicU64,
+    rehydrate_hits: AtomicU64,
+    rehydrate_misses: AtomicU64,
+    rehydrate_errors: AtomicU64,
+    rehydrate_bytes: AtomicU64,
+    last_rehydrate_io_ms_x10: AtomicU64,
+    last_rehydrate_gpu_ms_x10: AtomicU64,
+}
+
+const L2_ADMISSION_CAP: usize = 4096;
+
+/// Non-blocking L2 3FS/NVMe Prefix-KV spill & async rehydration tier backed by `libawzeal_3fs_kv.so`.
+struct L2ThreeFsTier {
+    store: Arc<ThreeFsKvStore>,
+    dir: String,
+    max_mb: usize,
+    min_tokens: usize,
+    admission_hits: u32,
+    detect: Option<ThreeFsDetectInfo>,
+    model_sig: u64,
+    counters: Arc<L2Counters>,
+    pending_keys: Arc<Mutex<HashSet<([u8; 24], u64)>>>,
+    seen_counts: Mutex<(HashMap<([u8; 24], u64), u32>, VecDeque<([u8; 24], u64)>)>,
+    spill_tx: Option<SyncSender<L2SpillJob>>,
+    read_tx: Option<SyncSender<L2ReadJob>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for L2ThreeFsTier {
+    fn drop(&mut self) {
+        self.spill_tx.take();
+        self.read_tx.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+        let _ = self.store.sync_footer();
+    }
+}
+
+fn compute_l2_model_sig(gguf_basename: &str, gguf_bytes: u64, kv_quant: KvQuant) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in gguf_basename.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    for b in gguf_bytes.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    let q = match kv_quant {
+        KvQuant::Fp16 => 0u8,
+        KvQuant::Tq2 => 1u8,
+        KvQuant::Tq3 => 2u8,
+        KvQuant::K16v3 => 3u8,
+    };
+    h ^= q as u64;
+    h = h.wrapping_mul(0x1000_0000_01b3);
+    if h == 0 { 1 } else { h }
+}
+
+fn resolve_3fs_kv_lib_path(qwen_lib: &str) -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("AWZEAL_3FS_KV_LIB") {
+        let p = PathBuf::from(env_p.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let default_p = PathBuf::from(DEFAULT_3FS_KV_LIB_PATH);
+    if default_p.exists() {
+        return Some(default_p);
+    }
+    if let Some(parent) = Path::new(qwen_lib).parent() {
+        let sibling = parent.join("libawzeal_3fs_kv.so");
+        if sibling.exists() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+impl L2ThreeFsTier {
+    fn open(
+        dir: &str,
+        max_mb: usize,
+        min_tokens: usize,
+        admission_hits: u32,
+        qwen_lib: &str,
+        model_sig: u64,
+    ) -> Result<Self, String> {
+        let lib_path = resolve_3fs_kv_lib_path(qwen_lib).ok_or_else(|| {
+            format!(
+                "libawzeal_3fs_kv.so not found (checked AWZEAL_3FS_KV_LIB, {DEFAULT_3FS_KV_LIB_PATH}, sibling of {qwen_lib})"
+            )
+        })?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create L2 3FS-KV dir '{dir}': {e}"))?;
+        let lib = ThreeFsKvLib::load(&lib_path).map_err(|e| e.to_string())?;
+        let detect = lib.detect_mount(dir).ok();
+        let max_bytes = (max_mb.max(256) as u64) * 1024 * 1024;
+        let min_tokens = min_tokens.max(PKV_PAGE);
+        let admission_hits = admission_hits.max(1);
+        let store = Arc::new(
+            ThreeFsKvStore::open(lib, Some(dir), max_bytes, AWZEAL_3FS_FLAG_SYNC_ON_WRITE)
+                .map_err(|e| e.to_string())?,
+        );
+        let counters = Arc::new(L2Counters::default());
+        let pending_keys = Arc::new(Mutex::new(HashSet::<([u8; 24], u64)>::new()));
+        let (spill_tx, spill_rx) = sync_channel::<L2SpillJob>(8);
+        let (read_tx, read_rx) = sync_channel::<L2ReadJob>(8);
+        let shared_read_rx = Arc::new(Mutex::new(read_rx));
+        let mut workers = Vec::with_capacity(3);
+
+        let w_store = Arc::clone(&store);
+        let w_counters = Arc::clone(&counters);
+        let w_pending = Arc::clone(&pending_keys);
+        workers.push(
+            std::thread::Builder::new()
+                .name("awzeal-l2-3fs-spill".to_string())
+                .spawn(move || {
+                    while let Ok(job) = spill_rx.recv() {
+                        let res =
+                            w_store.put(&job.key, &job.root, job.depth, job.lora_key, &job.blob);
+                        w_pending.lock().remove(&(job.key, job.lora_key));
+                        match res {
+                            Ok(_etag) => {
+                                w_counters.spills_written.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                w_counters.spill_errors.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(error = %err, depth = job.depth, "L2 3FS-KV spill write failed");
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("failed to spawn L2 3FS-KV spill worker: {e}"))?,
+        );
+
+        for wi in 0..2 {
+            let r_store = Arc::clone(&store);
+            let r_rx = Arc::clone(&shared_read_rx);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("awzeal-l2-3fs-read-{wi}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = r_rx.lock();
+                            guard.recv()
+                        };
+                        let Ok(job) = job else { break };
+                        let res = r_store
+                            .get(&job.key, job.lora_key, ThreeFsReadMode::Normal)
+                            .map_err(|e| e.to_string());
+                        let _ = job.reply_tx.send(res);
+                    })
+                    .map_err(|e| format!("failed to spawn L2 3FS-KV read worker: {e}"))?,
+            );
+        }
+
+        let st = store.stats();
+        tracing::info!(
+            dir = %dir,
+            lib = %lib_path.display(),
+            max_mb = max_mb.max(256),
+            min_tokens,
+            admission_hits,
+            iouring = st.iouring_active != 0,
+            odirect = st.odirect_active != 0,
+            recovered_entries = st.active_entries,
+            backend = detect.as_ref().map(|d| d.resolved_backend.as_str()).unwrap_or("local-slab"),
+            "L2 3FS-KV Prefix-KV tier enabled (async spill + async rehydrate)"
+        );
+
+        Ok(Self {
+            store,
+            dir: dir.to_string(),
+            max_mb: max_mb.max(256),
+            min_tokens,
+            admission_hits,
+            detect,
+            model_sig,
+            counters,
+            pending_keys,
+            seen_counts: Mutex::new((HashMap::new(), VecDeque::new())),
+            spill_tx: Some(spill_tx),
+            read_tx: Some(read_tx),
+            workers,
+        })
+    }
+
+    fn maybe_spill(&self, engine: &Qwen4Engine, entry_id: i32, ids: &[i32], lora_key: u64) {
+        let p = ids.len();
+        if p < PKV_PAGE || (p % PKV_PAGE) != 0 {
+            return;
+        }
+        if p < self.min_tokens {
+            self.counters.spills_skipped_short.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let n_blocks = p / PKV_PAGE;
+        let mut h = pkv_seed_hash(lora_key);
+        let mut root_hash = 0u64;
+        for b in 0..n_blocks {
+            h = pkv_hash_block(h, &ids[b * PKV_PAGE..(b + 1) * PKV_PAGE]);
+            if b == 0 {
+                root_hash = h;
+            }
+        }
+        let key = pkv_l2_blob_key(self.model_sig, p, h);
+        if self.store.exists(&key, lora_key).is_some() {
+            self.counters.spills_deduped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.admission_hits > 1 {
+            let mut guard = self.seen_counts.lock();
+            let (map, order) = &mut *guard;
+            let k = (key, lora_key);
+            let cnt = map.entry(k).or_insert_with(|| {
+                order.push_back(k);
+                0
+            });
+            *cnt = cnt.saturating_add(1);
+            let cur = *cnt;
+            while order.len() > L2_ADMISSION_CAP {
+                if let Some(old) = order.pop_front() {
+                    map.remove(&old);
+                }
+            }
+            if cur < self.admission_hits {
+                self.counters.spills_skipped_admission.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        {
+            let mut pend = self.pending_keys.lock();
+            if !pend.insert((key, lora_key)) {
+                self.counters.spills_deduped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let blob = match engine.pkv_export_entry(entry_id) {
+            Ok(b) => b,
+            Err(err) => {
+                self.pending_keys.lock().remove(&(key, lora_key));
+                self.counters.spill_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(entry_id, p, error = %err, "L2 3FS-KV export failed");
+                return;
+            }
+        };
+        let root = pkv_l2_root_key(self.model_sig, root_hash);
+        let job = L2SpillJob {
+            key,
+            root,
+            depth: n_blocks as u32,
+            lora_key,
+            blob,
+        };
+        if let Some(tx) = &self.spill_tx {
+            match tx.try_send(job) {
+                Ok(()) => {
+                    self.counters.spills_enqueued.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Full(dropped)) | Err(TrySendError::Disconnected(dropped)) => {
+                    self.pending_keys.lock().remove(&(dropped.key, dropped.lora_key));
+                    self.counters.spills_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn start_rehydrate(
+        &self,
+        ids: &[i32],
+        max_p: usize,
+        min_p: usize,
+        lora_key: u64,
+        fallback_l1: Option<(usize, i32)>,
+    ) -> Option<PendingL2Rehydrate> {
+        let usable = ids.len().min(max_p);
+        let n_blocks = usable / PKV_PAGE;
+        let min_blocks = min_p / PKV_PAGE;
+        if n_blocks <= min_blocks {
+            return None;
+        }
+        let mut block_hashes = Vec::with_capacity(n_blocks);
+        let mut h = pkv_seed_hash(lora_key);
+        for b in 0..n_blocks {
+            h = pkv_hash_block(h, &ids[b * PKV_PAGE..(b + 1) * PKV_PAGE]);
+            block_hashes.push(h);
+        }
+        for b in (min_blocks + 1..=n_blocks).rev() {
+            let p = b * PKV_PAGE;
+            let key = pkv_l2_blob_key(self.model_sig, p, block_hashes[b - 1]);
+            if self.store.exists(&key, lora_key).is_none() {
+                continue;
+            }
+            let Some(tx) = &self.read_tx else {
+                return None;
+            };
+            let (reply_tx, reply_rx) = channel();
+            let job = L2ReadJob {
+                key,
+                lora_key,
+                reply_tx,
+            };
+            if tx.try_send(job).is_ok() {
+                return Some(PendingL2Rehydrate::new(p, lora_key, fallback_l1, reply_rx));
+            }
+            self.counters.rehydrate_errors.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.counters.rehydrate_misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn import_blob(
+        &self,
+        engine: &Qwen4Engine,
+        blob: &[u8],
+        expected_p: usize,
+        io_elapsed_ms: f64,
+    ) -> Option<i32> {
+        let t0 = Instant::now();
+        match engine.pkv_import_entry(blob) {
+            Ok(ent) => {
+                let gpu_ms_x10 = (t0.elapsed().as_secs_f64() * 10_000.0).round() as u64;
+                let io_ms_x10 = (io_elapsed_ms.max(0.0) * 10.0).round() as u64;
+                self.counters.rehydrate_hits.fetch_add(1, Ordering::Relaxed);
+                self.counters.rehydrate_bytes.fetch_add(blob.len() as u64, Ordering::Relaxed);
+                self.counters.last_rehydrate_io_ms_x10.store(io_ms_x10, Ordering::Relaxed);
+                self.counters.last_rehydrate_gpu_ms_x10.store(gpu_ms_x10, Ordering::Relaxed);
+                Some(ent)
+            }
+            Err(err) => {
+                self.counters.rehydrate_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(expected_p, error = %err, "L2 3FS-KV import into GPU L1 failed");
+                None
+            }
+        }
+    }
+
+    fn stats_json(&self) -> Value {
+        let st = self.store.stats();
+        let used_mib = (st.used_blocks as f64 * 4096.0) / (1024.0 * 1024.0);
+        let cap_mib = (st.total_blocks as f64 * 4096.0) / (1024.0 * 1024.0);
+        let io_ms = self.counters.last_rehydrate_io_ms_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let gpu_ms = self.counters.last_rehydrate_gpu_ms_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        json!({
+            "enabled": true,
+            "async_rehydrate": true,
+            "dir": self.dir,
+            "max_mb": self.max_mb,
+            "min_tokens": self.min_tokens,
+            "admission_hits": self.admission_hits,
+            "backend": self.detect.as_ref().map(|d| d.resolved_backend.as_str()).unwrap_or("local-slab"),
+            "is_native_3fs_mount": self.detect.as_ref().is_some_and(|d| d.is_native_3fs_mount),
+            "iouring_active": st.iouring_active != 0,
+            "odirect_active": st.odirect_active != 0,
+            "active_entries": st.active_entries,
+            "used_blocks": st.used_blocks,
+            "total_blocks": st.total_blocks,
+            "used_mib": (used_mib * 10.0).round() / 10.0,
+            "capacity_mib": (cap_mib * 10.0).round() / 10.0,
+            "store_hits": st.hits,
+            "store_misses": st.misses,
+            "store_writes": st.writes,
+            "store_evictions": st.evictions,
+            "crc_errors": st.crc_errors,
+            "bytes_disk_read": st.bytes_disk_read,
+            "bytes_disk_written": st.bytes_disk_written,
+            "spills_enqueued": self.counters.spills_enqueued.load(Ordering::Relaxed),
+            "spills_written": self.counters.spills_written.load(Ordering::Relaxed),
+            "spills_deduped": self.counters.spills_deduped.load(Ordering::Relaxed),
+            "spills_skipped_short": self.counters.spills_skipped_short.load(Ordering::Relaxed),
+            "spills_skipped_admission": self.counters.spills_skipped_admission.load(Ordering::Relaxed),
+            "spills_dropped": self.counters.spills_dropped.load(Ordering::Relaxed),
+            "spill_errors": self.counters.spill_errors.load(Ordering::Relaxed),
+            "rehydrate_hits": self.counters.rehydrate_hits.load(Ordering::Relaxed),
+            "rehydrate_misses": self.counters.rehydrate_misses.load(Ordering::Relaxed),
+            "rehydrate_errors": self.counters.rehydrate_errors.load(Ordering::Relaxed),
+            "rehydrate_bytes": self.counters.rehydrate_bytes.load(Ordering::Relaxed),
+            "last_rehydrate_io_ms": io_ms,
+            "last_rehydrate_gpu_ms": gpu_ms,
+            "last_rehydrate_ms": ((io_ms + gpu_ms) * 10.0).round() / 10.0,
+        })
+    }
+}
+
 /// Live GPU backend driving `zeal_ffi::Qwen4Engine` on the dedicated scheduler OS thread.
 pub struct RealQwen4Backend {
     engine: Qwen4Engine,
     info: EngineInfo,
+    l2_3fs: Option<L2ThreeFsTier>,
     ple_n_heads: usize,
     ple_ngram: usize,
     ple_slice_buf: Vec<i32>,
@@ -400,9 +821,41 @@ impl RealQwen4Backend {
 
         let ple_n_heads = engine.ple_hasher().n_heads();
         let ple_ngram = engine.ple_hasher().config().ngram_size;
+        let l2_3fs = if !cli.kv_3fs_dir.trim().is_empty()
+            && pkv_cfg.enabled
+            && engine.pkv_enabled()
+            && engine.pkv_l2_export_supported()
+        {
+            let model_sig = compute_l2_model_sig(
+                &info.gguf_basename,
+                info.gguf_bytes.unwrap_or(0),
+                info.kv_quant,
+            );
+            match L2ThreeFsTier::open(
+                cli.kv_3fs_dir.trim(),
+                cli.kv_3fs_max_mb,
+                cli.kv_3fs_min_tokens,
+                cli.kv_3fs_admission_hits,
+                &cli.lib,
+                model_sig,
+            ) {
+                Ok(tier) => Some(tier),
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %cli.kv_3fs_dir.trim(),
+                        error = %err,
+                        "L2 3FS-KV tier disabled (falling back to L1 GPU Prefix-KV only)"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let backend = Self {
             engine,
             info,
+            l2_3fs,
             ple_n_heads,
             ple_ngram,
             ple_slice_buf: Vec::with_capacity(128 * ple_n_heads),
@@ -444,9 +897,45 @@ impl PrefixKvOps for RealQwen4Backend {
     }
 
     fn pkv_insert(&mut self, slot: usize, ids: &[i32], p: usize, lora_key: u64) -> i32 {
-        self.engine
+        let rc = self
+            .engine
             .pkv_insert_keyed(slot as i32, ids, p as i32, lora_key)
-            .unwrap_or(-1)
+            .unwrap_or(-1);
+        if rc >= 0 {
+            if let Some(l2) = &self.l2_3fs {
+                l2.maybe_spill(&self.engine, rc, &ids[..p.min(ids.len())], lora_key);
+            }
+        }
+        rc
+    }
+
+    fn pkv_l2_start_rehydrate(
+        &mut self,
+        ids: &[i32],
+        max_p: usize,
+        min_p: usize,
+        lora_key: u64,
+        fallback_l1: Option<(usize, i32)>,
+    ) -> Option<PendingL2Rehydrate> {
+        self.l2_3fs
+            .as_ref()?
+            .start_rehydrate(ids, max_p, min_p, lora_key, fallback_l1)
+    }
+
+    fn pkv_l2_import_blob(
+        &mut self,
+        blob: &[u8],
+        expected_p: usize,
+        _lora_key: u64,
+        io_elapsed_ms: f64,
+    ) -> Option<i32> {
+        self.l2_3fs
+            .as_ref()?
+            .import_blob(&self.engine, blob, expected_p, io_elapsed_ms)
+    }
+
+    fn pkv_l2_stats(&self) -> Option<Value> {
+        self.l2_3fs.as_ref().map(|l2| l2.stats_json())
     }
 
     fn pkv_stats(&self) -> Option<[i64; 16]> {
