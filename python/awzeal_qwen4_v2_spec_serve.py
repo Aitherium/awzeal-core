@@ -44,6 +44,18 @@ from awzeal_spec_verify import (  # noqa: E402
 _MASK64 = (1 << 64) - 1
 
 
+def _req_has_active_lora(r) -> bool:
+    """Return True if request `r` has any active (non-zero) per-request LoRA adapter."""
+    scales = getattr(r, "lora_scales", None)
+    if scales:
+        if isinstance(scales, dict):
+            if any(abs(float(v)) > 1e-8 for v in scales.values()):
+                return True
+        else:
+            return True
+    return bool(getattr(r, "lora_key", 0))
+
+
 class SpecScheduler(base._ContinuousBatchScheduler):
     spec_enabled = os.environ.get("AWZEAL_SPEC", "1") != "0"
     spec_drafter = os.environ.get("AWZEAL_SPEC_DRAFTER", "sam").strip().lower()
@@ -61,6 +73,7 @@ class SpecScheduler(base._ContinuousBatchScheduler):
             return
         self._spec_ready = True
         self.spec_stats = {"spec_steps": 0, "drafted": 0, "accepted": 0, "emitted": 0, "plain_steps": 0,
+                           "lora_skipped": 0,
                            "idiom_steps": 0, "mtp_steps": 0, "dflash2_steps": 0, "copy_steps": 0,
                            "free_k1_labels": 0, "free_k1_hits": 0,
                            "draft_gpu_s": 0.0, "spec_gpu_s": 0.0}
@@ -158,7 +171,7 @@ class SpecScheduler(base._ContinuousBatchScheduler):
     def _run_prefill_chunk(self, req, chunk: int, rng_counter: int):
         prev_len = len(req.hist)
         dt, rng_counter = super()._run_prefill_chunk(req, chunk, rng_counter)
-        if self.spec_enabled and len(req.hist) > prev_len:
+        if self.spec_enabled and not _req_has_active_lora(req) and len(req.hist) > prev_len:
             ng = getattr(req, "_spec_ng", None)
             if ng is None:
                 ng = self._make_req_drafter(len(req.prompt_ids) + req.max_new_tokens, slot=req.slot)
@@ -202,6 +215,24 @@ class SpecScheduler(base._ContinuousBatchScheduler):
     # ---------------------------------------------------------------- one speculative step for a single request
     def _spec_try_step(self, r, rng_counter: int):
         """Returns (handled, gpu_s, rng_counter, finished)."""
+        # Fail-safe guard: never run speculative verification while any LoRA adapter is active on `r`.
+        # `run_forward_spec()` in `src/cuda/awzeal_spec.cuh` currently only applies shared-expert LoRA
+        # hooks (via `q4_launch_moe_routed_and_shared`) and omits Attn/SSM `q4_lora_apply_hook()` calls
+        # plus LoRA-aware CUDA graph separation, which would produce half-unadapted verify logits.
+        # TODO(awzeal-cuda): add `q4_lora_apply_hook()` + LoRA CUDA graph bypass in `src/cuda/awzeal_spec.cuh`
+        # (and compile-verify with `nvcc`) before re-enabling speculative decoding under active LoRA:
+        #   - `run_forward_spec()` L581: Q4_LORA_SSM_QKV_GATE after `L->attn_qkv_gate`
+        #   - `run_forward_spec()` L595: Q4_LORA_SSM_OUT      after `L->ssm_out`
+        #   - `run_forward_spec()` L598: Q4_LORA_ATTN_Q       after `L->attn_q`
+        #   - `run_forward_spec()` L599: Q4_LORA_ATTN_K       after `L->attn_k`
+        #   - `run_forward_spec()` L600: Q4_LORA_ATTN_V       after `L->attn_v`
+        #   - `run_forward_spec()` L646: Q4_LORA_ATTN_OUTPUT  after `L->attn_output`
+        #   - `spec_launch_forward()` L708-763: bypass or split cached CUDA graphs when `q4_lora_is_active(e)`
+        #   - `q4_spec_self_draft_step()` L1034, L1044, L1046-1048, L1088: same 6 Attn/SSM hooks
+        if _req_has_active_lora(r):
+            if getattr(self, "_spec_ready", False) and hasattr(self, "spec_stats"):
+                self.spec_stats["lora_skipped"] = self.spec_stats.get("lora_skipped", 0) + 1
+            return False, 0.0, rng_counter, False
         ng = getattr(r, "_spec_ng", None)
         if ng is None:
             ng = self._make_req_drafter(len(r.hist) + r.max_new_tokens, slot=r.slot)

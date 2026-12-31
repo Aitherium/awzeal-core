@@ -311,16 +311,88 @@ def _parse_single_tool_block(
     return []
 
 
+def _pkv_mix(h: int, v: int) -> int:
+    """64-bit splitmix64-style mixing matching `pkv_mix()` in `src/cuda/awzeal_prefix_kv.cuh`."""
+    h &= _MASK64
+    v &= _MASK64
+    h ^= (v + 0x9E3779B97F4A7C15 + ((h << 6) & _MASK64) + (h >> 2)) & _MASK64
+    h ^= h >> 31
+    h = (h * 0xBF58476D1CE4E5B9) & _MASK64
+    h ^= h >> 27
+    h = (h * 0x94D049BB133111EB) & _MASK64
+    h ^= h >> 33
+    return h
+
+
+def _llround_half_away(x: float) -> int:
+    """Round halfway cases away from zero, matching C `llround()` and Rust `f64::round()`."""
+    return int(math.floor(x + 0.5)) if x >= 0.0 else int(math.ceil(x - 0.5))
+
+
 def _compute_lora_key(lora_scales: Optional[dict[int, float]]) -> int:
-    """Deterministic non-zero 64-bit Prefix-KV key for active per-request LoRA scales (0 when empty)."""
+    """Canonical 64-bit Prefix-KV key for active per-request LoRA scales (0 when empty).
+
+    Matches `pkv_compute_slot_lora_key()` in `src/cuda/awzeal_prefix_kv.cuh` and
+    `compute_lora_key()` in `rust/awzeal-d/crates/zeal-server/src/prefix_kv.rs` bit-for-bit
+    so `q4_pkv_restore()` preserves active slot LoRA scales (`preserve_lora=1`).
+    """
     if not lora_scales:
         return 0
-    h = 14695981039346656037
-    for aid, sc in sorted(lora_scales.items()):
-        part = f"{int(aid)}:{round(float(sc), 4):.4f}".encode("ascii")
-        for b in part:
-            h = ((h ^ b) * 1099511628211) & _MASK64
-    return h or 1
+    h = 0xCBF29CE484222325
+    any_active = False
+    for aid, sc in sorted((int(k), v) for k, v in lora_scales.items()):
+        # Match C `float s = ls->h_slot_scales[slot][a]` (IEEE-754 float32 stored via q4_lora_set_slot_scale)
+        s = float(ctypes.c_float(float(sc)).value)
+        if abs(s) <= 1e-8:
+            continue
+        q = _llround_half_away(s * 10000.0)
+        if q == 0:
+            continue
+        any_active = True
+        word = ((aid & 0xFFFFFFFF) << 32) | (q & 0xFFFFFFFF)
+        h = _pkv_mix(h, word)
+    if not any_active:
+        return 0
+    return 1 if h == 0 else h
+
+
+def parse_lora_ids_header(raw: Optional[str]) -> List[tuple[str, float]]:
+    """Parse `X-Awzeal-Lora-Ids` HTTP header into ordered `(raw_id, scale)` pairs.
+
+    Supports comma-separated adapter IDs/names and optional `id=scale` syntax
+    (e.g. `"0, 2"`, `"0=0.75, 1=0.5"`, `"metaskills=0.8, 2"`).
+    Empty or whitespace-only values return `[]`. Raises `ValueError` on malformed tokens.
+    """
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    out: List[tuple[str, float]] = []
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" in item:
+            lhs, rhs = item.split("=", 1)
+            raw_id = lhs.strip()
+            raw_scale = rhs.strip()
+            if not raw_id:
+                raise ValueError(f"Empty LoRA adapter id in X-Awzeal-Lora-Ids item {item!r}")
+            try:
+                sc = float(raw_scale)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid LoRA scale {raw_scale!r} for adapter {raw_id!r} in X-Awzeal-Lora-Ids"
+                ) from exc
+            if not math.isfinite(sc):
+                raise ValueError(
+                    f"Non-finite LoRA scale {raw_scale!r} for adapter {raw_id!r} in X-Awzeal-Lora-Ids"
+                )
+            out.append((raw_id, sc))
+        else:
+            out.append((item, 1.0))
+    return out
 
 
 def _has_unclosed_tool_call(text: str) -> bool:
@@ -1759,22 +1831,171 @@ class AwzealQwen4V2Engine:
             self._lora_default_scales[aid] = float(item.get("scale", 0.0))
         return self.list_lora_adapters()
 
-    def resolve_request_lora(self, req_lora: Any) -> dict[int, float]:
-        """Resolve effective non-zero {adapter_id: scale} for a request. Default is always 0.0 unless set."""
-        scales = {aid: s for aid, s in self._lora_default_scales.items() if abs(s) > 1e-8}
-        if isinstance(req_lora, list):
-            scales = {}
-            valid_ids = {m["id"] for m in self._lora_adapters}
-            for item in req_lora:
-                if not isinstance(item, dict) or "id" not in item:
-                    continue
-                aid = int(item["id"])
+    def _resolve_lora_adapter_id(self, raw_id: Any) -> int:
+        valid_ids = {int(m["id"]) for m in self._lora_adapters}
+        if isinstance(raw_id, bool):
+            raise ValueError(f"Invalid LoRA adapter id {raw_id!r}")
+        if isinstance(raw_id, int):
+            if raw_id not in valid_ids:
+                raise ValueError(f"Unknown LoRA adapter id {raw_id}")
+            return raw_id
+        if isinstance(raw_id, str):
+            s = raw_id.strip()
+            if not s:
+                raise ValueError("Empty LoRA adapter id")
+            if re.fullmatch(r"[+-]?\d+", s):
+                aid = int(s)
                 if aid not in valid_ids:
                     raise ValueError(f"Unknown LoRA adapter id {aid}")
-                sc = float(item.get("scale", 0.0))
-                if abs(sc) > 1e-8:
-                    scales[aid] = sc
-        return scales
+                return aid
+            low = s.lower()
+            for m in self._lora_adapters:
+                cands = set()
+                for k in ("lora_id", "name", "alias"):
+                    v = m.get(k)
+                    if v:
+                        cands.add(str(v).strip().lower())
+                p = str(m.get("path") or "").strip()
+                if p:
+                    base = os.path.basename(p).lower()
+                    cands.add(base)
+                    stem = Path(base).stem
+                    cands.add(stem)
+                    if stem.endswith(".adapter"):
+                        cands.add(stem[: -len(".adapter")])
+                if low in cands:
+                    return int(m["id"])
+            raise ValueError(f"Unknown LoRA adapter id {s!r}")
+        try:
+            aid = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid LoRA adapter id {raw_id!r}") from exc
+        if aid not in valid_ids:
+            raise ValueError(f"Unknown LoRA adapter id {aid}")
+        return aid
+
+    @staticmethod
+    def _parse_finite_lora_scale(raw_scale: Any, label: str = "scale") -> float:
+        if isinstance(raw_scale, bool):
+            raise ValueError(f"Invalid LoRA {label}: {raw_scale!r}")
+        try:
+            sc = float(raw_scale)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid LoRA {label}: {raw_scale!r}") from exc
+        if not math.isfinite(sc):
+            raise ValueError(f"Non-finite LoRA {label}: {raw_scale!r}")
+        return sc
+
+    def resolve_request_lora(
+        self,
+        req_lora: Any = None,
+        *,
+        lora_header: Optional[str] = None,
+        lora_ids: Any = None,
+        lora_scales: Any = None,
+    ) -> dict[int, float]:
+        """Resolve effective non-zero {adapter_id: scale} for a request. Default is always 0.0 unless set.
+
+        Merges `X-Awzeal-Lora-Ids` header with JSON body fields (`lora_ids`, `lora_scales`, `lora`),
+        with JSON body taking explicit precedence whenever both header and body are provided.
+        """
+        hdr_entries = parse_lora_ids_header(lora_header)
+        has_header = bool(hdr_entries)
+        has_body_lora = isinstance(req_lora, list)
+        has_body_ids = lora_ids is not None
+        has_body_scales = lora_scales is not None
+        has_body = has_body_lora or has_body_ids or has_body_scales
+
+        if not has_header and not has_body:
+            return {aid: s for aid, s in self._lora_default_scales.items() if abs(s) > 1e-8}
+
+        merged: dict[int, float] = {}
+        # 1. HTTP header `X-Awzeal-Lora-Ids`
+        for raw_id, sc in hdr_entries:
+            aid = self._resolve_lora_adapter_id(raw_id)
+            merged[aid] = sc
+
+        # 2. Explicit empty body override clears header/defaults
+        if (
+            (has_body_lora and len(req_lora) == 0 and not has_body_ids and not has_body_scales)
+            or (
+                has_body_ids
+                and not has_body_scales
+                and not has_body_lora
+                and (
+                    (isinstance(lora_ids, list) and len(lora_ids) == 0)
+                    or (isinstance(lora_ids, str) and not lora_ids.strip())
+                )
+            )
+        ):
+            return {}
+
+        # 3. JSON body `lora_ids`
+        body_id_entries: List[tuple[int, float]] = []
+        if has_body_ids:
+            if isinstance(lora_ids, str):
+                for raw_id, sc in parse_lora_ids_header(lora_ids):
+                    body_id_entries.append((self._resolve_lora_adapter_id(raw_id), sc))
+            elif isinstance(lora_ids, list):
+                for item in lora_ids:
+                    if isinstance(item, dict) and "id" in item:
+                        aid = self._resolve_lora_adapter_id(item["id"])
+                        sc = self._parse_finite_lora_scale(item.get("scale", 1.0))
+                        body_id_entries.append((aid, sc))
+                    elif isinstance(item, str) and "=" in item:
+                        for raw_id, sc in parse_lora_ids_header(item):
+                            body_id_entries.append((self._resolve_lora_adapter_id(raw_id), sc))
+                    else:
+                        body_id_entries.append((self._resolve_lora_adapter_id(item), 1.0))
+            elif isinstance(lora_ids, int) and not isinstance(lora_ids, bool):
+                body_id_entries.append((self._resolve_lora_adapter_id(lora_ids), 1.0))
+            else:
+                raise ValueError("lora_ids must be a list, comma-separated string, or integer")
+
+        # 4. JSON body `lora_scales` (takes explicit precedence over header and `lora_ids` defaults)
+        if has_body_scales:
+            if isinstance(lora_scales, dict):
+                for aid, sc in body_id_entries:
+                    merged[aid] = sc
+                for raw_k, raw_v in lora_scales.items():
+                    aid = self._resolve_lora_adapter_id(raw_k)
+                    merged[aid] = self._parse_finite_lora_scale(raw_v)
+            elif isinstance(lora_scales, list):
+                if not has_body_ids:
+                    raise ValueError("lora_scales as a list requires lora_ids")
+                if len(lora_scales) != len(body_id_entries):
+                    raise ValueError(
+                        f"lora_scales length ({len(lora_scales)}) must match lora_ids length ({len(body_id_entries)})"
+                    )
+                for (aid, _default_sc), raw_v in zip(body_id_entries, lora_scales):
+                    merged[aid] = self._parse_finite_lora_scale(raw_v)
+            elif isinstance(lora_scales, (int, float)) and not isinstance(lora_scales, bool):
+                sc = self._parse_finite_lora_scale(lora_scales)
+                if body_id_entries:
+                    for aid, _ in body_id_entries:
+                        merged[aid] = sc
+                else:
+                    for aid in list(merged.keys()):
+                        merged[aid] = sc
+            else:
+                raise ValueError("lora_scales must be a dict, list, or number")
+        elif has_body_ids:
+            for aid, sc in body_id_entries:
+                merged[aid] = sc
+
+        # 5. JSON body `lora` list of {id, scale} (highest explicit precedence)
+        if has_body_lora:
+            if len(req_lora) == 0:
+                merged.clear()
+            else:
+                for item in req_lora:
+                    if not isinstance(item, dict) or "id" not in item:
+                        continue
+                    aid = self._resolve_lora_adapter_id(item["id"])
+                    sc = self._parse_finite_lora_scale(item.get("scale", 0.0))
+                    merged[aid] = sc
+
+        return {aid: sc for aid, sc in merged.items() if abs(sc) > 1e-8}
 
     def apply_slot_lora(self, slot: int, scales: dict[int, float]) -> None:
         if not self.lora_supported:
@@ -3308,8 +3529,19 @@ def _make_handler(sched: _ContinuousBatchScheduler):
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            lora_header = self.headers.get("X-Awzeal-Lora-Ids")
+            body_lora_ids = body.get("lora_ids")
+            body_lora_scales = body.get("lora_scales")
             try:
-                lora_scales = eng.resolve_request_lora(body.get("lora"))
+                if lora_header is not None or body_lora_ids is not None or body_lora_scales is not None:
+                    lora_scales = eng.resolve_request_lora(
+                        body.get("lora"),
+                        lora_header=lora_header,
+                        lora_ids=body_lora_ids,
+                        lora_scales=body_lora_scales,
+                    )
+                else:
+                    lora_scales = eng.resolve_request_lora(body.get("lora"))
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return

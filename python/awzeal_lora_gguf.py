@@ -26,20 +26,130 @@ Qwen4-35B-A3B `qwen4exp`) and dense `qwen3` models:
 """
 from __future__ import annotations
 
+import array
+import ctypes
 import json
+import math
 import os
 import re
 import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     import numpy as np  # type: ignore[import-not-found]
-except ImportError as _np_exc:  # pragma: no cover - exercised by unit test via monkeypatch
-    raise ImportError(
-        "Loading --lora GGUF adapters requires numpy. Install it with: pip install numpy"
-    ) from _np_exc
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+
+class _StdlibCtypesView:
+    """Minimal numpy-compatible `.ctypes` facade (`data`, `data_as`) over a contiguous `array.array`."""
+
+    __slots__ = ("_buf", "_c_buf")
+
+    def __init__(self, buf: array.array, c_type: Any) -> None:
+        self._buf = buf
+        self._c_buf = (c_type * len(buf)).from_buffer(buf)
+
+    @property
+    def data(self) -> int:
+        return int(self._buf.buffer_info()[0])
+
+    def data_as(self, ptr_type: Any) -> Any:
+        return ctypes.cast(self._c_buf, ptr_type)
+
+
+class StdlibArray:
+    """Zero-dependency contiguous float32/float16 tensor fallback when `numpy` is unavailable.
+
+    Exposes the subset of `numpy.ndarray` attributes/methods used by `LoraPair`,
+    `awzeal_qwen4_v2_serve.py`, `awzeal_serve.py`, and GGUF writers:
+    `.shape`, `.ndim`, `.size`, `.dtype`, `.ctypes.data`, `.ctypes.data_as()`,
+    `.tobytes()`, `.tolist()`, `len()`, and indexing.
+    """
+
+    __slots__ = ("_buf", "shape", "dtype", "_ctypes_view")
+
+    def __init__(self, buf: array.array, shape: Tuple[int, ...], dtype: str = "float32") -> None:
+        self._buf = buf
+        self.shape = tuple(int(d) for d in shape)
+        self.dtype = dtype
+        self._ctypes_view: Optional[_StdlibCtypesView] = None
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return len(self._buf)
+
+    @property
+    def ctypes(self) -> _StdlibCtypesView:
+        if self._ctypes_view is None:
+            c_type = ctypes.c_uint16 if self.dtype == "float16" else ctypes.c_float
+            self._ctypes_view = _StdlibCtypesView(self._buf, c_type)
+        return self._ctypes_view
+
+    def tobytes(self) -> bytes:
+        if sys.byteorder != "little":
+            tmp = array.array(self._buf.typecode, self._buf)
+            tmp.byteswap()
+            return tmp.tobytes()
+        return self._buf.tobytes()
+
+    def _flat_floats(self) -> List[float]:
+        if self.dtype == "float16":
+            raw = self.tobytes()
+            n = len(self._buf)
+            return list(struct.unpack_from(f"<{n}e", raw, 0)) if n else []
+        return list(self._buf)
+
+    def tolist(self) -> List[Any]:
+        flat = self._flat_floats()
+        if len(self.shape) == 1:
+            return flat
+        if len(self.shape) == 2:
+            rows, cols = self.shape
+            return [flat[r * cols : (r + 1) * cols] for r in range(rows)]
+        return flat
+
+    def __len__(self) -> int:
+        return self.shape[0] if self.shape else 0
+
+    def __getitem__(self, idx: Any) -> Any:
+        if len(self.shape) == 1:
+            if self.dtype == "float16":
+                return self._flat_floats()[idx]
+            return self._buf[idx]
+        if len(self.shape) == 2:
+            rows, cols = self.shape
+            if isinstance(idx, tuple) and len(idx) == 2:
+                r, c = int(idx[0]), int(idx[1])
+                if r < 0:
+                    r += rows
+                if c < 0:
+                    c += cols
+                if not (0 <= r < rows and 0 <= c < cols):
+                    raise IndexError(idx)
+                pos = r * cols + c
+                if self.dtype == "float16":
+                    return struct.unpack("<e", struct.pack("<H", self._buf[pos]))[0]
+                return self._buf[pos]
+            if isinstance(idx, int):
+                r = idx + rows if idx < 0 else idx
+                if not (0 <= r < rows):
+                    raise IndexError(idx)
+                if self.dtype == "float16":
+                    row_u16 = self._buf[r * cols : (r + 1) * cols]
+                    return [struct.unpack("<e", struct.pack("<H", u))[0] for u in row_u16]
+                return list(self._buf[r * cols : (r + 1) * cols])
+        raise TypeError(f"Unsupported index {idx!r} for StdlibArray of shape {self.shape}")
+
+    def __repr__(self) -> str:
+        return f"StdlibArray(shape={self.shape}, dtype={self.dtype!r})"
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
@@ -187,26 +297,133 @@ def _read_meta_value(buf: memoryview, pos: int, vtype: int) -> Tuple[Any, int]:
     raise ValueError(f"Unsupported GGUF metadata type {vtype}")
 
 
-def _decode_tensor_f32(raw: memoryview, ggml_type: int, ne: Tuple[int, ...]) -> np.ndarray:
+def _decode_f32_stdlib(raw: memoryview, numel: int) -> array.array:
+    nbytes = numel * 4
+    if len(raw) < nbytes:
+        raise ValueError(f"Truncated F32 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+    arr = array.array("f")
+    arr.frombytes(raw[:nbytes])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr
+
+
+def _decode_f16_stdlib(raw: memoryview, numel: int) -> array.array:
+    nbytes = numel * 2
+    if len(raw) < nbytes:
+        raise ValueError(f"Truncated F16 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+    if numel == 0:
+        return array.array("f")
+    return array.array("f", struct.unpack_from(f"<{numel}e", raw, 0))
+
+
+def _decode_bf16_stdlib(raw: memoryview, numel: int) -> array.array:
+    nbytes = numel * 2
+    if len(raw) < nbytes:
+        raise ValueError(f"Truncated BF16 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+    if numel == 0:
+        return array.array("f")
+    out = bytearray(numel * 4)
+    src = raw[:nbytes]
+    # Little-endian IEEE-754 float32 stores its upper 16 bits (BF16) in bytes [2, 3], [6, 7], ...
+    out[2::4] = src[0::2]
+    out[3::4] = src[1::2]
+    arr = array.array("f")
+    arr.frombytes(out)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr
+
+
+def _pack_f16_stdlib(vals: List[float]) -> bytes:
+    if not vals:
+        return b""
+    try:
+        return struct.pack(f"<{len(vals)}e", *vals)
+    except OverflowError:
+        parts: List[bytes] = []
+        for v in vals:
+            fv = float(v)
+            try:
+                parts.append(struct.pack("<e", fv))
+            except OverflowError:
+                parts.append(struct.pack("<e", math.copysign(math.inf, fv)))
+        return b"".join(parts)
+
+
+def _extract_2d_stdlib(mat: Any, dtype_norm: str) -> Tuple[Tuple[int, int], bytes]:
+    if isinstance(mat, StdlibArray):
+        if mat.ndim != 2:
+            raise ValueError(f"Expected 2D tensor, got shape {mat.shape}")
+        rows, cols = mat.shape
+        if dtype_norm == "f32" and mat.dtype == "float32":
+            return (rows, cols), mat.tobytes()
+        if dtype_norm == "f16" and mat.dtype == "float16":
+            return (rows, cols), mat.tobytes()
+        flat = mat._flat_floats()
+    else:
+        if not isinstance(mat, (list, tuple)) or not mat:
+            raise ValueError("Expected non-empty 2D sequence for LoRA tensor")
+        rows = len(mat)
+        first = mat[0]
+        if not isinstance(first, (list, tuple)):
+            raise ValueError("Expected 2D sequence for LoRA tensor")
+        cols = len(first)
+        flat = []
+        for row in mat:
+            if not isinstance(row, (list, tuple)) or len(row) != cols:
+                raise ValueError("Ragged 2D sequence for LoRA tensor")
+            flat.extend(float(x) for x in row)
+    if dtype_norm == "f32":
+        return (rows, cols), struct.pack(f"<{rows * cols}f", *flat)
+    return (rows, cols), _pack_f16_stdlib(flat)
+
+
+def _extract_1d_f32_stdlib(vec: Any) -> Tuple[int, bytes]:
+    if isinstance(vec, StdlibArray):
+        flat = vec._flat_floats()
+    elif isinstance(vec, (list, tuple)):
+        flat = [float(x) for x in vec]
+    else:
+        raise ValueError("Expected 1D sequence for router bias tensor")
+    return len(flat), struct.pack(f"<{len(flat)}f", *flat)
+
+
+def _decode_tensor_f32(raw: memoryview, ggml_type: int, ne: Tuple[int, ...]) -> Any:
     """Decode a 2D GGUF tensor into C-contiguous float32 [rows, cols].
 
     GGUF stores dimensions in ggml order (ne[0] = innermost/cols, ne[1] = rows),
-    so the C-order numpy array has shape (ne[1], ne[0]).
+    so the C-order array has shape (ne[1], ne[0]). Uses numpy when installed and
+    falls back transparently to pure-stdlib `StdlibArray` otherwise.
     """
     if len(ne) != 2:
         raise ValueError(f"LoRA tensor must be 2D, got dims {ne}")
     cols, rows = int(ne[0]), int(ne[1])
     numel = rows * cols
     if ggml_type == GGML_TYPE_F32:
-        arr = np.frombuffer(raw[: numel * 4], dtype="<f4").reshape(rows, cols).copy()
-        return arr
+        if np is not None:
+            nbytes = numel * 4
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated F32 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+            return np.frombuffer(raw[:nbytes], dtype="<f4").reshape(rows, cols).copy()
+        return StdlibArray(_decode_f32_stdlib(raw, numel), (rows, cols), "float32")
     if ggml_type == GGML_TYPE_F16:
-        arr = np.frombuffer(raw[: numel * 2], dtype="<f2").reshape(rows, cols).astype(np.float32)
-        return np.ascontiguousarray(arr)
+        if np is not None:
+            nbytes = numel * 2
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated F16 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+            arr = np.frombuffer(raw[:nbytes], dtype="<f2").reshape(rows, cols).astype(np.float32)
+            return np.ascontiguousarray(arr)
+        return StdlibArray(_decode_f16_stdlib(raw, numel), (rows, cols), "float32")
     if ggml_type == GGML_TYPE_BF16:
-        u16 = np.frombuffer(raw[: numel * 2], dtype="<u2").reshape(rows, cols)
-        u32 = u16.astype(np.uint32) << 16
-        return np.ascontiguousarray(u32.view(np.float32))
+        if np is not None:
+            nbytes = numel * 2
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated BF16 LoRA tensor data: need {nbytes} bytes, got {len(raw)}")
+            u16 = np.frombuffer(raw[:nbytes], dtype="<u2").reshape(rows, cols)
+            u32 = u16.astype(np.uint32) << 16
+            return np.ascontiguousarray(u32.view(np.float32))
+        return StdlibArray(_decode_bf16_stdlib(raw, numel), (rows, cols), "float32")
     raise ValueError(f"Unsupported LoRA tensor dtype {ggml_type}; expected F32(0), F16(1), or BF16(30)")
 
 
@@ -299,8 +516,8 @@ def load_lora_gguf(
                 layer=layer,
                 target_name=target_name,
                 target_id=tid,
-                lora_a=np.ascontiguousarray(a_mat, dtype=np.float32),
-                lora_b=np.ascontiguousarray(b_mat, dtype=np.float32),
+                lora_a=np.ascontiguousarray(a_mat, dtype=np.float32) if np is not None else a_mat,
+                lora_b=np.ascontiguousarray(b_mat, dtype=np.float32) if np is not None else b_mat,
             )
         )
 
@@ -368,15 +585,25 @@ def write_lora_gguf(
     for layer, target_name, a_mat, b_mat in pairs:
         if target_name not in LORA_TARGET_IDS:
             raise ValueError(f"Unsupported LoRA target {target_name!r}")
-        a = np.ascontiguousarray(a_mat, dtype=np_dt)
-        b = np.ascontiguousarray(b_mat, dtype=np_dt)
-        if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
-            raise ValueError(
-                f"Invalid LoRA shapes for blk.{layer}.{target_name}: a={a.shape}, b={b.shape}"
-            )
+        if np is not None and not isinstance(a_mat, StdlibArray) and not isinstance(b_mat, StdlibArray):
+            a = np.ascontiguousarray(a_mat, dtype=np_dt)
+            b = np.ascontiguousarray(b_mat, dtype=np_dt)
+            if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
+                raise ValueError(
+                    f"Invalid LoRA shapes for blk.{layer}.{target_name}: a={a.shape}, b={b.shape}"
+                )
+            a_shape, a_bytes = (int(a.shape[0]), int(a.shape[1])), a.tobytes()
+            b_shape, b_bytes = (int(b.shape[0]), int(b.shape[1])), b.tobytes()
+        else:
+            a_shape, a_bytes = _extract_2d_stdlib(a_mat, dtype_norm)
+            b_shape, b_bytes = _extract_2d_stdlib(b_mat, dtype_norm)
+            if a_shape[0] != b_shape[1]:
+                raise ValueError(
+                    f"Invalid LoRA shapes for blk.{layer}.{target_name}: a={a_shape}, b={b_shape}"
+                )
         # GGUF dims are (ne0=cols, ne1=rows)
-        tensors.append((f"blk.{layer}.{target_name}.weight.lora_a", (a.shape[1], a.shape[0]), a.tobytes()))
-        tensors.append((f"blk.{layer}.{target_name}.weight.lora_b", (b.shape[1], b.shape[0]), b.tobytes()))
+        tensors.append((f"blk.{layer}.{target_name}.weight.lora_a", (a_shape[1], a_shape[0]), a_bytes))
+        tensors.append((f"blk.{layer}.{target_name}.weight.lora_b", (b_shape[1], b_shape[0]), b_bytes))
 
     header = bytearray()
     header += GGUF_MAGIC
@@ -428,14 +655,32 @@ class MoLoraRouterGGUF:
         return int(self.n_experts) + (1 if self.has_base_slot else 0)
 
 
-def _decode_tensor_1d_f32(raw: memoryview, ggml_type: int, ne: Tuple[int, ...]) -> np.ndarray:
+def _decode_tensor_1d_f32(raw: memoryview, ggml_type: int, ne: Tuple[int, ...]) -> Any:
     if len(ne) != 1:
         raise ValueError(f"Expected 1D tensor, got dims {ne}")
     n = int(ne[0])
     if ggml_type == GGML_TYPE_F32:
-        return np.frombuffer(raw[: n * 4], dtype="<f4").reshape(n).copy()
+        if np is not None:
+            nbytes = n * 4
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated F32 1D tensor: need {nbytes} bytes, got {len(raw)}")
+            return np.frombuffer(raw[:nbytes], dtype="<f4").reshape(n).copy()
+        return StdlibArray(_decode_f32_stdlib(raw, n), (n,), "float32")
     if ggml_type == GGML_TYPE_F16:
-        return np.frombuffer(raw[: n * 2], dtype="<f2").reshape(n).astype(np.float32)
+        if np is not None:
+            nbytes = n * 2
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated F16 1D tensor: need {nbytes} bytes, got {len(raw)}")
+            return np.frombuffer(raw[:nbytes], dtype="<f2").reshape(n).astype(np.float32)
+        return StdlibArray(_decode_f16_stdlib(raw, n), (n,), "float32")
+    if ggml_type == GGML_TYPE_BF16:
+        if np is not None:
+            nbytes = n * 2
+            if len(raw) < nbytes:
+                raise ValueError(f"Truncated BF16 1D tensor: need {nbytes} bytes, got {len(raw)}")
+            u16 = np.frombuffer(raw[:nbytes], dtype="<u2").reshape(n)
+            return np.ascontiguousarray((u16.astype(np.uint32) << 16).view(np.float32))
+        return StdlibArray(_decode_bf16_stdlib(raw, n), (n,), "float32")
     raise ValueError(f"Unsupported 1D router tensor dtype {ggml_type}")
 
 
@@ -466,19 +711,32 @@ def write_molora_router_gguf(
     tensors: List[Tuple[str, Tuple[int, ...], int, bytes]] = []
     for il in sorted(layers.keys()):
         w_in, b_in = layers[il]
-        w = np.ascontiguousarray(w_in, dtype="<f2")
-        if w.ndim != 2 or w.shape[0] != n_rows:
-            raise ValueError(f"blk.{il}.molora_router.weight must have shape ({n_rows}, n_embd), got {w.shape}")
+        if np is not None and not isinstance(w_in, StdlibArray):
+            w = np.ascontiguousarray(w_in, dtype="<f2")
+            if w.ndim != 2 or w.shape[0] != n_rows:
+                raise ValueError(f"blk.{il}.molora_router.weight must have shape ({n_rows}, n_embd), got {w.shape}")
+            w_rows, w_cols = int(w.shape[0]), int(w.shape[1])
+            w_bytes = w.tobytes()
+        else:
+            (w_rows, w_cols), w_bytes = _extract_2d_stdlib(w_in, "f16")
+            if w_rows != n_rows:
+                raise ValueError(
+                    f"blk.{il}.molora_router.weight must have shape ({n_rows}, n_embd), got {(w_rows, w_cols)}"
+                )
         if n_embd == 0:
-            n_embd = int(w.shape[1])
-        elif int(w.shape[1]) != n_embd:
-            raise ValueError(f"blk.{il}.molora_router.weight n_embd mismatch: {w.shape[1]} != {n_embd}")
-        tensors.append((f"blk.{il}.molora_router.weight", (w.shape[1], w.shape[0]), GGML_TYPE_F16, w.tobytes()))
+            n_embd = w_cols
+        elif w_cols != n_embd:
+            raise ValueError(f"blk.{il}.molora_router.weight n_embd mismatch: {w_cols} != {n_embd}")
+        tensors.append((f"blk.{il}.molora_router.weight", (w_cols, w_rows), GGML_TYPE_F16, w_bytes))
         if b_in is not None:
-            b = np.ascontiguousarray(b_in, dtype="<f4").reshape(-1)
-            if b.shape[0] != n_rows:
-                raise ValueError(f"blk.{il}.molora_router.bias must have length {n_rows}, got {b.shape}")
-            tensors.append((f"blk.{il}.molora_router.bias", (b.shape[0],), GGML_TYPE_F32, b.tobytes()))
+            if np is not None and not isinstance(b_in, StdlibArray):
+                b = np.ascontiguousarray(b_in, dtype="<f4").reshape(-1)
+                b_len, b_bytes = int(b.shape[0]), b.tobytes()
+            else:
+                b_len, b_bytes = _extract_1d_f32_stdlib(b_in)
+            if b_len != n_rows:
+                raise ValueError(f"blk.{il}.molora_router.bias must have length {n_rows}, got ({b_len},)")
+            tensors.append((f"blk.{il}.molora_router.bias", (b_len,), GGML_TYPE_F32, b_bytes))
 
     aliases = [str(a) for a in (expert_aliases or [f"expert_{i}" for i in range(n_experts)])]
     kvs: List[Tuple[str, int, Any]] = [
@@ -582,11 +840,37 @@ def load_molora_router_gguf(path: str | os.PathLike[str]) -> MoLoraRouterGGUF:
         il = int(m.group("layer"))
         part = m.group("part")
         if part == "weight":
-            arr = _decode_tensor_f32(mv[data_start + rel_off :], ttype, dims).astype(np.float16)
-            grouped.setdefault(il, {})["weight"] = np.ascontiguousarray(arr, dtype=np.float16)
+            if np is not None:
+                arr = _decode_tensor_f32(mv[data_start + rel_off :], ttype, dims).astype(np.float16)
+                grouped.setdefault(il, {})["weight"] = np.ascontiguousarray(arr, dtype=np.float16)
+            else:
+                if len(dims) != 2:
+                    raise ValueError(f"{p}: molora_router weight must be 2D, got dims {dims}")
+                cols, rows = int(dims[0]), int(dims[1])
+                numel = rows * cols
+                if ttype == GGML_TYPE_F16:
+                    slice_mv = mv[data_start + rel_off :]
+                    if len(slice_mv) < numel * 2:
+                        raise ValueError(
+                            f"{p}: truncated F16 molora_router weight: need {numel * 2} bytes, got {len(slice_mv)}"
+                        )
+                    u16 = array.array("H")
+                    u16.frombytes(slice_mv[: numel * 2])
+                    if sys.byteorder != "little":
+                        u16.byteswap()
+                else:
+                    dec = _decode_tensor_f32(mv[data_start + rel_off :], ttype, dims)
+                    raw_f16 = _pack_f16_stdlib(dec._flat_floats())
+                    u16 = array.array("H")
+                    u16.frombytes(raw_f16)
+                    if sys.byteorder != "little":
+                        u16.byteswap()
+                grouped.setdefault(il, {})["weight"] = StdlibArray(u16, (rows, cols), "float16")
         else:
             arr = _decode_tensor_1d_f32(mv[data_start + rel_off :], ttype, dims)
-            grouped.setdefault(il, {})["bias"] = np.ascontiguousarray(arr, dtype=np.float32)
+            grouped.setdefault(il, {})["bias"] = (
+                np.ascontiguousarray(arr, dtype=np.float32) if np is not None else arr
+            )
 
     n_rows = n_experts + (1 if has_base_slot else 0)
     layers: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
