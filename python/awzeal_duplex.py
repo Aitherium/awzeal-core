@@ -2582,7 +2582,7 @@ class DuplexSession:
         mtype = str(msg.get("type") or "").strip().lower()
         if mtype == "config":
             self._apply_config(msg)
-        elif mtype == "text_turn":
+        elif mtype in ("text_turn", "text"):
             txt = str(msg.get("text") or "").strip()
             if not txt:
                 self._send_json_safe({"type": "error", "message": "text_turn requires non-empty 'text'"})
@@ -2732,7 +2732,7 @@ class DuplexSession:
             if mtype == "nitrous.status":
                 payload["type"] = "nitrous.status"
             self._send_json_safe(payload)
-        elif mtype == "commit":
+        elif mtype in ("commit", "flush"):
             events = self.vad.flush(force=True)
             if events:
                 self._handle_vad_events(events)
@@ -2742,7 +2742,7 @@ class DuplexSession:
                     has_rant = bool(self._rant_segments)
                 if has_rant:
                     self._start_turn(text_input="")
-        elif mtype == "cancel":
+        elif mtype in ("cancel", "barge_in"):
             self._cancel_speculative()
             cancelled_id = self._cancel_active_turn(reason="client_cancel")
             if cancelled_id is None:

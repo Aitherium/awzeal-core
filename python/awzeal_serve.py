@@ -49,7 +49,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -99,7 +99,16 @@ def _plane1_gpu_lease(vram_mb: int, job_ref: str, job_kind: str = "image"):
     if not base_urls:
         yield None
         return
-    ctx = ssl._create_unverified_context()
+    verify_env = os.environ.get("AWZEAL_VERIFY_TLS", "").strip().lower()
+    if verify_env in ("0", "false", "no", "off"):
+        ctx = ssl._create_unverified_context()
+    else:
+        parsed_first = urllib.parse.urlparse(base_urls[0])
+        host_first = (parsed_first.hostname or "").strip().lower()
+        if host_first in ("127.0.0.1", "localhost", "::1") and verify_env not in ("1", "true", "yes", "on"):
+            ctx = ssl._create_unverified_context()
+        else:
+            ctx = ssl.create_default_context()
     payload = json.dumps({
         "class": "interactive_media",
         "vram_mb": int(vram_mb),
@@ -6879,7 +6888,8 @@ class AwzealBonsaiEngine:
                                 and req.get("prompt_embds") is None
                                 and int(req.get("rope_delta") or 0) == 0
                             ):
-                                _is_pure_attn = int(self._gguf_meta.get("n_rec") or 0) == 0
+                                _meta = getattr(self, "_gguf_meta", None)
+                                _is_pure_attn = isinstance(_meta, dict) and ("n_rec" in _meta) and int(_meta["n_rec"] or 0) == 0
                                 _req_vlk = self._versioned_lora_key(req_lk)
                                 best_reuse = -1
                                 with self._slot_cache_lock:
@@ -6947,7 +6957,8 @@ class AwzealBonsaiEngine:
                     #   continuation is bit-exact iff the new prompt strictly extends `cached`.
                     reuse_len = 0
                     req_vlk = self._versioned_lora_key(tuple(req.get("lora_key") or ()))
-                    is_pure_attn = int(self._gguf_meta.get("n_rec") or 0) == 0
+                    _meta = getattr(self, "_gguf_meta", None)
+                    is_pure_attn = isinstance(_meta, dict) and ("n_rec" in _meta) and int(_meta["n_rec"] or 0) == 0
                     with self._slot_cache_lock:
                         cached = self._slot_cached_ids.get(slot)
                         cached_lk = self._slot_cached_lora.get(slot, ())

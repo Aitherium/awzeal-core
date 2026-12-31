@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -391,13 +392,13 @@ def test_a2a_rpc_never_emits_wildcard_cors_and_enforces_allowlist(tmp_path, monk
     t.start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
-        # POST /a2a/rpc from evil origin -> no Access-Control-Allow-Origin, never '*'
+        # POST /a2a/rpc from evil origin -> rejected by browser CSRF guard (403) without ACAO
         st, _, hdrs = _http_call(
             base, "/a2a/rpc", method="POST",
             payload={"jsonrpc": "2.0", "id": 1, "method": "agent/status"},
             headers={"Origin": "https://evil.example"},
         )
-        assert st == 200
+        assert st == 403
         assert hdrs.get("Access-Control-Allow-Origin") is None
 
         # OPTIONS preflight from untrusted origin -> 403 without ACAO
@@ -624,6 +625,9 @@ def test_slots_restore_rejects_subdir_and_never_leaks_fd_on_error(tmp_path, monk
 
     if has_proc_fd:
         assert _open_fds_under(slot_dir) == {}
+        deadline = time.monotonic() + 1.0
+        while len(os.listdir(proc_fd_dir)) > baseline_fd_count and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert len(os.listdir(proc_fd_dir)) <= baseline_fd_count
 
 

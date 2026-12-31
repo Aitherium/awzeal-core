@@ -470,6 +470,10 @@ class Awzeal3FSKVStore:
     def native(self) -> bool:
         return self._handle is not None
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Awzeal3FSKVStore is closed")
+
     def put(
         self,
         key: bytes,
@@ -479,6 +483,7 @@ class Awzeal3FSKVStore:
         depth: int = 0,
         lora_key: int = 0,
     ) -> int:
+        self._ensure_open()
         if self._handle is not None:
             r = root if root is not None else key
             etag = ctypes.c_uint64(0)
@@ -512,6 +517,7 @@ class Awzeal3FSKVStore:
             return etag_v
 
     def exists(self, key: bytes, *, lora_key: int = 0) -> Tuple[bool, int, int]:
+        self._ensure_open()
         if self._handle is not None:
             olen = ctypes.c_uint64(0)
             oetag = ctypes.c_uint64(0)
@@ -533,6 +539,7 @@ class Awzeal3FSKVStore:
         lora_key: int = 0,
         mode: ReadMode = ReadMode.NORMAL,
     ) -> Optional[bytes]:
+        self._ensure_open()
         if self._handle is not None:
             ok, sz, _ = self.exists(key, lora_key=lora_key)
             if not ok:
@@ -572,6 +579,7 @@ class Awzeal3FSKVStore:
             return val[0]
 
     def delete(self, key: bytes, *, lora_key: int = 0) -> bool:
+        self._ensure_open()
         if self._handle is not None:
             return int(self._lib.awzeal_3fs_kv_delete(
                 self._handle, key, len(key), int(lora_key)
@@ -584,6 +592,7 @@ class Awzeal3FSKVStore:
             return True
 
     def sync_footer(self) -> None:
+        self._ensure_open()
         if self._handle is not None:
             rc = int(self._lib.awzeal_3fs_kv_sync_footer(self._handle))
             if rc != AWZEAL_3FS_OK:

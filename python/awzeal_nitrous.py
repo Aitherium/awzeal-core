@@ -101,14 +101,21 @@ def _load_nitrous_lib() -> ctypes.CDLL | None:
     with _LIB_LOCK:
         if _LIB_HANDLE is not None:
             return _LIB_HANDLE
+        ext = "dylib" if (hasattr(os, "uname") and os.uname().sysname == "Darwin") else "so"
+        libname = f"libawzeal_nitrous.{ext}"
         candidates = []
         env_p = os.environ.get("AWZEAL_NITROUS_LIB", "").strip()
         if env_p:
             candidates.append(Path(env_p))
         here = Path(__file__).resolve().parent
-        candidates.append(here / "libawzeal_nitrous.so")
-        candidates.append(Path("/opt/awzeal/libawzeal_nitrous.so"))
-        last_err = "libawzeal_nitrous.so not found"
+        candidates.extend([
+            here / libname,
+            here.parent / "build" / libname,
+            here / "out-bonsai" / libname,
+            Path("/opt/awzeal/out-bonsai") / libname,
+            Path("/opt/awzeal") / libname,
+        ])
+        last_err = f"{libname} not found"
         for p in candidates:
             if not p.is_file():
                 continue

@@ -222,9 +222,14 @@ int awz_stillness_load(const char *path, awz_stillness **out, char *err, size_t 
     }
 
     /* Loop-LoRA: core layers x 7 projections; dims inferred from tensors, rank must match. */
+    if (info->core_end - info->core_start > 1024u) {
+        set_err(err, errlen, "implausible core layer span", NULL);
+        rc = AWZ_STILL_EFORMAT;
+        goto fail;
+    }
     m->n_core = (int)(info->core_end - info->core_start);
     m->n_lora = m->n_core * AWZ_STILL_N_PROJ;
-    if ((uint32_t)m->n_lora != info->lora_count || info->lora_rank == 0) {
+    if ((uint32_t)m->n_lora != info->lora_count || info->lora_rank == 0 || info->lora_rank > 256u) {
         set_err(err, errlen, "lora_count != (core_end-core_start) * 7", NULL);
         rc = AWZ_STILL_EFORMAT;
         goto fail;
@@ -241,7 +246,8 @@ int awz_stillness_load(const char *path, awz_stillness **out, char *err, size_t 
             ta = awz_gguf_find_tensor(&g, na);
             tb = awz_gguf_find_tensor(&g, nb);
             if (!ta || !tb || ta->n_dims != 2 || tb->n_dims != 2 || ta->ne[1] != info->lora_rank ||
-                tb->ne[0] != info->lora_rank) {
+                tb->ne[0] != info->lora_rank || ta->ne[0] == 0 || tb->ne[1] == 0 ||
+                ta->ne[0] > (1u << 20) || tb->ne[1] > (1u << 20)) {
                 set_err(err, errlen, "missing/malformed LoRA tensor", na);
                 rc = AWZ_STILL_EFORMAT;
                 goto fail;
@@ -288,6 +294,7 @@ void awz_stillness_default_policy(const awz_stillness *m, awz_stillness_policy *
 }
 
 int awz_stillness_decide(const awz_stillness_policy *p, int k, float p_correct, float energy) {
+    if (!p || !isfinite(p_correct) || !isfinite(energy)) return AWZ_STILL_ABSTAIN;
     /* Python compares float(tensor) (float32 widened to double) against double thresholds. */
     double pc = (double)p_correct, e = (double)energy;
     int halted = pc >= p->halt_prob && e <= p->halt_energy;

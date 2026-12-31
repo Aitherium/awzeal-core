@@ -6,7 +6,7 @@
 # zero Chronicle/Strata/Watchdog/TokenGate code.
 #
 # Install binary:
-#   sudo install -m 0755 /opt/_itarchitect/awzeal-d/target/release/awzeal-d /usr/local/bin/awzeal-d
+#   sudo install -m 0755 rust/awzeal-d/target/release/awzeal-d /usr/local/bin/awzeal-d
 # Install unit (after verifying on shadow port :18126):
 #   sudo install -m 0644 packaging/systemd/awzeal-d.service /etc/systemd/system/awzeal-d.service
 #   sudo systemctl daemon-reload
