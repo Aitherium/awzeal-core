@@ -1412,7 +1412,7 @@ def main() -> int:
     ap.add_argument("--mode", choices=["bench-server", "bench-client", "worker", "coordinator", "openai-coordinator", "single", "serve-gguf"], required=True)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8139)
-    ap.add_argument("--peer-host", default="100.64.0.2")
+    ap.add_argument("--peer-host", default="127.0.0.1")
     ap.add_argument("--peer-port", type=int, default=8139)
     ap.add_argument("--hc-dim", type=int, default=4 * 5120)
     ap.add_argument("--fp16", action="store_true", help="Opt in to legacy 40 KiB FP16 activation hop (default: 80 KiB F32)")

@@ -10,6 +10,7 @@ Covers uncovered edge cases probed during Gate 2 review:
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 import subprocess
 import tempfile
@@ -19,8 +20,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LIB_PATH = REPO_ROOT / "build" / "libawzeal_superintelligence.so"
 BIN_PATH = REPO_ROOT / "rust" / "awzeal-d" / "target" / "release" / "awzeal-d"
-Q8_GGUF = Path("/srv/aither-models/superintelligence-1/Superintelligence-1-Q8_0.gguf")
-AITHEROS_ROOT = Path("/var/mnt/c/AitherOS-Fresh/AitherOS")
+Q8_GGUF = Path(os.environ.get("AWZEAL_SI_Q8_GGUF", "/srv/aither-models/superintelligence-1/Superintelligence-1-Q8_0.gguf"))
+AITHEROS_ROOT = Path(os.environ.get("AITHEROS_ROOT", "")) if os.environ.get("AITHEROS_ROOT") else Path("/nonexistent/aitheros")
 
 
 def _load_c_lib() -> ctypes.CDLL:

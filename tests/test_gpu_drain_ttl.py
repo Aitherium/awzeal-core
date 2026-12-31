@@ -362,9 +362,9 @@ def test_cuda_prefill_negative_rc_fails_closed_with_503_and_degrades_health(stre
         else:
             assert "CUDA prefill failed" in str(err)
 
-        # /health must report degraded / cuda_healthy=False (not silent ok)
+        # /health must report degraded / cuda_healthy=False with HTTP 503 (fail closed)
         hcode, health, _ = _http_json(port, "GET", "/health")
-        assert hcode == 200
+        assert hcode == 503
         assert health["status"] == "degraded"
         assert health["cuda_healthy"] is False
         assert "CUDA prefill failed" in str(health["cuda_error"])
@@ -405,7 +405,7 @@ def test_cuda_decode_negative_token_fails_closed_not_stop() -> None:
         assert code == 503
         assert "invalid token id -1" in str(body["error"])
         hcode, health, _ = _http_json(port, "GET", "/health")
-        assert hcode == 200
+        assert hcode == 503
         assert health["cuda_healthy"] is False
     finally:
         _stop_server(sched, srv)

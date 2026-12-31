@@ -102,6 +102,7 @@ typedef struct {
 } nitrous_dsp_t;
 
 static inline float clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return 0.0f;
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -143,9 +144,12 @@ int nitrous_aec_feed_far_end(
     if (!ctx || !far_pcm || n_samples <= 0) return 0;
     if (src_sample_rate <= 0) src_sample_rate = ctx->sample_rate;
 
-    int out_n = (src_sample_rate == ctx->sample_rate)
-        ? n_samples
-        : (int)((double)n_samples * (double)ctx->sample_rate / (double)src_sample_rate);
+    double out_d = (src_sample_rate == ctx->sample_rate)
+        ? (double)n_samples
+        : ((double)n_samples * (double)ctx->sample_rate / (double)src_sample_rate);
+    if (!isfinite(out_d) || out_d <= 0.0) return 0;
+    if (out_d > 2147483647.0) out_d = 2147483647.0;
+    int out_n = (int)out_d;
     if (out_n <= 0) return 0;
 
     double step = (double)src_sample_rate / (double)ctx->sample_rate;
@@ -157,8 +161,12 @@ int nitrous_aec_feed_far_end(
         } else {
             double idx = (double)i * step;
             int i0 = (int)idx;
+            if (i0 < 0) i0 = 0;
+            if (i0 >= n_samples) i0 = n_samples - 1;
             int i1 = (i0 + 1 < n_samples) ? (i0 + 1) : (n_samples - 1);
             float frac = (float)(idx - (double)i0);
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
             s = far_pcm[i0] * (1.0f - frac) + far_pcm[i1] * frac;
         }
         ctx->far_ring[ctx->far_write_pos] = clampf(s, -1.0f, 1.0f);

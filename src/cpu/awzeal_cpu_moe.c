@@ -250,8 +250,7 @@ int awzeal_cpu_cgroup_quota(double *out_quota_cpus) {
     double min_quota = 1e30;
 
     char cur[512];
-    strncpy(cur, cg_rel, sizeof(cur) - 1);
-    cur[sizeof(cur) - 1] = '\0';
+    snprintf(cur, sizeof(cur), "%s", cg_rel);
 
     for (;;) {
         char path[640];
@@ -1590,8 +1589,9 @@ awzeal_cpu_moe_pool_t *awzeal_cpu_moe_pool_create(
 
     awzeal_ensure_ptq1_luts();
 
-    awzeal_cpu_moe_pool_t *pool = (awzeal_cpu_moe_pool_t *)calloc(1, sizeof(*pool));
+    awzeal_cpu_moe_pool_t *pool = (awzeal_cpu_moe_pool_t *)awzeal_alloc_aligned(64, sizeof(*pool));
     if (!pool) return NULL;
+    memset(pool, 0, sizeof(*pool));
     pool->cfg = *cfg;
     pool->ops = awzeal_select_dot_ops(cfg->force_isa);
 

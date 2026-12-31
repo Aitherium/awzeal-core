@@ -1134,6 +1134,15 @@ class NVMLReader:
                         continue
             except Exception:
                 pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
 
         t = threading.Thread(target=_reader, daemon=True, name="awzeal-nvml-reader")
         t.start()
@@ -1141,9 +1150,19 @@ class NVMLReader:
     def close(self) -> None:
         self._stop = True
         proc = self._proc
+        self._proc = None
         if proc is not None:
             try:
                 proc.terminate()
+            except Exception:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
             except Exception:
                 pass
 

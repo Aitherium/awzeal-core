@@ -28,7 +28,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.signal import resample_poly
+try:
+    from scipy.signal import resample_poly
+except ImportError:  # pragma: no cover - optional dependency fallback
+    def resample_poly(x: np.ndarray, up: int, down: int) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float32).reshape(-1)
+        if len(arr) == 0 or up == down:
+            return arr
+        out_len = max(1, int(math.ceil(len(arr) * float(up) / float(down))))
+        xp = np.arange(len(arr), dtype=np.float64)
+        x_new = np.linspace(0.0, max(0, len(arr) - 1), num=out_len, dtype=np.float64)
+        return np.interp(x_new, xp, arr.astype(np.float64)).astype(np.float32)
 
 WHISPER_PRIMARY_MODEL = "whisper-large-v3-turbo"
 WHISPER_COMPAT_ALIASES = (

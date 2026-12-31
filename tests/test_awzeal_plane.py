@@ -16,7 +16,8 @@ from typing import Any
 
 import pytest
 
-AWZEAL_DIR = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parent
+AWZEAL_DIR = _HERE if (_HERE / "awzeal_serve.py").is_file() or (_HERE / "awzeal_serve.staged.py").is_file() else (_HERE.parent / "python")
 if str(AWZEAL_DIR) not in sys.path:
     sys.path.insert(0, str(AWZEAL_DIR))
 
@@ -30,6 +31,7 @@ def _load_staged_module():
     spec = importlib.util.spec_from_file_location("awzeal_serve_staged", str(target))
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
+    sys.modules["awzeal_serve_staged"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -1011,7 +1013,7 @@ def test_interactive_gpu_step_and_prefill_preemption_in_real_batch_loop():
             assert slot_expected_pos.get(s, 0) == p, f"Slot {s} prefill pos mismatch: expected {slot_expected_pos.get(s)}, got {p}"
             prefill_history.append((s, p, c))
             slot_expected_pos[s] = p + c
-            if s == 0 and p == 0 and c == 128:
+            if s == 0 and p == 0 and c == 256:
                 bg_prefill_chunk1.set()
                 bg_prefill_gate.wait(timeout=3.0)
             if want:
@@ -1111,7 +1113,7 @@ def test_interactive_gpu_step_and_prefill_preemption_in_real_batch_loop():
         for idx in range(first_3, last_3 + 1):
             assert step_history[idx][0] == (3,), f"Background leaked into interactive step {idx}: {step_history[idx]}"
 
-        # Phase 2: Chunk-level background prefill preemption (512 tokens = 4 chunks on slot 0)
+        # Phase 2: Chunk-level background prefill preemption (512 tokens = 2 x 256-token chunks on slot 0)
         slot_budget[0] = 3
         slot_budget[3] = 3
         prefill_history.clear()
@@ -1121,7 +1123,7 @@ def test_interactive_gpu_step_and_prefill_preemption_in_real_batch_loop():
 
         q0b, d0b = _enqueue(0, 512, is_interactive=False)
         assert bg_prefill_chunk1.wait(timeout=3.0), "Background chunk 1 did not run"
-        # Inject interactive slot 3 while background slot 0 is paused right after chunk 1 (pos=128)
+        # Inject interactive slot 3 while background slot 0 is paused right after chunk 1 (pos=256)
         q3b, d3b = _enqueue(3, 32, is_interactive=True)
         bg_prefill_gate.set()
 
@@ -1130,12 +1132,12 @@ def test_interactive_gpu_step_and_prefill_preemption_in_real_batch_loop():
         toks0b = _drain(q0b)
         assert d0b.wait(timeout=3.0) and len(toks0b) == 3
 
-        # Verify slot 3 prefill happened AFTER slot 0 chunk 1 (0, 0, 128) and BEFORE slot 0 chunk 2 (0, 128, 128)!
-        idx_s0_c1 = prefill_history.index((0, 0, 128))
+        # Verify slot 3 prefill happened AFTER slot 0 chunk 1 (0, 0, 256) and BEFORE slot 0 chunk 2 (0, 256, 256)!
+        idx_s0_c1 = prefill_history.index((0, 0, 256))
         idx_s3 = prefill_history.index((3, 0, 32))
-        idx_s0_c2 = prefill_history.index((0, 128, 128))
+        idx_s0_c2 = prefill_history.index((0, 256, 256))
         assert idx_s0_c1 < idx_s3 < idx_s0_c2, f"Expected chunk-level prefill preemption order, got {prefill_history}"
-        # Slot 0 was only reset ONCE (resumed seamlessly from pos=128 without reset!)
+        # Slot 0 was only reset ONCE (resumed seamlessly from pos=256 without reset!)
         assert slot_resets.count(0) == 1
 
         st = plane.scheduler_status()
