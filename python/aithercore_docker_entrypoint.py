@@ -2,11 +2,11 @@
 """Turnkey Docker entrypoint for the Aither Model Family on awzeal-core.
 
 Resolves built-in presets across AitherCore (3B / 8B / 14B), AitherBits (4B v2 / v3-Omni),
-and AitherZeal-35B (LB2 / 128E / v2.1 / Orchestrator / Engineer) — or a custom local
-``.gguf`` path — downloads from HuggingFace into ``/models`` with SHA-256 verification,
-selects the matching native C/CUDA engine (``awzeal_serve.py`` or ``awzeal_qwen4_v2_serve.py``)
-with ``aitherkvcache`` (``KV_QUANT=tq2``) and dynamic ``CTX=auto`` context sizing,
-and execs an OpenAI-compatible API server on ``http://0.0.0.0:${PORT}/v1``.
+Bonsai-2.5-27B, and AitherZeal-35B (LB2 / 128E / v3 / Orchestrator / Engineer) — or a custom local
+``.gguf`` path — downloads from HuggingFace or GitHub Releases into ``/models`` with SHA-256
+verification, selects the matching native C/CUDA engine (``awzeal_serve.py`` or
+``awzeal_qwen4_v2_serve.py``) with ``aitherkvcache`` (``KV_QUANT=tq2``) and dynamic ``CTX=auto``
+context sizing, and execs an OpenAI-compatible API server on ``http://0.0.0.0:${PORT}/v1``.
 
 Optional bonsai sidecars (``engine == "bonsai"``):
   - ``LORA``: comma-separated ``PATH`` or ``ALIAS=PATH`` pre-Hadamard LoRA GGUF(s),
@@ -25,8 +25,10 @@ import ctypes
 import hashlib
 import os
 import shlex
+import shutil
 import struct
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Tuple
 
@@ -136,13 +138,16 @@ CATALOG: Dict[str, Dict[str, Any]] = {
     },
     "aitherzeal-35b": {
         "engine": "qwen4_v2",
-        "repo": "Aitherium/AitherZeal-35B-v2.1-PTQ1_0-MoTE",
-        "filename": "AitherZeal-35B-v2.1-PTQ1_0-MoTE.gguf",
-        "sha256": "803c874467dad2fce052e506d6e9902158dabe9e75a5de6ba4dd8c20cf112d1d",
-        "alias": "aitherzeal-35b-v2.1",
+        "repo": "Aitherium/aitherkvcache",
+        "github_release_repo": "Aitherium/aitherkvcache",
+        "github_release_tag": "aitherzeal-35b-v3-ptq1-mote",
+        "github_release_parts": 13,
+        "filename": "AitherZeal-35B-v3-PTQ1_0-MoTE.gguf",
+        "sha256": "11022ceccf08c8683fe437a8c4809d7d927c7fcb1db2dcb1f62c364d2a6c5a9f",
+        "alias": "aitherzeal-35b-v3",
         "n_ctx_train": 1048576,
         "default_kv_quant": "tq2",
-        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B-v2.1 256E MoTE · up to 1M ctx (16 GB+ GPU)",
+        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B-v3 256E MoTE · up to 1M ctx (16 GB+ GPU)",
     },
     "aitherzeal-35b-orchestrator": {
         "engine": "qwen4_v2",
@@ -152,7 +157,7 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "alias": "aitherzeal-35b-orchestrator",
         "n_ctx_train": 1048576,
         "default_kv_quant": "tq2",
-        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B Orchestrator v2 MoTE · up to 1M ctx (16 GB+ GPU)",
+        "desc": "21.93 GiB disk (~8.8 GiB VRAM via PLE) · AitherZeal-35B Orchestrator MoTE · up to 1M ctx (16 GB+ GPU)",
     },
     "aitherzeal-35b-engineer": {
         "engine": "qwen4_v2",
@@ -163,6 +168,16 @@ CATALOG: Dict[str, Dict[str, Any]] = {
         "n_ctx_train": 1048576,
         "default_kv_quant": "tq2",
         "desc": "27.43 GiB disk (~14.3 GiB VRAM body) · AitherZeal-35B Engineer v1 Mixed · up to 1M ctx (24 GB+ GPU)",
+    },
+    "bonsai2.5-27b": {
+        "engine": "bonsai",
+        "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        "filename": "Ternary-Bonsai-2.5-27B-PQ2_0.gguf",
+        "sha256": "103a11c94324029d8bae3f8152f30bba414730064cfb77438f8589db72e1aa85",
+        "alias": "bonsai2.5-27b",
+        "n_ctx_train": 262144,
+        "default_kv_quant": "tq2",
+        "desc": "6.76 GiB · Ternary-Bonsai-2.5-27B PQ2_0 · up to 256K ctx (12 GB+ GPU)",
     },
 }
 
@@ -175,13 +190,18 @@ PRESET_ALIASES: Dict[str, str] = {
     "aitherbits-4b-v2": "aitherbits-4b",
     "bits": "aitherbits-4b-omni",
     "bits-omni": "aitherbits-4b-omni",
+    "bonsai2.5": "bonsai2.5-27b",
     "zeal": "aitherzeal-35b",
+    "zeal-v3": "aitherzeal-35b",
+    "aitherzeal-35b-v3": "aitherzeal-35b",
+    "aitherzeal-35b-v2.1": "aitherzeal-35b",
     "zeal-lb2": "aitherzeal-35b-lb2",
     "zeal-128e": "aitherzeal-35b-128e",
-    "zeal-v2": "aitherzeal-35b-orchestrator",
+    "zeal-v2": "aitherzeal-35b",
     "zeal-orchestrator": "aitherzeal-35b-orchestrator",
     "zeal-engineer": "aitherzeal-35b-engineer",
-    "aitherzeal-35b-v2": "aitherzeal-35b-orchestrator",
+    "aitherzeal-35b-v2": "aitherzeal-35b",
+    "aitherzeal-35b-engineer-mixed": "aitherzeal-35b-engineer",
 }
 # Every catalog entry's canonical OpenAI alias also resolves back to its catalog key.
 for _k, _entry in CATALOG.items():
@@ -190,6 +210,14 @@ for _k, _entry in CATALOG.items():
         PRESET_ALIASES.setdefault(_al, _k)
 
 UNSUPPORTED_MODEL_REASONS: Dict[str, str] = {
+    "deepseek-v4-flash-pool": (
+        "deepseek-v4-flash-pool was retired on 2026-12-29. Use MODEL=aitherzeal-35b "
+        "(AitherZeal-35B-v3) or MODEL=bonsai2.5-27b instead."
+    ),
+    "deepseek-v4.1-flash-pool": (
+        "deepseek-v4.1-flash-pool was retired on 2026-12-29. Use MODEL=aitherzeal-35b "
+        "(AitherZeal-35B-v3) or MODEL=bonsai2.5-27b instead."
+    ),
     "aithergale-95b": (
         "AitherGale-95B uses the 'nemochonk' 512E hybrid SSM architecture, which is not yet supported "
         "by awzeal-core's libawzeal_bonsai.so (mistral3/qwen35/qwen3) or libawzeal_qwen4_v2.so (qwen4exp)."
@@ -285,6 +313,38 @@ def resolve_preset_key(model_spec: str) -> str:
     return PRESET_ALIASES.get(raw_key, raw_key)
 
 
+def _download_github_release_parts(
+    repo: str,
+    tag: str,
+    filename: str,
+    parts: int,
+    dest: Path,
+) -> None:
+    """Download split ``.part00..partNN`` release assets and assemble atomically."""
+    tmp = dest.with_suffix(dest.suffix + ".part.tmp")
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    headers = {"User-Agent": "awzeal-core-entrypoint/1.0"}
+    gh_tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if gh_tok:
+        headers["Authorization"] = f"Bearer {gh_tok}"
+    try:
+        with tmp.open("wb") as out:
+            for idx in range(parts):
+                part_name = f"{filename}.part{idx:02d}"
+                url = f"{base}/{part_name}"
+                print(
+                    f"[aithercore] Downloading {part_name} ({idx + 1}/{parts}) from {repo}@{tag}",
+                    flush=True,
+                )
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    shutil.copyfileobj(resp, out, length=1024 * 1024)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str, str]:
     key = resolve_preset_key(model_spec)
     if key in CATALOG:
@@ -292,19 +352,28 @@ def _ensure_model(model_spec: str, models_dir: Path) -> tuple[Path, str, str]:
         models_dir.mkdir(parents=True, exist_ok=True)
         dest = models_dir / entry["filename"]
         if not dest.is_file():
-            from huggingface_hub import hf_hub_download
+            if entry.get("github_release_repo") and entry.get("github_release_parts"):
+                _download_github_release_parts(
+                    entry["github_release_repo"],
+                    entry["github_release_tag"],
+                    entry["filename"],
+                    int(entry["github_release_parts"]),
+                    dest,
+                )
+            else:
+                from huggingface_hub import hf_hub_download
 
-            print(
-                f"[aithercore] Downloading {entry['repo']}/{entry['filename']} "
-                f"({entry['desc']}) -> {dest}",
-                flush=True,
-            )
-            hf_hub_download(
-                repo_id=entry["repo"],
-                filename=entry["filename"],
-                local_dir=str(models_dir),
-                token=os.environ.get("HF_TOKEN") or None,
-            )
+                print(
+                    f"[aithercore] Downloading {entry['repo']}/{entry['filename']} "
+                    f"({entry['desc']}) -> {dest}",
+                    flush=True,
+                )
+                hf_hub_download(
+                    repo_id=entry["repo"],
+                    filename=entry["filename"],
+                    local_dir=str(models_dir),
+                    token=os.environ.get("HF_TOKEN") or None,
+                )
         _verify_or_stamp(dest, entry["sha256"])
         alias = os.environ.get("MODEL_ALIAS", "").strip() or entry["alias"]
         return dest, alias, entry.get("engine", "bonsai")

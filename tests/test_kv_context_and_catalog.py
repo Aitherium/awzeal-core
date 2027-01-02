@@ -405,8 +405,13 @@ def test_entrypoint_catalog_aliases_and_launch_commands(tmp_path: Path) -> None:
         "aitherbits-4b-omni", "aitherbits-4b",
         "aitherzeal-35b-lb2", "aitherzeal-35b-128e", "aitherzeal-35b",
         "aitherzeal-35b-orchestrator", "aitherzeal-35b-engineer",
+        "bonsai2.5-27b",
     }
     assert required_presets.issubset(set(entrypoint.CATALOG.keys()))
+    assert entrypoint.CATALOG["aitherzeal-35b"]["alias"] == "aitherzeal-35b-v3"
+    assert entrypoint.resolve_preset_key("zeal") == "aitherzeal-35b"
+    assert entrypoint.resolve_preset_key("aitherzeal-35b-v3") == "aitherzeal-35b"
+    assert entrypoint.resolve_preset_key("bonsai2.5") == "bonsai2.5-27b"
 
     # Every canonical alias resolves cleanly to its catalog key
     for k, entry in entrypoint.CATALOG.items():
@@ -414,9 +419,12 @@ def test_entrypoint_catalog_aliases_and_launch_commands(tmp_path: Path) -> None:
         assert entry["n_ctx_train"] in (262144, 1048576)
         assert entry["default_kv_quant"] == "tq2"
 
-    # Honest error for unsupported AitherGale-95B (nemochonk)
+    # Honest error for unsupported AitherGale-95B (nemochonk) and retired pools
     with pytest.raises(NotImplementedError, match="nemochonk"):
         entrypoint.resolve_preset_key("aithergale-95b")
+    for retired in ("deepseek-v4-flash-pool", "deepseek-v4.1-flash-pool"):
+        with pytest.raises(NotImplementedError, match="retired"):
+            entrypoint.resolve_preset_key(retired)
 
     # Fake prefix with libraries present
     out_dir = tmp_path / "out-bonsai"
