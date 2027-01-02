@@ -7,7 +7,7 @@
 # DFlash2 + Prefix-KV + MMProj env vars, and zero Plane 2/3 state.
 
 [Unit]
-Description=AitherOS AitherZeal-35B v2 (awzeal-d native Rust Plane 1 :8126)
+Description=AitherOS AitherZeal-35B v3 (awzeal-d native Rust Plane 1 :8126)
 Documentation=https://github.com/Aitherium/awzeal-core
 After=network-online.target
 Wants=network-online.target
@@ -15,21 +15,22 @@ Wants=network-online.target
 [Container]
 Image=localhost/aither-a2f-base:cuda12.9-trt10.13
 ContainerName=aither-awzeal-35b
-Exec=/opt/awzeal/bin/awzeal-d --host 0.0.0.0 --port 8126 --max-ctx 131072 --n-slots 8 --interactive-slots 2 --max-pages 2048 --kv-quant tq2 --model-id aitherzeal-35b --extra-aliases aitherzeal-35b-v2,aitherzeal-35b-v2-256e,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b --gguf /models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
+Exec=/opt/awzeal/bin/awzeal-d --host 0.0.0.0 --port 8126 --max-ctx 131072 --n-slots 8 --interactive-slots 2 --max-pages 2048 --kv-quant tq2 --model-id aitherzeal-35b --extra-aliases aitherzeal-35b-v3,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b --gguf /models/AitherZeal-35B-v3-PTQ1_0-MoTE-body.gguf --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
 SecurityLabelDisable=true
 AddDevice=nvidia.com/gpu=all
 
-# Networking (in-network DNS for aither-opsd/MicroScheduler + host loopback/LAN)
-PublishPort=0.0.0.0:8126:8126
+# Networking (in-network DNS for aither-opsd/MicroScheduler + loopback-only host port)
+PublishPort=127.0.0.1:8126:8126
 Network=aither-network.network
 NetworkAlias=aither-awzeal-35b
 
-# Volumes (native Rust binary + precompiled SM_120 CUDA .so + 23.55 GB GGUF on native ext4)
+# Volumes (native Rust binary + precompiled CUDA .so + v3 body GGUF on native ext4)
 Volume=/opt/awzeal:/opt/awzeal:ro
 Volume=/srv/aither-models/aitherzeal-35b:/models:ro
 Volume=/var/lib/aither/awzeal-usage:/var/lib/awzeal-usage:rw
 
-# Environment (zero Python variables required)
+# Environment (zero Python variables required; supply AWZEAL_API_TOKEN and TLS paths via EnvironmentFile)
+EnvironmentFile=-/etc/aither/awzeal-d.env
 Environment=RUST_LOG=info
 Environment=AITHER_DOCKER_MODE=true
 Environment=AITHER_SERVICE=awzeal35b

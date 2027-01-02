@@ -2636,3 +2636,207 @@ async fn dynamic_lora_hotload_verifies_real_awseal_and_rejects_tampered_or_in_us
     sched.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn uniform_v1_bearer_auth_and_completions_and_gpu_drain_lease_release() {
+    let (addr, sched, srv) = start_mock_server(4, 1, 128, 32, 1, 1).await;
+    sched.set_lora_hotload_config(zeal_server::lora_manager::LoraHotloadConfig {
+        max_dynamic_loras: 4,
+        allowed_roots: Vec::new(),
+        require_awseal: false,
+        awseal_bin: std::path::PathBuf::from("/usr/local/bin/awseal"),
+        awseal_pubkey: None,
+        admin_tokens: vec!["zeal-v1-secret-token".to_string()],
+    });
+
+    // 1. /health remains accessible for liveness probes without auth
+    let (st_health, _) = http_get_json(addr, "/health").await;
+    assert_eq!(st_health, StatusCode::OK);
+
+    // 2. Unauthenticated requests to /v1/* endpoints MUST fail closed with 401
+    for path in ["/v1/models", "/v1/gpu/status", "/v1/worldmodel/status", "/v1/vision/reflex"] {
+        let (st, _) = http_get_json(addr, path).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "GET {path} must require auth");
+    }
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({ "model": "aitherzeal-35b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8 }),
+        ),
+        (
+            "/v1/completions",
+            json!({ "model": "aitherzeal-35b", "prompt": "Hello", "max_tokens": 8 }),
+        ),
+        ("/v1/gpu/drain", json!({ "ttl_s": 60 })),
+        ("/v1/gpu/lease", json!({ "lease_token": "tok-1", "ttl_s": 60 })),
+        ("/v1/gpu/release", json!({ "lease_token": "tok-1" })),
+    ] {
+        let (st, _) = http_post_raw(addr, path, &[], &payload).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "POST {path} must require auth");
+    }
+
+    let auth = [("Authorization", "Bearer zeal-v1-secret-token")];
+
+    // 3. Authenticated /v1/completions blocking JSON
+    let (st_c, raw_c) = http_post_raw(
+        addr,
+        "/v1/completions",
+        &auth,
+        &json!({ "model": "aitherzeal-35b", "prompt": "Once upon a time", "max_tokens": 12 }),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw_c));
+    let vc: Value = serde_json::from_slice(&raw_c).unwrap();
+    assert_eq!(vc["object"], "text_completion");
+    assert!(vc["choices"][0]["text"].is_string());
+
+    // 4. Authenticated /v1/completions SSE streaming
+    let (st_cs, raw_cs) = http_post_raw(
+        addr,
+        "/v1/completions",
+        &auth,
+        &json!({ "model": "aitherzeal-35b", "prompt": "Stream test", "max_tokens": 8, "stream": true }),
+    )
+    .await;
+    assert_eq!(st_cs, StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(&raw_cs);
+    assert!(sse_text.contains("\"object\":\"text_completion\""));
+    assert!(sse_text.contains("data: [DONE]"));
+
+    // 5. Authenticated /v1/gpu/drain -> conflict on competing /v1/gpu/lease -> /v1/gpu/release
+    let (st_d, raw_d) = http_post_raw(
+        addr,
+        "/v1/gpu/drain",
+        &auth,
+        &json!({ "reason": "maintenance", "ttl_s": 120 }),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw_d));
+    let vd: Value = serde_json::from_slice(&raw_d).unwrap();
+    assert_eq!(vd["drained"], true);
+    let tok = vd["lease_token"].as_str().unwrap().to_string();
+    assert!(!tok.is_empty());
+
+    let (st_conflict, _) = http_post_raw(
+        addr,
+        "/v1/gpu/lease",
+        &auth,
+        &json!({ "lease_token": "other-lease", "ttl_s": 60 }),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+
+    let (st_rel, raw_rel) = http_post_raw(
+        addr,
+        "/v1/gpu/release",
+        &auth,
+        &json!({ "lease_token": tok }),
+    )
+    .await;
+    assert_eq!(st_rel, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw_rel));
+    let vrel: Value = serde_json::from_slice(&raw_rel).unwrap();
+    assert_eq!(vrel["drained"], false);
+
+    // 6. Bind-security fail-closed validation
+    assert!(zeal_server::config::validate_bind_security("127.0.0.1", false, false).is_ok());
+    assert!(zeal_server::config::validate_bind_security("::1", false, false).is_ok());
+    assert!(zeal_server::config::validate_bind_security("0.0.0.0", false, false).is_err());
+    assert!(zeal_server::config::validate_bind_security("0.0.0.0", true, false).is_ok());
+    assert!(zeal_server::config::validate_bind_security("0.0.0.0", false, true).is_ok());
+
+    srv.shutdown().await;
+    sched.shutdown();
+}
+
+#[tokio::test]
+async fn native_rustls_https_listener_serves_verified_tls() {
+    use rustls::pki_types::ServerName;
+
+    let tmp = std::env::temp_dir().join(format!("zeal_tls_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let cert_path = tmp.join("server.crt");
+    let key_path = tmp.join("server.key");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let backend = MockBackend::new(2, 4096, 128, KvQuant::Tq2, 1, 1, true);
+    let tok = Arc::new(MockTokenizer::default());
+    let cfg = SchedulerConfig {
+        model_id: "aitherzeal-35b".to_string(),
+        extra_aliases: vec!["aitherzeal-35b-v3".to_string()],
+        prefill_chunk: 128,
+        prefill_chunk_busy: 32,
+        interactive_slots: 1,
+        bg_prefill_share: 0.5,
+        bg_prefill_share_interactive: 0.2,
+        prefill_aging_tps: 64.0,
+        spec: SpecConfig {
+            enabled: false,
+            drafter: "sam".to_string(),
+            k: 4,
+            min_ngram: 2,
+            max_ngram: 4,
+            max_batch: 1,
+            idioms: false,
+        },
+        pkv: PkvConfig {
+            enabled: true,
+            max_entries: 4,
+            min_tokens: 128,
+        },
+        loop_steer: LoopSteerConfig::default(),
+    };
+    let sched = ContinuousBatchScheduler::spawn(backend, tok, cfg);
+    let state = Arc::new(AppState {
+        scheduler: Arc::clone(&sched),
+        nvml: Arc::new(NvmlReader::disabled()),
+        worldmodel: None,
+        stillness: None,
+        reflex_vision: None,
+    });
+    let tls_cfg = zeal_server::http::TlsServerConfig {
+        cert_path: cert_path.clone(),
+        key_path,
+        ca_path: None,
+    };
+    let srv = zeal_server::http::spawn_https_server("127.0.0.1:0", state, tls_cfg)
+        .await
+        .expect("spawn_https_server");
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_bytes())) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = TcpStream::connect(srv.local_addr).await.unwrap();
+    let mut tls_stream = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("TLS handshake");
+    tls_stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_bytes = Vec::new();
+    tls_stream.read_to_end(&mut resp_bytes).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "resp={resp_str}");
+    assert!(resp_str.contains("\"status\":\"ok\""), "resp={resp_str}");
+
+    srv.shutdown().await;
+    sched.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

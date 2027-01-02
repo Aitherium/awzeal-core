@@ -129,8 +129,8 @@ pub struct Cli {
     #[arg(long = "extra-aliases", default_value = "")]
     pub extra_aliases: String,
 
-    /// HTTP listen address
-    #[arg(long, default_value = "0.0.0.0")]
+    /// HTTP listen address (defaults to loopback 127.0.0.1; non-loopback binds require an API token unless --allow-unauthenticated is set)
+    #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 
     /// HTTP listen port
@@ -300,6 +300,52 @@ pub struct Cli {
     /// Optional persisted user few-shot gaze adaptation head (`blazegaze_user_head.awrv`)
     #[arg(long = "reflex-vision-head", env = "AWZEAL_REFLEX_VISION_HEAD", default_value = "")]
     pub reflex_vision_head: String,
+
+    /// Optional comma-separated bearer/API token(s) enforced uniformly across all `/v1/*` routes
+    #[arg(long = "api-token", env = "AWZEAL_API_TOKEN", default_value = "")]
+    pub api_token: String,
+
+    /// Explicitly permit unauthenticated binding on non-loopback interfaces (unsafe; defaults to false)
+    #[arg(long = "allow-unauthenticated", env = "AWZEAL_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    pub allow_unauthenticated: bool,
+
+    /// Optional PEM server certificate chain path to enable native rustls TLS
+    #[arg(long = "tls-cert", env = "AWZEAL_TLS_CERT", default_value = "")]
+    pub tls_cert: String,
+
+    /// Optional PEM private key path to enable native rustls TLS (required when --tls-cert is set)
+    #[arg(long = "tls-key", env = "AWZEAL_TLS_KEY", default_value = "")]
+    pub tls_key: String,
+
+    /// Optional PEM CA bundle path to require client-certificate mTLS on TLS connections
+    #[arg(long = "tls-ca", env = "AWZEAL_TLS_CA", default_value = "")]
+    pub tls_ca: String,
+}
+
+/// True when `host` resolves strictly to loopback (`127.0.0.0/8`, `::1`, `localhost`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Enforce fail-closed startup when binding a non-loopback interface with zero configured auth tokens.
+pub fn validate_bind_security(
+    host: &str,
+    has_tokens: bool,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    if is_loopback_host(host) || has_tokens || allow_unauthenticated {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing unauthenticated non-loopback bind on '{host}': set AWZEAL_API_TOKEN / AWZEAL_ADMIN_TOKEN / --api-token, bind --host 127.0.0.1, or pass --allow-unauthenticated explicitly"
+    ))
 }
 
 #[derive(Debug, Clone)]
