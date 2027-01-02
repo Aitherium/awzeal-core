@@ -124,6 +124,23 @@ pub async fn handle_request(
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
 
+    let is_public_health = method == Method::GET && matches!(path.as_str(), "/health" | "/healthz");
+    if !is_public_health {
+        let cfg = state.scheduler.lora_hotload_config();
+        if let Err((status, msg)) = check_admin_auth(&headers, &cfg.admin_tokens) {
+            return Ok(json_response(
+                status,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "authentication_error",
+                        "message": msg,
+                    }
+                }),
+            ));
+        }
+    }
+
     let resp = match (method, path.as_str()) {
         (Method::GET, "/health" | "/healthz") => handle_health(&state),
         (Method::GET, "/v1/models" | "/models") => handle_models(&state),
@@ -143,6 +160,10 @@ pub async fn handle_request(
         (Method::POST, "/v1/train/kl-probe") => {
             handle_post_v1_train_kl_probe(req, &headers, state).await
         }
+        (Method::GET, "/v1/gpu/status") => handle_get_v1_gpu_status(&state),
+        (Method::POST, "/v1/gpu/drain") => handle_post_v1_gpu_drain(req, &headers, state, true).await,
+        (Method::POST, "/v1/gpu/lease") => handle_post_v1_gpu_drain(req, &headers, state, false).await,
+        (Method::POST, "/v1/gpu/release") => handle_post_v1_gpu_release(req, &headers, state).await,
         (Method::GET, "/v1/usage" | "/usage") => handle_usage(&state, query.as_deref()),
         (Method::GET, "/v1/scheduler/status" | "/scheduler") => handle_scheduler_status(&state),
         (Method::GET, "/v1/compute/status") => handle_compute_status(&state),
@@ -154,6 +175,9 @@ pub async fn handle_request(
         (Method::GET, "/llm/backend-health") => handle_backend_health(&state),
         (Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             handle_chat_completions(req, headers, state).await
+        }
+        (Method::POST, "/v1/completions" | "/completions") => {
+            handle_completions(req, headers, state).await
         }
         (Method::POST, "/v1/worldmodel/rollout") => handle_worldmodel_rollout(req, state).await,
         (Method::GET, "/v1/worldmodel/status") => handle_worldmodel_status(&state),
@@ -608,6 +632,488 @@ async fn handle_post_v1_train_kl_probe(
         Ok(verdict) => json_response(StatusCode::OK, &json!({ "ok": true, "verdict": verdict })),
         Err(msg) => json_response(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": msg })),
     }
+}
+
+fn handle_get_v1_gpu_status(state: &AppState) -> Response<RespBody> {
+    let st = state.scheduler.train_plane().status();
+    let nv = state.nvml.read();
+    let vram_free_mb = match (nv.vram_total_mb, nv.vram_used_mb) {
+        (Some(tot), Some(used)) => Some((tot - used).max(0.0)),
+        _ => None,
+    };
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "drained": st.yielded,
+            "lease_token": st.lease_token,
+            "ttl_remaining_s": st.ttl_remaining_s,
+            "yield": st,
+            "nvml": {
+                "available": nv.nvml_available,
+                "gpu_name": nv.gpu_name,
+                "vram_used_mb": nv.vram_used_mb,
+                "vram_total_mb": nv.vram_total_mb,
+                "vram_free_mb": vram_free_mb,
+            },
+        }),
+    )
+}
+
+async fn handle_post_v1_gpu_drain(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+    allow_auto_token: bool,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let val: Value = if raw.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+                );
+            }
+        }
+    };
+    let lease_token = val
+        .get("lease_token")
+        .or_else(|| val.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if allow_auto_token {
+                format!("drain-{}", &Uuid::new_v4().simple().to_string()[..12])
+            } else {
+                String::new()
+            }
+        });
+    let job_id = val
+        .get("job_id")
+        .or_else(|| val.get("owner"))
+        .and_then(Value::as_str)
+        .unwrap_or(if allow_auto_token { "gpu-drain" } else { "gpu-lease" })
+        .to_string();
+    let reason = val
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or(if allow_auto_token { "gpu_drain" } else { "gpu_lease" })
+        .to_string();
+    let ttl_s = val
+        .get("ttl_s")
+        .or_else(|| val.get("ttl_seconds"))
+        .and_then(Value::as_u64);
+
+    let yreq = TrainYieldRequest {
+        lease_token,
+        job_id,
+        reason,
+        ttl_s,
+    };
+    match state.scheduler.train_plane().acquire_yield(yreq) {
+        Ok(st) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "drained": st.yielded,
+                "lease_token": st.lease_token,
+                "ttl_remaining_s": st.ttl_remaining_s,
+                "yield": st,
+            }),
+        ),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT);
+            json_response(status, &json!({ "ok": false, "error": msg }))
+        }
+    }
+}
+
+async fn handle_post_v1_gpu_release(
+    req: Request<Incoming>,
+    headers: &HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let cfg = state.scheduler.lora_hotload_config();
+    if let Err((status, msg)) = check_admin_auth(headers, &cfg.admin_tokens) {
+        return json_response(status, &json!({ "ok": false, "error": msg }));
+    }
+    let raw = match req.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let parsed: TrainResumeRequest = if raw.is_empty() {
+        TrainResumeRequest {
+            lease_token: String::new(),
+            force: false,
+        }
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": format!("Invalid JSON body: {e}") }),
+                );
+            }
+        }
+    };
+    match state.scheduler.train_plane().release_yield(parsed) {
+        Ok(st) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "drained": st.yielded,
+                "yield": st,
+            }),
+        ),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT);
+            json_response(status, &json!({ "ok": false, "error": msg }))
+        }
+    }
+}
+
+async fn handle_completions(
+    req: Request<Incoming>,
+    headers: HeaderMap,
+    state: Arc<AppState>,
+) -> Response<RespBody> {
+    let raw_bytes = match req.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Failed to read body: {e}") }),
+            );
+        }
+    };
+    let body_val: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("Invalid JSON: {e}") }),
+            );
+        }
+    };
+    let Some(body) = body_val.as_object() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "JSON body must be an object" }),
+        );
+    };
+
+    let prompt_text = match body.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    parts.push(s);
+                }
+            }
+            parts.join("\n")
+        }
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "prompt string is required" }),
+            );
+        }
+    };
+    if prompt_text.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "prompt must not be empty" }),
+        );
+    }
+
+    let max_tokens = body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(256)
+        .clamp(1, 32768);
+    let temperature = body
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let top_p = body
+        .get("top_p")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.95);
+    let top_k = body
+        .get("top_k")
+        .and_then(Value::as_i64)
+        .map(|v| v as i32)
+        .unwrap_or(40);
+    let min_p = body
+        .get("min_p")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let repetition_penalty = body
+        .get("repetition_penalty")
+        .or_else(|| body.get("repeat_penalty"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let presence_penalty = body
+        .get("presence_penalty")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let frequency_penalty = body
+        .get("frequency_penalty")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let seed = body.get("seed").and_then(Value::as_u64);
+    let echo = body.get("echo").and_then(Value::as_bool).unwrap_or(false);
+    let stream_flag = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stop_strs = match body.get("stop") {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let priority = parse_request_priority(&headers, Some(&body_val));
+    let moe_routing = match parse_request_moe_routing(
+        &headers,
+        body,
+        state.scheduler.engine_info.default_moe_routing,
+        state.scheduler.engine_info.n_experts,
+    ) {
+        Ok(m) => m,
+        Err(msg) => return json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg })),
+    };
+
+    let prompt_ids = state.scheduler.tokenizer.encode(&prompt_text);
+    let cid = format!("cmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let created = unix_now_i64();
+    let model_id = state.scheduler.model_id.clone();
+
+    let handle = state.scheduler.submit(SubmitParams {
+        prompt_ids,
+        max_new_tokens: max_tokens,
+        sampling: SamplingParams {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
+            frequency_penalty,
+            seed,
+            logit_biases: Vec::new(),
+        },
+        stop_strs,
+        priority,
+        vision: None,
+        audio: None,
+        lora_scales: Vec::new(),
+        moe_routing,
+        enable_thinking: false,
+        loop_steer_enabled: false,
+        pkv_max_snap_pos: None,
+    });
+
+    if !stream_flag {
+        let mut guard = CancelOnDrop::new(Arc::clone(&handle.cancelled));
+        let mut rx = handle.rx;
+        let mut err_msg: Option<String> = None;
+        let mut done_stats: Option<DoneStats> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Delta(_) => {}
+                StreamEvent::Error(e) => err_msg = Some(e),
+                StreamEvent::Done(st) => {
+                    done_stats = Some(st);
+                    break;
+                }
+            }
+        }
+        guard.disarm();
+        if let Some(e) = err_msg {
+            return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({ "error": e }));
+        }
+        let stats = done_stats.unwrap_or(DoneStats {
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_tps: 0.0,
+            ttft_ms: 0.0,
+            finish_reason: "stop".to_string(),
+            text: String::new(),
+            loop_steer: crate::loop_steer::LoopSteerSummary::default(),
+        });
+        let out_text = if echo {
+            format!("{prompt_text}{}", stats.text)
+        } else {
+            stats.text
+        };
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "id": cid,
+                "object": "text_completion",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "text": out_text,
+                    "index": 0,
+                    "logprobs": Value::Null,
+                    "finish_reason": stats.finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                },
+            }),
+        );
+    }
+
+    // SSE streaming for /v1/completions
+    struct CmplStreamState {
+        rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+        guard: CancelOnDrop,
+        cid: String,
+        created: i64,
+        model_id: String,
+        done: bool,
+        queued: std::collections::VecDeque<Bytes>,
+    }
+
+    let mut queued = std::collections::VecDeque::new();
+    if echo {
+        let echo_chunk = json!({
+            "id": cid,
+            "object": "text_completion",
+            "created": created,
+            "model": model_id,
+            "choices": [{
+                "text": prompt_text,
+                "index": 0,
+                "logprobs": Value::Null,
+                "finish_reason": Value::Null,
+            }],
+        });
+        queued.push_back(sse_data_frame(&echo_chunk));
+    }
+
+    let init = CmplStreamState {
+        rx: handle.rx,
+        guard: CancelOnDrop::new(Arc::clone(&handle.cancelled)),
+        cid,
+        created,
+        model_id,
+        done: false,
+        queued,
+    };
+
+    let event_stream = stream::unfold(init, |mut st| async move {
+        loop {
+            if let Some(frame) = st.queued.pop_front() {
+                return Some((Ok::<Frame<Bytes>, Infallible>(Frame::data(frame)), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.rx.recv().await {
+                Some(StreamEvent::Delta(delta)) => {
+                    if !delta.is_empty() {
+                        let chunk = json!({
+                            "id": st.cid,
+                            "object": "text_completion",
+                            "created": st.created,
+                            "model": st.model_id,
+                            "choices": [{
+                                "text": delta,
+                                "index": 0,
+                                "logprobs": Value::Null,
+                                "finish_reason": Value::Null,
+                            }],
+                        });
+                        st.queued.push_back(sse_data_frame(&chunk));
+                    }
+                }
+                Some(StreamEvent::Error(e)) => {
+                    st.done = true;
+                    st.guard.disarm();
+                    st.queued.push_back(sse_data_frame(&json!({ "error": e })));
+                    st.queued
+                        .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+                Some(StreamEvent::Done(stats)) => {
+                    st.done = true;
+                    st.guard.disarm();
+                    let final_chunk = json!({
+                        "id": st.cid,
+                        "object": "text_completion",
+                        "created": st.created,
+                        "model": st.model_id,
+                        "choices": [{
+                            "text": "",
+                            "index": 0,
+                            "logprobs": Value::Null,
+                            "finish_reason": stats.finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.completion_tokens,
+                            "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+                        },
+                    });
+                    st.queued.push_back(sse_data_frame(&final_chunk));
+                    st.queued
+                        .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+                None => {
+                    st.guard.disarm();
+                    return None;
+                }
+            }
+        }
+    });
+
+    let body = StreamBody::new(event_stream).boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .unwrap()
 }
 
 fn handle_slots(state: &AppState) -> Response<RespBody> {
@@ -1790,6 +2296,139 @@ pub async fn spawn_http_server(
                             .await
                         {
                             tracing::debug!(error = %err, "connection closed");
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ServerHandle {
+        local_addr,
+        shutdown_tx: Some(shutdown_tx),
+        join: Some(join),
+    })
+}
+
+/// Native rustls TLS/mTLS listener configuration for `awzeal-d`.
+#[derive(Debug, Clone)]
+pub struct TlsServerConfig {
+    pub cert_path: std::path::PathBuf,
+    pub key_path: std::path::PathBuf,
+    pub ca_path: Option<std::path::PathBuf>,
+}
+
+fn build_rustls_server_config(cfg: &TlsServerConfig) -> std::io::Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::BufReader;
+
+    let cert_file = std::fs::File::open(&cfg.cert_path)?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no PEM certificates found in {}", cfg.cert_path.display()),
+        ));
+    }
+
+    let key_file = std::fs::File::open(&cfg.key_path)?;
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(key_file))?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("no PEM private key found in {}", cfg.key_path.display()),
+            )
+        })?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+
+    let server_cfg = if let Some(ca_path) = &cfg.ca_path {
+        let ca_file = std::fs::File::open(ca_path)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert_res in rustls_pemfile::certs(&mut BufReader::new(ca_file)) {
+            let cert = cert_res?;
+            roots
+                .add(cert)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        }
+        if roots.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("no CA certificates found in {}", ca_path.display()),
+            ));
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+    };
+
+    Ok(Arc::new(server_cfg))
+}
+
+/// Bind and serve HTTP/1.1 over native `rustls` TLS (with optional client-cert mTLS) until `shutdown`.
+pub async fn spawn_https_server(
+    bind_addr: &str,
+    state: Arc<AppState>,
+    tls_cfg: TlsServerConfig,
+) -> std::io::Result<ServerHandle> {
+    let rustls_cfg = build_rustls_server_config(&tls_cfg)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(rustls_cfg);
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    break;
+                }
+                accept_res = listener.accept() => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "tls accept error");
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let st = Arc::clone(&state);
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        let tls_stream = match acc.accept(stream).await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                tracing::debug!(error = %err, "tls handshake failed");
+                                return;
+                            }
+                        };
+                        let io = TokioIo::new(tls_stream);
+                        let svc = service_fn(move |req| {
+                            let st_inner = Arc::clone(&st);
+                            async move { handle_request(req, st_inner).await }
+                        });
+                        if let Err(err) = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await
+                        {
+                            tracing::debug!(error = %err, "tls connection closed");
                         }
                     });
                 }

@@ -86,11 +86,13 @@ impl LoraHotloadConfig {
             .filter(|s| !s.is_empty());
 
         let mut admin_tokens = Vec::new();
-        for key in ["AWZEAL_ADMIN_TOKEN", "AITHER_INTERNAL_SECRET"] {
+        for key in ["AWZEAL_API_TOKEN", "AWZEAL_ADMIN_TOKEN", "AITHER_INTERNAL_SECRET"] {
             if let Ok(val) = env::var(key) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() && !admin_tokens.iter().any(|t| t == trimmed) {
-                    admin_tokens.push(trimmed.to_string());
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() && !admin_tokens.iter().any(|t| t == trimmed) {
+                        admin_tokens.push(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -190,6 +192,7 @@ pub fn check_admin_auth(
         "x-aither-internal-secret",
         "x-internal-key",
         "x-awzeal-admin-token",
+        "x-api-key",
     ] {
         if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
             let tok = v.trim();

@@ -197,6 +197,25 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    if !cli.api_token.trim().is_empty() {
+        let mut lcfg = scheduler.lora_hotload_config();
+        for part in cli.api_token.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !lcfg.admin_tokens.iter().any(|t| t == trimmed) {
+                lcfg.admin_tokens.push(trimmed.to_string());
+            }
+        }
+        scheduler.set_lora_hotload_config(lcfg);
+    }
+
+    let has_tokens = !scheduler.lora_hotload_config().admin_tokens.is_empty();
+    zeal_server::config::validate_bind_security(
+        &cli.host,
+        has_tokens,
+        cli.allow_unauthenticated,
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+
     let state = Arc::new(AppState {
         scheduler: Arc::clone(&scheduler),
         nvml,
@@ -206,9 +225,35 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let bind = format!("{}:{}", cli.host, cli.port);
-    let srv = spawn_http_server(&bind, state).await?;
+    let cert_p = cli.tls_cert.trim();
+    let key_p = cli.tls_key.trim();
+    let ca_p = cli.tls_ca.trim();
+    let tls_enabled = !cert_p.is_empty() || !key_p.is_empty();
+    let srv = if tls_enabled {
+        if cert_p.is_empty() || key_p.is_empty() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "both --tls-cert and --tls-key must be set together to enable TLS",
+            )));
+        }
+        let tls_cfg = zeal_server::http::TlsServerConfig {
+            cert_path: std::path::PathBuf::from(cert_p),
+            key_path: std::path::PathBuf::from(key_p),
+            ca_path: if ca_p.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(ca_p))
+            },
+        };
+        zeal_server::http::spawn_https_server(&bind, state, tls_cfg).await?
+    } else {
+        spawn_http_server(&bind, state).await?
+    };
     tracing::info!(
         addr = %srv.local_addr,
+        tls = tls_enabled,
+        mtls = tls_enabled && !ca_p.is_empty(),
+        auth = has_tokens,
         model = %cli.model_id,
         slots = cli.n_slots,
         interactive_slots = cli.interactive_slots,

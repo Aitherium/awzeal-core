@@ -18,7 +18,7 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/usr/local/bin/awzeal-d
 ConditionPathExists=/opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
-ConditionPathExists=/srv/aither-models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+ConditionPathExists=/srv/aither-models/aitherzeal-35b/AitherZeal-35B-v3-PTQ1_0-MoTE-body.gguf
 
 [Service]
 Type=simple
@@ -41,7 +41,7 @@ Environment=AWZEAL_PKV_MAX_ENTRIES=4
 EnvironmentFile=-/etc/aither/awzeal-d.env
 
 ExecStart=/usr/local/bin/awzeal-d \
-  --host 0.0.0.0 \
+  --host 127.0.0.1 \
   --port 8126 \
   --max-ctx 131072 \
   --n-slots 8 \
@@ -49,8 +49,8 @@ ExecStart=/usr/local/bin/awzeal-d \
   --max-pages 2048 \
   --kv-quant tq2 \
   --model-id aitherzeal-35b \
-  --extra-aliases aitherzeal-35b-v2,aitherzeal-35b-v2-256e,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b \
-  --gguf /srv/aither-models/aitherzeal-35b/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf \
+  --extra-aliases aitherzeal-35b-v3,aitherzeal-35b-5090,qwen4-35b-a3b-ptq1-mote,aither-zeal-35b \
+  --gguf /srv/aither-models/aitherzeal-35b/AitherZeal-35B-v3-PTQ1_0-MoTE-body.gguf \
   --lib /opt/awzeal/out-bonsai/libawzeal_qwen4_v2.so
 
 Restart=on-failure
