@@ -46,6 +46,13 @@ pub enum ZealError {
 
     #[error("KV page pool exhausted (rc={0})")]
     KvPoolExhausted(i32),
+
+    #[error("C ABI mismatch in `{lib}`: expected {expected}, got {actual}")]
+    AbiMismatch {
+        lib: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ZealError>;

@@ -4015,3 +4015,16 @@ i64 bz_stat(i64 which) {
     default: return s_need;
     }
 }
+
+int bz_abi_version(void) {
+    return BZ_ABI_VERSION;
+}
+
+int bz_abi_struct_sizes(size_t *out_wt, size_t *out_layer,
+                        size_t *out_model, size_t *out_gpu_hooks) {
+    if (out_wt) *out_wt = sizeof(bz_wt_desc_t);
+    if (out_layer) *out_layer = sizeof(bz_layer_desc_t);
+    if (out_model) *out_model = sizeof(bz_model_desc_t);
+    if (out_gpu_hooks) *out_gpu_hooks = sizeof(bz_gpu_hooks_t);
+    return 0;
+}

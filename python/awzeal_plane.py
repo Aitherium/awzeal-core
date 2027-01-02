@@ -1002,10 +1002,16 @@ class _Util(ctypes.Structure):
 
 dev_idx = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 interval = max(0.5, float(sys.argv[2])) if len(sys.argv) > 2 else 3.0
-cands = ("libnvidia-ml.so.1", "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1", "/usr/lib/wsl/lib/libnvidia-ml.so.1")
+cands = (
+    "libnvidia-ml.so.1",
+    "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+)
 lib = None
 handle = ctypes.c_void_p()
 gpu_name = None
+compute_cap = None
 
 for p in cands:
     try:
@@ -1023,6 +1029,18 @@ for p in cands:
         buf = ctypes.create_string_buffer(96)
         if l.nvmlDeviceGetName(h, buf, 96) == 0:
             gpu_name = buf.value.decode("utf-8", errors="replace").strip()
+        try:
+            l.nvmlDeviceGetCudaComputeCapability.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            l.nvmlDeviceGetCudaComputeCapability.restype = ctypes.c_int
+            maj, mn = ctypes.c_int(0), ctypes.c_int(0)
+            if l.nvmlDeviceGetCudaComputeCapability(h, ctypes.byref(maj), ctypes.byref(mn)) == 0:
+                compute_cap = f"{maj.value}.{mn.value}"
+        except Exception:
+            pass
         l.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Mem)]
         l.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
         l.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Util)]
@@ -1064,6 +1082,7 @@ while True:
     sys.stdout.write(json.dumps({
         "nvml_available": True,
         "gpu_name": gpu_name,
+        "compute_cap": compute_cap,
         "vram_total_mb": vt,
         "vram_used_mb": vu,
         "vram_free_mb": vf,

@@ -8,13 +8,10 @@ on:
       - "Dockerfile"
       - "Makefile"
       - "src/portable/**"
-      - "src/cuda/awzeal_cuda_hooks.cu"
-      - "src/cuda/awzeal_gpu_fwd.cu"
-      - "src/cuda/awzeal_batch.cu"
-      - "src/cuda/awzeal_mmproj.cu"
-      - "src/cuda/awzeal_worldmodel.cu"
-      - "python/awzeal_serve.py"
-      - "python/aithercore_docker_entrypoint.py"
+      - "src/cuda/**"
+      - "src/ple/**"
+      - "rust/awzeal-d/**"
+      - "python/**"
       - ".github/workflows/docker-aithercore.yml"
 
 permissions:
@@ -27,7 +24,7 @@ concurrency:
 
 jobs:
   build-and-push:
-    name: Build & Push ghcr.io/aitherium/aithercore (${{ matrix.target }})
+    name: Build & Push GHCR (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -42,9 +39,22 @@ jobs:
             tags: |
               ghcr.io/aitherium/aithercore:cpu
               ghcr.io/aitherium/aithercore:cpu-${{ github.sha }}
+          - target: awzeal-d-cpu
+            tags: |
+              ghcr.io/aitherium/awzeal-d:cpu
+              ghcr.io/aitherium/awzeal-d:cpu-${{ github.sha }}
+          - target: awzeal-d-cuda
+            tags: |
+              ghcr.io/aitherium/awzeal-d:latest
+              ghcr.io/aitherium/awzeal-d:cuda
+              ghcr.io/aitherium/awzeal-d:cuda-${{ github.sha }}
+          - target: awzeal-plane1
+            tags: |
+              ghcr.io/aitherium/awzeal-plane1:latest
+              ghcr.io/aitherium/awzeal-plane1:${{ github.sha }}
     steps:
       - name: Checkout awzeal-core
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

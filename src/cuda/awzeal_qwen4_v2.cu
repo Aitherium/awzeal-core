@@ -5012,4 +5012,8 @@ int q4_routing_graph_slots_used(void *handle) {
     return n;
 }
 
+/* Canonical C ABI version contract verified at dlopen by zeal-ffi (#044). */
+int q4_abi_version(void) { return 2; }
+
 } /* extern "C" */
+

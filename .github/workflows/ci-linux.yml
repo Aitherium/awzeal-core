@@ -1,0 +1,54 @@
+name: Linux CI (C + Rust + Python)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  c-and-rust:
+    name: Build C libraries, Rust awzeal-d workspace & ABI tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build portable C CPU libraries
+        run: |
+          make build/libawzeal_bonsai.so build/libawzeal_ple_cache.so build/bz_cli build/awzeal-bench
+      - name: Verify C ABI exports exist
+        run: |
+          nm -D build/libawzeal_bonsai.so | grep -q " bz_abi_version$"
+          nm -D build/libawzeal_bonsai.so | grep -q " bz_abi_struct_sizes$"
+          nm -D build/libawzeal_ple_cache.so | grep -q " ple_cache_abi_version$"
+      - name: Run Rust awzeal-d workspace tests (including dlopen ABI mismatch tests)
+        run: |
+          cargo test --manifest-path rust/awzeal-d/Cargo.toml --workspace
+
+  python-unit:
+    name: Python unit & Plane-1 contract tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest numpy pillow
+      - name: Run CPU-safe Python unit tests
+        run: |
+          python3 -m pytest -q \
+            tests/test_awzeal_plane.py \
+            tests/test_plane1_registry_and_abi.py \
+            tests/test_kv_context_and_catalog.py
+      - name: Smoke-test Plane-1 standalone server
+        run: |
+          python3 python/awzeal_plane1_serve.py --smoke-test
