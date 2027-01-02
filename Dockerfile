@@ -180,3 +180,57 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
       org.opencontainers.image.description="AitherCore (3B/8B/14B) zero-PyTorch NVIDIA CUDA inference server on awzeal-core (sm_75..sm_121)" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 ENTRYPOINT ["python3", "/opt/awzeal/aithercore_docker_entrypoint.py"]
+
+# ── Target: rocm (zero-PyTorch AMD ROCm/HIP gfx1100;gfx1151;gfx1201) ─────────
+FROM rocm/dev-ubuntu-24.04:6.3.2 AS build-rocm
+ENV DEBIAN_FRONTEND=noninteractive
+ARG ROCM_ARCHS="gfx1100;gfx1151;gfx1201"
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . /src
+RUN mkdir -p /opt/awzeal/out-bonsai \
+    && if [ -f Makefile ]; then make hip GPU_TARGETS="${ROCM_ARCHS}" || make portable; fi \
+    && cp -a python/*.py /opt/awzeal/ 2>/dev/null || true \
+    && cp -a out-bonsai/*.so /opt/awzeal/out-bonsai/ 2>/dev/null || true
+
+FROM rocm/dev-ubuntu-24.04:6.3.2 AS rocm
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 AWZEAL_BACKEND=hip PORT=8000 HOST=0.0.0.0
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+      ca-certificates curl libgomp1 python3 \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /models
+COPY --from=build-rocm /opt/awzeal /opt/awzeal
+EXPOSE 8000
+VOLUME ["/models"]
+LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core" \
+      org.opencontainers.image.description="awzeal-core zero-PyTorch AMD ROCm/HIP inference server" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+ENTRYPOINT ["python3", "/opt/awzeal/aithercore_docker_entrypoint.py"]
+
+# ── Target: vulkan (zero-PyTorch cross-vendor Vulkan GPU runtime) ────────────
+FROM ubuntu:24.04 AS build-vulkan
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates libvulkan-dev glslang-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . /src
+RUN mkdir -p /opt/awzeal/out-bonsai \
+    && if [ -f Makefile ]; then make vulkan || make portable; fi \
+    && cp -a python/*.py /opt/awzeal/ 2>/dev/null || true \
+    && cp -a out-bonsai/*.so /opt/awzeal/out-bonsai/ 2>/dev/null || true
+
+FROM ubuntu:24.04 AS vulkan
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 AWZEAL_BACKEND=vulkan PORT=8000 HOST=0.0.0.0
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+      ca-certificates curl libgomp1 libvulkan1 mesa-vulkan-drivers python3 \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /models
+COPY --from=build-vulkan /opt/awzeal /opt/awzeal
+EXPOSE 8000
+VOLUME ["/models"]
+LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core" \
+      org.opencontainers.image.description="awzeal-core zero-PyTorch cross-vendor Vulkan inference server" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+ENTRYPOINT ["python3", "/opt/awzeal/aithercore_docker_entrypoint.py"]
+
