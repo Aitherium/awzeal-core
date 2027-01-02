@@ -61,7 +61,7 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
 ENTRYPOINT ["python3", "/opt/awzeal/aithercore_docker_entrypoint.py"]
 
 # ── Stage 1b: CUDA builder (Turing..Blackwell/GB10 sm_75..sm_121) ────────────
-FROM nvidia/cuda:12.8.0-devel-ubuntu24.04 AS build-cuda
+FROM nvidia/cuda:13.5.1-devel-ubuntu24.04 AS build-cuda
 ARG CUDA_ARCHS
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
@@ -107,7 +107,7 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
 ENTRYPOINT ["/usr/local/bin/awzeal-d"]
 
 # ── Target: awzeal-d-cuda ────────────────────────────────────────────────────
-FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS awzeal-d-cuda
+FROM nvidia/cuda:13.5.1-runtime-ubuntu24.04 AS awzeal-d-cuda
 ENV DEBIAN_FRONTEND=noninteractive \
     AWZEAL_PREFIX=/opt/awzeal \
     AWZEAL_LIB_DIR=/opt/awzeal/out-bonsai
@@ -126,7 +126,7 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
 ENTRYPOINT ["/usr/local/bin/awzeal-d"]
 
 # ── Target: awzeal-plane1 ────────────────────────────────────────────────────
-FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS awzeal-plane1
+FROM nvidia/cuda:13.5.1-runtime-ubuntu24.04 AS awzeal-plane1
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     AWZEAL_PREFIX=/opt/awzeal \
@@ -151,7 +151,7 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
 ENTRYPOINT ["python3", "/opt/awzeal/awzeal_plane1_serve.py"]
 
 # ── Target: cuda (default) ───────────────────────────────────────────────────
-FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS cuda
+FROM nvidia/cuda:13.5.1-runtime-ubuntu24.04 AS cuda
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     AWZEAL_PREFIX=/opt/awzeal \
