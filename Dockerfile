@@ -16,7 +16,7 @@
 ARG CUDA_ARCHS="75 80 86 89 90 120 121"
 
 # ── Stage 1a: CPU builder ────────────────────────────────────────────────────
-FROM ubuntu:24.04 AS build-cpu
+FROM ubuntu:26.04 AS build-cpu
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       build-essential ca-certificates \
@@ -33,7 +33,7 @@ RUN install -m 0644 python/*.py /opt/awzeal/ \
     && chmod 0755 /opt/awzeal/aithercore_docker_entrypoint.py /opt/awzeal/awzeal_plane1_serve.py
 
 # ── Target: cpu ──────────────────────────────────────────────────────────────
-FROM ubuntu:24.04 AS cpu
+FROM ubuntu:26.04 AS cpu
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     AWZEAL_PREFIX=/opt/awzeal \
@@ -88,7 +88,7 @@ COPY rust/awzeal-d ./
 RUN cargo build --release --bin awzeal-d
 
 # ── Target: awzeal-d-cpu ─────────────────────────────────────────────────────
-FROM ubuntu:24.04 AS awzeal-d-cpu
+FROM ubuntu:26.04 AS awzeal-d-cpu
 ENV DEBIAN_FRONTEND=noninteractive \
     AWZEAL_PREFIX=/opt/awzeal \
     AWZEAL_LIB_DIR=/opt/awzeal/out-bonsai
@@ -209,7 +209,7 @@ LABEL org.opencontainers.image.source="https://github.com/Aitherium/awzeal-core"
 ENTRYPOINT ["python3", "/opt/awzeal/aithercore_docker_entrypoint.py"]
 
 # ── Target: vulkan (zero-PyTorch cross-vendor Vulkan GPU runtime) ────────────
-FROM ubuntu:24.04 AS build-vulkan
+FROM ubuntu:26.04 AS build-vulkan
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       build-essential cmake git ca-certificates libvulkan-dev glslang-tools pkg-config \
@@ -221,7 +221,7 @@ RUN mkdir -p /opt/awzeal/out-bonsai \
     && cp -a python/*.py /opt/awzeal/ 2>/dev/null || true \
     && cp -a out-bonsai/*.so /opt/awzeal/out-bonsai/ 2>/dev/null || true
 
-FROM ubuntu:24.04 AS vulkan
+FROM ubuntu:26.04 AS vulkan
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 AWZEAL_BACKEND=vulkan PORT=8000 HOST=0.0.0.0
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       ca-certificates curl libgomp1 libvulkan1 mesa-vulkan-drivers python3 \
