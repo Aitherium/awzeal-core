@@ -35,211 +35,281 @@ from typing import Any
 import numpy as np
 
 
-OUT_BONSAI_DIR = Path("/opt/awzeal/out-bonsai")
+import hashlib
+import shutil
+import subprocess
+
+OUT_BONSAI_DIR = Path(os.environ.get("AWZEAL_OUT_BONSAI_DIR", "/opt/awzeal/out-bonsai"))
+PLAN_CACHE_DIR = Path(
+    os.environ.get("AWZEAL_PLAN_CACHE_DIR", str(OUT_BONSAI_DIR / "plans"))
+)
+
+
+def _normalize_sm_tag(raw: str) -> str:
+    s = raw.strip().lower().replace(".", "")
+    if not s:
+        return "sm120"
+    if s.startswith("sm_"):
+        return "sm" + s[3:]
+    if s.startswith("sm"):
+        return s
+    return f"sm{s}"
+
+
+def detect_gpu_sm_tag() -> str:
+    """Detect runtime NVIDIA compute capability tag (e.g. 'sm89', 'sm120', 'sm121')."""
+    env_sm = os.environ.get("AWZEAL_GPU_SM", "").strip()
+    if env_sm:
+        return _normalize_sm_tag(env_sm)
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        first = out.strip().splitlines()[0].strip() if out.strip() else ""
+        if first:
+            return _normalize_sm_tag(first)
+    except Exception:
+        pass
+    return "sm120"
+
+
+def detect_trt_version() -> str:
+    """Detect TensorRT cache version tag (e.g. 'trt10.13')."""
+    env_trt = os.environ.get("AWZEAL_TRT_VERSION", "").strip()
+    if env_trt:
+        return env_trt if env_trt.startswith("trt") else f"trt{env_trt}"
+    try:
+        import tensorrt as trt  # type: ignore[import-not-found]
+        ver = str(getattr(trt, "__version__", "")).strip()
+        if ver:
+            parts = ver.split(".")
+            return f"trt{'.'.join(parts[:2])}"
+    except Exception:
+        pass
+    return "trt10.13"
+
+
+def plan_cache_key_dir(plan_cache_dir: Path, sm_tag: str, trt_version: str) -> Path:
+    return plan_cache_dir / f"{_normalize_sm_tag(sm_tag)}-{trt_version}"
+
+
+def _verify_plan_sha256(plan_path: Path) -> bool:
+    """Verify optional .sha256 sidecar next to a cached TensorRT .plan (fail closed on mismatch)."""
+    sidecar = Path(f"{plan_path}.sha256")
+    if not sidecar.is_file():
+        return True
+    try:
+        expected = sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+        if len(expected) != 64:
+            return False
+        h = hashlib.sha256()
+        with plan_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest().lower() == expected
+    except Exception:
+        return False
+
+
+def _write_plan_sha256(plan_path: Path) -> str:
+    h = hashlib.sha256()
+    with plan_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    Path(f"{plan_path}.sha256").write_text(f"{digest}  {plan_path.name}\n", encoding="utf-8")
+    return digest
+
+
+def _spec(
+    *,
+    module: str,
+    cls: str,
+    so_name: str,
+    env_plan: str,
+    plan_stems: list[str],
+    selftest_stem: str,
+    endpoints: list[str],
+) -> dict[str, Any]:
+    return {
+        "module": module,
+        "class": cls,
+        "so_name": so_name,
+        "so": str(OUT_BONSAI_DIR / so_name),
+        "env_plan": env_plan,
+        "plan_stems": plan_stems,
+        "selftest_stem": selftest_stem,
+        "plan_candidates": [str(OUT_BONSAI_DIR / f"{stem}.plan") for stem in plan_stems],
+        "endpoints": endpoints,
+    }
+
 
 PLANE1_SPECS: dict[str, dict[str, Any]] = {
-    "kimodo": {
-        "module": "awzeal_kimodo_engine",
-        "class": "AwzealKimodoEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_kimodo.so"),
-        "env_plan": "AWZEAL_KIMODO_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "kimodo-real-sm120.plan"),
-            str(OUT_BONSAI_DIR / "kimodo-soma51-sm120.plan"),
-            str(OUT_BONSAI_DIR / "kimodo-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/motion/generate"],
-    },
-    "stems": {
-        "module": "awzeal_stems_engine",
-        "class": "AwzealStemsEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_stems.so"),
-        "env_plan": "AWZEAL_STEMS_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "stems-htdemucs-sm120.plan"),
-            str(OUT_BONSAI_DIR / "stems-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/audio/stems", "/v1/audio/sfx"],
-    },
-    "spatial": {
-        "module": "awzeal_spatial_engine",
-        "class": "AwzealSpatialEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_spatial.so"),
-        "env_plan": "AWZEAL_SPATIAL_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "spatial-real-sm120.plan"),
-            str(OUT_BONSAI_DIR / "spatial-depth-triplane-sm120.plan"),
-            str(OUT_BONSAI_DIR / "spatial-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/spatial/depth"],
-    },
-    "doc": {
-        "module": "awzeal_doc_engine",
-        "class": "AwzealDocEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_doc.so"),
-        "env_plan": "AWZEAL_DOC_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "doc-ocr-sm120.plan"),
-            str(OUT_BONSAI_DIR / "doc-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/documents/parse"],
-    },
-    "ts": {
-        "module": "awzeal_ts_engine",
-        "class": "AwzealTsEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_ts.so"),
-        "env_plan": "AWZEAL_TS_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "ts-chronos-sm120.plan"),
-            str(OUT_BONSAI_DIR / "ts-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/timeseries/forecast"],
-    },
-    "a2f": {
-        "module": "awzeal_a2f_engine",
-        "class": "AwzealA2fEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_a2f.so"),
-        "env_plan": "AWZEAL_A2F_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "a2f-arkit52-sm120.plan"),
-            str(OUT_BONSAI_DIR / "a2f-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/a2f/blendshapes"],
-    },
-    "flow": {
-        "module": "awzeal_flow_engine",
-        "class": "AwzealFlowEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_flow.so"),
-        "env_plan": "AWZEAL_FLOW_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "flow-rife-sm120.plan"),
-            str(OUT_BONSAI_DIR / "flow-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/flow/interpolate"],
-    },
-    "tabular": {
-        "module": "awzeal_tabular_engine",
-        "class": "AwzealTabularEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_tabular.so"),
-        "env_plan": "AWZEAL_TABULAR_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "tabular-tabpfn-sm120.plan"),
-            str(OUT_BONSAI_DIR / "tabular-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/tabular/predict"],
-    },
-    "gnn": {
-        "module": "awzeal_gnn_engine",
-        "class": "AwzealGnnEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_gnn.so"),
-        "env_plan": "AWZEAL_GNN_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "gnn-graph-sm120.plan"),
-            str(OUT_BONSAI_DIR / "gnn-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/gnn/analyze"],
-    },
-    "codec": {
-        "module": "awzeal_codec_engine",
-        "class": "AwzealCodecEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_codec.so"),
-        "env_plan": "AWZEAL_CODEC_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "codec-mimi-sm120.plan"),
-            str(OUT_BONSAI_DIR / "codec-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/codec/roundtrip"],
-    },
-    "seg": {
-        "module": "awzeal_seg_engine",
-        "class": "AwzealSegEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_seg.so"),
-        "env_plan": "AWZEAL_SEG_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "seg-matting-sm120.plan"),
-            str(OUT_BONSAI_DIR / "seg-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/seg/matte"],
-    },
-    "bio": {
-        "module": "awzeal_bio_engine",
-        "class": "AwzealBioEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_bio.so"),
-        "env_plan": "AWZEAL_BIO_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "bio-wear-sm120.plan"),
-            str(OUT_BONSAI_DIR / "bio-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/bio/analyze"],
-    },
-    "act": {
-        "module": "awzeal_act_engine",
-        "class": "AwzealActEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_act.so"),
-        "env_plan": "AWZEAL_ACT_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "act-policy-sm120.plan"),
-            str(OUT_BONSAI_DIR / "act-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/act/policy"],
-    },
-    "worldmodel": {
-        "module": "awzeal_worldmodel_engine",
-        "class": "AwzealWorldModelEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_worldmodel.so"),
-        "env_plan": "AWZEAL_WORLDMODEL_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "wm-jepa-sm120.plan"),
-            str(OUT_BONSAI_DIR / "wm-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/worldmodel/rollout"],
-    },
-    "mcts": {
-        "module": "awzeal_mcts_engine",
-        "class": "AwzealMctsEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_mcts.so"),
-        "env_plan": "AWZEAL_MCTS_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "mcts-puct-sm120.plan"),
-            str(OUT_BONSAI_DIR / "mcts-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/mcts/plan"],
-    },
-    "worldengine": {
-        "module": "awzeal_worldengine_engine",
-        "class": "AwzealWorldEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_worldengine.so"),
-        "env_plan": "AWZEAL_WORLDENGINE_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "worldengine-physics-sm120.plan"),
-            str(OUT_BONSAI_DIR / "worldengine-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/worldengine/step"],
-    },
-    "rerank": {
-        "module": "awzeal_rerank_engine",
-        "class": "AwzealRerankEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_rerank.so"),
-        "env_plan": "AWZEAL_RERANK_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "rerank-real-sm120.plan"),
-            str(OUT_BONSAI_DIR / "rerank-crossenc-sm120.plan"),
-            str(OUT_BONSAI_DIR / "rerank-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/rerank"],
-    },
-    "guard": {
-        "module": "awzeal_guard_engine",
-        "class": "AwzealGuardEngine",
-        "so": str(OUT_BONSAI_DIR / "libawzeal_guard.so"),
-        "env_plan": "AWZEAL_GUARD_PLAN",
-        "plan_candidates": [
-            str(OUT_BONSAI_DIR / "guard-real-sm120.plan"),
-            str(OUT_BONSAI_DIR / "guard-safety-sm120.plan"),
-            str(OUT_BONSAI_DIR / "guard-selftest-sm120.plan"),
-        ],
-        "endpoints": ["/v1/guard/check"],
-    },
+    "kimodo": _spec(
+        module="awzeal_kimodo_engine",
+        cls="AwzealKimodoEngine",
+        so_name="libawzeal_kimodo.so",
+        env_plan="AWZEAL_KIMODO_PLAN",
+        plan_stems=["kimodo-real", "kimodo-soma51"],
+        selftest_stem="kimodo-selftest",
+        endpoints=["/v1/motion/generate"],
+    ),
+    "stems": _spec(
+        module="awzeal_stems_engine",
+        cls="AwzealStemsEngine",
+        so_name="libawzeal_stems.so",
+        env_plan="AWZEAL_STEMS_PLAN",
+        plan_stems=["stems-htdemucs"],
+        selftest_stem="stems-selftest",
+        endpoints=["/v1/audio/stems", "/v1/audio/sfx"],
+    ),
+    "spatial": _spec(
+        module="awzeal_spatial_engine",
+        cls="AwzealSpatialEngine",
+        so_name="libawzeal_spatial.so",
+        env_plan="AWZEAL_SPATIAL_PLAN",
+        plan_stems=["spatial-real", "spatial-depth-triplane"],
+        selftest_stem="spatial-selftest",
+        endpoints=["/v1/spatial/depth"],
+    ),
+    "doc": _spec(
+        module="awzeal_doc_engine",
+        cls="AwzealDocEngine",
+        so_name="libawzeal_doc.so",
+        env_plan="AWZEAL_DOC_PLAN",
+        plan_stems=["doc-ocr"],
+        selftest_stem="doc-selftest",
+        endpoints=["/v1/documents/parse"],
+    ),
+    "ts": _spec(
+        module="awzeal_ts_engine",
+        cls="AwzealTsEngine",
+        so_name="libawzeal_ts.so",
+        env_plan="AWZEAL_TS_PLAN",
+        plan_stems=["ts-chronos"],
+        selftest_stem="ts-selftest",
+        endpoints=["/v1/timeseries/forecast"],
+    ),
+    "a2f": _spec(
+        module="awzeal_a2f_engine",
+        cls="AwzealA2fEngine",
+        so_name="libawzeal_a2f.so",
+        env_plan="AWZEAL_A2F_PLAN",
+        plan_stems=["a2f-arkit52"],
+        selftest_stem="a2f-selftest",
+        endpoints=["/v1/a2f/blendshapes"],
+    ),
+    "flow": _spec(
+        module="awzeal_flow_engine",
+        cls="AwzealFlowEngine",
+        so_name="libawzeal_flow.so",
+        env_plan="AWZEAL_FLOW_PLAN",
+        plan_stems=["flow-rife"],
+        selftest_stem="flow-selftest",
+        endpoints=["/v1/flow/interpolate"],
+    ),
+    "tabular": _spec(
+        module="awzeal_tabular_engine",
+        cls="AwzealTabularEngine",
+        so_name="libawzeal_tabular.so",
+        env_plan="AWZEAL_TABULAR_PLAN",
+        plan_stems=["tabular-tabpfn"],
+        selftest_stem="tabular-selftest",
+        endpoints=["/v1/tabular/predict"],
+    ),
+    "gnn": _spec(
+        module="awzeal_gnn_engine",
+        cls="AwzealGnnEngine",
+        so_name="libawzeal_gnn.so",
+        env_plan="AWZEAL_GNN_PLAN",
+        plan_stems=["gnn-graph"],
+        selftest_stem="gnn-selftest",
+        endpoints=["/v1/gnn/analyze"],
+    ),
+    "codec": _spec(
+        module="awzeal_codec_engine",
+        cls="AwzealCodecEngine",
+        so_name="libawzeal_codec.so",
+        env_plan="AWZEAL_CODEC_PLAN",
+        plan_stems=["codec-mimi"],
+        selftest_stem="codec-selftest",
+        endpoints=["/v1/codec/roundtrip"],
+    ),
+    "seg": _spec(
+        module="awzeal_seg_engine",
+        cls="AwzealSegEngine",
+        so_name="libawzeal_seg.so",
+        env_plan="AWZEAL_SEG_PLAN",
+        plan_stems=["seg-matting"],
+        selftest_stem="seg-selftest",
+        endpoints=["/v1/seg/matte"],
+    ),
+    "bio": _spec(
+        module="awzeal_bio_engine",
+        cls="AwzealBioEngine",
+        so_name="libawzeal_bio.so",
+        env_plan="AWZEAL_BIO_PLAN",
+        plan_stems=["bio-wear"],
+        selftest_stem="bio-selftest",
+        endpoints=["/v1/bio/analyze"],
+    ),
+    "act": _spec(
+        module="awzeal_act_engine",
+        cls="AwzealActEngine",
+        so_name="libawzeal_act.so",
+        env_plan="AWZEAL_ACT_PLAN",
+        plan_stems=["act-policy"],
+        selftest_stem="act-selftest",
+        endpoints=["/v1/act/policy"],
+    ),
+    "worldmodel": _spec(
+        module="awzeal_worldmodel_engine",
+        cls="AwzealWorldModelEngine",
+        so_name="libawzeal_worldmodel.so",
+        env_plan="AWZEAL_WORLDMODEL_PLAN",
+        plan_stems=["wm-jepa"],
+        selftest_stem="wm-selftest",
+        endpoints=["/v1/worldmodel/rollout"],
+    ),
+    "mcts": _spec(
+        module="awzeal_mcts_engine",
+        cls="AwzealMctsEngine",
+        so_name="libawzeal_mcts.so",
+        env_plan="AWZEAL_MCTS_PLAN",
+        plan_stems=["mcts-puct"],
+        selftest_stem="mcts-selftest",
+        endpoints=["/v1/mcts/plan"],
+    ),
+    "worldengine": _spec(
+        module="awzeal_worldengine_engine",
+        cls="AwzealWorldEngine",
+        so_name="libawzeal_worldengine.so",
+        env_plan="AWZEAL_WORLDENGINE_PLAN",
+        plan_stems=["worldengine-physics"],
+        selftest_stem="worldengine-selftest",
+        endpoints=["/v1/worldengine/step"],
+    ),
+    "rerank": _spec(
+        module="awzeal_rerank_engine",
+        cls="AwzealRerankEngine",
+        so_name="libawzeal_rerank.so",
+        env_plan="AWZEAL_RERANK_PLAN",
+        plan_stems=["rerank-real", "rerank-crossenc"],
+        selftest_stem="rerank-selftest",
+        endpoints=["/v1/rerank"],
+    ),
+    "guard": _spec(
+        module="awzeal_guard_engine",
+        cls="AwzealGuardEngine",
+        so_name="libawzeal_guard.so",
+        env_plan="AWZEAL_GUARD_PLAN",
+        plan_stems=["guard-real", "guard-safety"],
+        selftest_stem="guard-selftest",
+        endpoints=["/v1/guard/check"],
+    ),
 }
 
 PLANE1_POST_ROUTES = frozenset(
@@ -290,9 +360,17 @@ def _json_safe(obj: Any) -> Any:
     return str(obj)
 
 
-def _decode_rgb_image(val: Any, default_h: int = 128, default_w: int = 128) -> np.ndarray:
-    """Decode base64 PNG/JPEG or nested RGB list, or synthesize a deterministic pattern if omitted."""
+def _decode_rgb_image(
+    val: Any,
+    default_h: int = 128,
+    default_w: int = 128,
+    *,
+    allow_synthetic: bool = False,
+) -> np.ndarray:
+    """Decode base64 PNG/JPEG or nested RGB list; fail closed (ValueError -> HTTP 400) if omitted."""
     if val is None:
+        if not allow_synthetic:
+            raise ValueError("image_b64 or rgb image input is required")
         yy, xx = np.mgrid[0:default_h, 0:default_w]
         r = ((xx * 255) // max(1, default_w - 1)).astype(np.uint8)
         g = ((yy * 255) // max(1, default_h - 1)).astype(np.uint8)
@@ -360,11 +438,37 @@ class Plane1Registry:
         sana_engine: Any = None,
         acestep_engine: Any = None,
         idle_unload_s: float = 60.0,
+        allow_selftest: bool | None = None,
+        sm_tag: str | None = None,
+        trt_version: str | None = None,
+        out_bonsai_dir: str | Path | None = None,
+        plan_cache_dir: str | Path | None = None,
+        auto_build_trt: bool | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._sana_engine = sana_engine
         self._acestep_engine = acestep_engine
         self._idle_unload_s = float(idle_unload_s)
+        self._allow_selftest = (
+            bool(allow_selftest)
+            if allow_selftest is not None
+            else os.environ.get("AWZEAL_ALLOW_SELFTEST", "").strip().lower()
+            in ("1", "true", "yes")
+        )
+        self._sm_tag = _normalize_sm_tag(sm_tag) if sm_tag else detect_gpu_sm_tag()
+        self._trt_version = trt_version if trt_version else detect_trt_version()
+        self._out_bonsai_dir = Path(out_bonsai_dir) if out_bonsai_dir else OUT_BONSAI_DIR
+        self._plan_cache_dir = (
+            Path(plan_cache_dir)
+            if plan_cache_dir
+            else Path(os.environ.get("AWZEAL_PLAN_CACHE_DIR", str(self._out_bonsai_dir / "plans")))
+        )
+        self._auto_build_trt = (
+            bool(auto_build_trt)
+            if auto_build_trt is not None
+            else os.environ.get("AWZEAL_AUTO_BUILD_TRT", "").strip().lower()
+            in ("1", "true", "yes")
+        )
         self._engines: dict[str, Any] = {}
         self._metrics: dict[str, dict[str, Any]] = {
             name: {"calls": 0, "last_latency_ms": None, "last_error": None, "last_ts": None}
@@ -372,25 +476,86 @@ class Plane1Registry:
         }
         self._showcase_last: dict[str, Any] | None = None
 
+    def _plan_candidates_for_stems(self, stems: list[str], selftest_stem: str | None) -> list[Path]:
+        cache_dir = plan_cache_key_dir(self._plan_cache_dir, self._sm_tag, self._trt_version)
+        ordered_stems = list(stems)
+        if self._allow_selftest and selftest_stem:
+            ordered_stems.append(selftest_stem)
+        cands: list[Path] = []
+        for stem in ordered_stems:
+            cands.append(cache_dir / f"{stem}-{self._sm_tag}.plan")
+            cands.append(self._out_bonsai_dir / f"{stem}-{self._sm_tag}.plan")
+            cands.append(cache_dir / f"{stem}.plan")
+            cands.append(self._out_bonsai_dir / f"{stem}.plan")
+        return cands
+
+    def _maybe_autobuild_plan(self, stems: list[str]) -> str | None:
+        if not self._auto_build_trt:
+            return None
+        trtexec = shutil.which("trtexec")
+        if not trtexec:
+            return None
+        cache_dir = plan_cache_key_dir(self._plan_cache_dir, self._sm_tag, self._trt_version)
+        for stem in stems:
+            onnx_path = self._out_bonsai_dir / f"{stem}.onnx"
+            if not onnx_path.is_file():
+                continue
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out_plan = cache_dir / f"{stem}-{self._sm_tag}.plan"
+            tmp_plan = cache_dir / f".{stem}-{self._sm_tag}.{os.getpid()}.tmp.plan"
+            try:
+                subprocess.run(
+                    [trtexec, f"--onnx={onnx_path}", f"--saveEngine={tmp_plan}", "--fp16"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=900,
+                )
+                tmp_plan.replace(out_plan)
+                _write_plan_sha256(out_plan)
+                return str(out_plan)
+            except Exception:
+                if tmp_plan.exists():
+                    try:
+                        tmp_plan.unlink()
+                    except OSError:
+                        pass
+        return None
+
     def _resolve_plan(self, name: str) -> str | None:
         spec = PLANE1_SPECS[name]
         env_val = os.environ.get(spec["env_plan"], "").strip()
-        if env_val and os.path.isfile(env_val):
-            return env_val
-        for cand in spec["plan_candidates"]:
-            if os.path.isfile(cand):
-                return cand
-        return None
+        if env_val:
+            if "selftest" in Path(env_val).name.lower() and not self._allow_selftest:
+                return None
+            p = Path(env_val)
+            if p.is_file() and _verify_plan_sha256(p):
+                return str(p)
+        for cand in self._plan_candidates_for_stems(spec["plan_stems"], spec.get("selftest_stem")):
+            if cand.is_file() and _verify_plan_sha256(cand):
+                return str(cand)
+        return self._maybe_autobuild_plan(spec["plan_stems"])
+
+    def _resolve_so(self, name: str) -> str:
+        spec = PLANE1_SPECS[name]
+        so_name = spec.get("so_name")
+        if so_name:
+            return str(self._out_bonsai_dir / so_name)
+        return str(spec["so"])
 
     def _get_engine(self, name: str) -> Any:
         spec = PLANE1_SPECS[name]
-        so_path = spec["so"]
+        so_path = self._resolve_so(name)
         if not os.path.isfile(so_path):
             raise Plane1UnavailableError(f"Plane-1 binary not present: {so_path}")
         plan_path = self._resolve_plan(name)
         if not plan_path:
+            expected_cache = plan_cache_key_dir(
+                self._plan_cache_dir, self._sm_tag, self._trt_version
+            )
             raise Plane1UnavailableError(
-                f"Plane-1 {name} .plan not mounted (set {spec['env_plan']} or mount {spec['plan_candidates'][-1]})"
+                f"Plane-1 {name} TensorRT .plan not available for ({self._sm_tag}, {self._trt_version}); "
+                f"set {spec['env_plan']} or place weights in {expected_cache}"
             )
         with self._lock:
             eng = self._engines.get(name)
@@ -482,15 +647,16 @@ class Plane1Registry:
 
     def _resolve_acestep_plan(self) -> str | None:
         env_val = os.environ.get("AWZEAL_ACESTEP_PLAN", "").strip()
-        if env_val and os.path.isfile(env_val):
-            return env_val
-        for cand in (
-            str(OUT_BONSAI_DIR / "acestep-v15-turbo-sm120.plan"),
-            str(OUT_BONSAI_DIR / "acestep-selftest-sm120.plan"),
-        ):
-            if os.path.isfile(cand):
-                return cand
-        return None
+        if env_val:
+            if "selftest" in Path(env_val).name.lower() and not self._allow_selftest:
+                return None
+            p = Path(env_val)
+            if p.is_file() and _verify_plan_sha256(p):
+                return str(p)
+        for cand in self._plan_candidates_for_stems(["acestep-v15-turbo"], "acestep-selftest"):
+            if cand.is_file() and _verify_plan_sha256(cand):
+                return str(cand)
+        return self._maybe_autobuild_plan(["acestep-v15-turbo"])
 
     def _record(self, name: str, dt_ms: float, error: str | None = None) -> None:
         m = self._metrics[name]
@@ -550,7 +716,7 @@ class Plane1Registry:
             }
 
         for name, spec in PLANE1_SPECS.items():
-            so_file = spec["so"]
+            so_file = self._resolve_so(name)
             so_ok = os.path.isfile(so_file)
             plan_p = self._resolve_plan(name)
             plan_ok = bool(plan_p and os.path.isfile(plan_p))
@@ -592,7 +758,11 @@ class Plane1Registry:
 
         return {
             "ok": True,
-            "plane": "plane1-cuda-trt10.13",
+            "plane": f"plane1-cuda-{self._trt_version}",
+            "sm_tag": self._sm_tag,
+            "trt_version": self._trt_version,
+            "allow_selftest": self._allow_selftest,
+            "plan_cache_dir": str(plan_cache_key_dir(self._plan_cache_dir, self._sm_tag, self._trt_version)),
             "cartridge_count": len(cartridges),
             "so_present_count": so_present_count,
             "plan_present_count": plan_present_count,
@@ -685,8 +855,14 @@ class Plane1Registry:
     def handle_spatial_depth(self, req: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
+            allow_syn = bool(req.get("_allow_synthetic", False))
+            rgb = _decode_rgb_image(
+                req.get("image_b64") or req.get("rgb"),
+                128,
+                128,
+                allow_synthetic=allow_syn,
+            )
             eng = self._get_engine("spatial")
-            rgb = _decode_rgb_image(req.get("image_b64") or req.get("rgb"), 128, 128)
             res = eng.infer_spatial_payload(
                 rgb,
                 fov_deg=float(req["fov_deg"]) if req.get("fov_deg") is not None else None,
@@ -706,8 +882,14 @@ class Plane1Registry:
     def handle_documents_parse(self, req: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
+            allow_syn = bool(req.get("_allow_synthetic", False))
+            rgb = _decode_rgb_image(
+                req.get("image_b64") or req.get("rgb"),
+                256,
+                256,
+                allow_synthetic=allow_syn,
+            )
             eng = self._get_engine("doc")
-            rgb = _decode_rgb_image(req.get("image_b64") or req.get("rgb"), 256, 256)
             conf_thresh = float(req.get("conf_thresh", 0.5))
             res = eng.parse_document(rgb, conf_thresh=conf_thresh)
             dt = (time.perf_counter() - t0) * 1000.0
@@ -774,11 +956,19 @@ class Plane1Registry:
     def handle_flow_interpolate(self, req: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
-            eng = self._get_engine("flow")
-            f0 = _decode_rgb_image(req.get("frame0_b64") or req.get("frame0"), 128, 128)
-            f1 = _decode_rgb_image(req.get("frame1_b64") or req.get("frame1"), 128, 128)
-            if req.get("frame1_b64") is None and req.get("frame1") is None:
+            allow_syn = bool(req.get("_allow_synthetic", False))
+            raw0 = req.get("frame0_b64") if req.get("frame0_b64") is not None else req.get("frame0")
+            raw1 = req.get("frame1_b64") if req.get("frame1_b64") is not None else req.get("frame1")
+            if raw0 is None and not allow_syn:
+                raise ValueError("frame0_b64/frame0 and frame1_b64/frame1 are required")
+            f0 = _decode_rgb_image(raw0, 128, 128, allow_synthetic=allow_syn)
+            if raw1 is None:
+                if not allow_syn:
+                    raise ValueError("frame1_b64/frame1 is required")
                 f1 = np.roll(f0, shift=4, axis=1)
+            else:
+                f1 = _decode_rgb_image(raw1, 128, 128, allow_synthetic=allow_syn)
+            eng = self._get_engine("flow")
             factor = int(req.get("factor", 2))
             res = eng.interpolate_payload(f0, f1, factor=factor)
             dt = (time.perf_counter() - t0) * 1000.0
@@ -902,8 +1092,14 @@ class Plane1Registry:
     def handle_seg_matte(self, req: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
+            allow_syn = bool(req.get("_allow_synthetic", False))
+            rgb = _decode_rgb_image(
+                req.get("image_b64") or req.get("rgb"),
+                128,
+                128,
+                allow_synthetic=allow_syn,
+            )
             eng = self._get_engine("seg")
-            rgb = _decode_rgb_image(req.get("image_b64") or req.get("rgb"), 128, 128)
             points = req.get("points") or [[64.0, 64.0]]
             point_labels = req.get("point_labels") or [1]
             boxes = req.get("boxes")
@@ -1352,9 +1548,9 @@ class Plane1Registry:
         # Optional: remaining 4 modalities when include_all=True
         if include_all:
             for extra_key, fn in (
-                ("spatial_depth", lambda: self.handle_spatial_depth({})),
-                ("doc_parse", lambda: self.handle_documents_parse({})),
-                ("flow_interp", lambda: self.handle_flow_interpolate({})),
+                ("spatial_depth", lambda: self.handle_spatial_depth({"_allow_synthetic": True})),
+                ("doc_parse", lambda: self.handle_documents_parse({"_allow_synthetic": True})),
+                ("flow_interp", lambda: self.handle_flow_interpolate({"_allow_synthetic": True})),
                 ("tabular_pred", lambda: self.handle_tabular_predict({})),
             ):
                 t0 = time.perf_counter()

@@ -187,6 +187,12 @@ int     bz_mmproj_dims(int *out_patch, int *out_merge, int *out_proj_dim, int *o
 int     bz_mmproj_encode_rgb(const float *rgb_chw, int width, int height,
                              float *out_embd_f32, int *out_nx, int *out_ny);
 
+/* Versioned C ABI contract verified at dlopen by zeal-ffi (#044) */
+#define BZ_ABI_VERSION 1
+int     bz_abi_version(void);
+int     bz_abi_struct_sizes(size_t *out_wt, size_t *out_layer,
+                            size_t *out_model, size_t *out_gpu_hooks);
+
 #ifdef __cplusplus
 }
 #endif

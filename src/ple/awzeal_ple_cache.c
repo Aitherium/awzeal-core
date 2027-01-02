@@ -1078,3 +1078,7 @@ int32_t awzeal_sample_logits_f32(
     if (cands != stack_cands) free(cands);
     return chosen;
 }
+
+/* Canonical C ABI version contract verified at dlopen by zeal-ffi (#044). */
+int ple_cache_abi_version(void) { return 1; }
+

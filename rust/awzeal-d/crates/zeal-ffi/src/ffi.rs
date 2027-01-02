@@ -179,7 +179,56 @@ pub type FnQ4GetMoeRouting = unsafe extern "C" fn(
 pub type FnQ4ResetMoeRouting = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 pub type FnQ4RoutingGraphSlotsUsed = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
 pub type FnQ4AbiVersion = unsafe extern "C" fn() -> c_int;
+pub type FnBzAbiVersion = unsafe extern "C" fn() -> c_int;
+pub type FnBzAbiStructSizes = unsafe extern "C" fn(
+    out_wt: *mut usize,
+    out_layer: *mut usize,
+    out_model: *mut usize,
+    out_gpu_hooks: *mut usize,
+) -> c_int;
+pub type FnPleCacheAbiVersion = unsafe extern "C" fn() -> c_int;
 pub type FnQ4UnifiedFeatures = unsafe extern "C" fn(handle: *mut c_void) -> c_int;
+
+/// Expected C ABI versions matching canonical headers (`awzeal_qwen4_v2.h`, `bonsai.h`, `awzeal_ple_cache.h`).
+pub const EXPECTED_Q4_ABI_VERSION: c_int = 2;
+pub const EXPECTED_Q4_UNIFIED_ABI_VERSION: c_int = 1;
+pub const EXPECTED_BZ_ABI_VERSION: c_int = 1;
+pub const EXPECTED_PLE_CACHE_ABI_VERSION: c_int = 1;
+
+fn allow_legacy_unversioned_abi() -> bool {
+    matches!(
+        std::env::var("AWZEAL_ALLOW_LEGACY_UNVERSIONED_ABI").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+unsafe fn verify_abi_version(
+    lib: &Library,
+    path: &Path,
+    sym_name: &'static str,
+    sym_bytes: &'static [u8],
+    expected: c_int,
+) -> Result<()> {
+    match load_opt::<FnQ4AbiVersion>(lib, sym_bytes) {
+        Some(fn_ver) => {
+            let actual = fn_ver();
+            if actual != expected {
+                return Err(ZealError::AbiMismatch {
+                    lib: path.display().to_string(),
+                    expected: format!("{sym_name}=={expected}"),
+                    actual: format!("{actual}"),
+                });
+            }
+            Ok(())
+        }
+        None if allow_legacy_unversioned_abi() => Ok(()),
+        None => Err(ZealError::AbiMismatch {
+            lib: path.display().to_string(),
+            expected: format!("{sym_name}=={expected}"),
+            actual: format!("missing symbol `{sym_name}`"),
+        }),
+    }
+}
 
 pub type FnQ4RouteStatsEnable = unsafe extern "C" fn(handle: *mut c_void, on: c_int) -> c_int;
 pub type FnQ4RouteStatsReset = unsafe extern "C" fn(handle: *mut c_void);
@@ -1361,6 +1410,23 @@ impl AwzealLib {
         };
 
         unsafe {
+            verify_abi_version(
+                &lib,
+                &path_buf,
+                "q4_abi_version",
+                b"q4_abi_version\0",
+                EXPECTED_Q4_ABI_VERSION,
+            )?;
+            if let Some(u_ver) = load_opt::<FnQ4AbiVersion>(&lib, b"q4_unified_abi\0") {
+                let actual = u_ver();
+                if actual != EXPECTED_Q4_UNIFIED_ABI_VERSION {
+                    return Err(ZealError::AbiMismatch {
+                        lib: path_buf.display().to_string(),
+                        expected: format!("q4_unified_abi=={EXPECTED_Q4_UNIFIED_ABI_VERSION}"),
+                        actual: format!("{actual}"),
+                    });
+                }
+            }
             let this = Self {
                 path: path_buf,
                 q4_create_v2: load_req(&lib, "q4_create_v2", b"q4_create_v2\0")?,
@@ -1759,6 +1825,40 @@ impl BonsaiLib {
                 .map_err(|e| ZealError::Library(format!("dlopen({}) failed: {e}", path_buf.display())))?
         };
         unsafe {
+            verify_abi_version(
+                &lib,
+                &path_buf,
+                "bz_abi_version",
+                b"bz_abi_version\0",
+                EXPECTED_BZ_ABI_VERSION,
+            )?;
+            match load_opt::<FnBzAbiStructSizes>(&lib, b"bz_abi_struct_sizes\0") {
+                Some(fn_sizes) => {
+                    let (mut wt, mut layer, mut model, mut gpu_hooks) = (0usize, 0usize, 0usize, 0usize);
+                    let rc = fn_sizes(&mut wt, &mut layer, &mut model, &mut gpu_hooks);
+                    let exp = (
+                        std::mem::size_of::<BzWtDesc>(),
+                        std::mem::size_of::<BzLayerDesc>(),
+                        std::mem::size_of::<BzModelDesc>(),
+                        std::mem::size_of::<BzGpuHooks>(),
+                    );
+                    if rc != 0 || (wt, layer, model, gpu_hooks) != exp {
+                        return Err(ZealError::AbiMismatch {
+                            lib: path_buf.display().to_string(),
+                            expected: format!("struct_sizes={exp:?}"),
+                            actual: format!("rc={rc}, sizes=({wt}, {layer}, {model}, {gpu_hooks})"),
+                        });
+                    }
+                }
+                None if allow_legacy_unversioned_abi() => {}
+                None => {
+                    return Err(ZealError::AbiMismatch {
+                        lib: path_buf.display().to_string(),
+                        expected: "bz_abi_struct_sizes symbol".to_string(),
+                        actual: "missing symbol `bz_abi_struct_sizes`".to_string(),
+                    });
+                }
+            }
             let bz_set_gpu_hooks = load_opt(&lib, b"bz_set_gpu_hooks\0")
                 .or_else(|| load_opt(&lib, b"bonsai_set_gpu_hooks\0"))
                 .ok_or(ZealError::MissingSymbol("bz_set_gpu_hooks"))?;
@@ -1938,6 +2038,13 @@ impl PleCacheLib {
                 .map_err(|e| ZealError::Library(format!("dlopen({}) failed: {e}", path_buf.display())))?
         };
         unsafe {
+            verify_abi_version(
+                &lib,
+                &path_buf,
+                "ple_cache_abi_version",
+                b"ple_cache_abi_version\0",
+                EXPECTED_PLE_CACHE_ABI_VERSION,
+            )?;
             let this = Self {
                 path: path_buf,
                 ple_cache_create: load_req(&lib, "ple_cache_create", b"ple_cache_create\0")?,
@@ -2232,5 +2339,63 @@ mod tests {
         assert_eq!(std::mem::size_of::<BzLayerDesc>(), 408);
         assert_eq!(std::mem::size_of::<BzModelDesc>(), 26528);
         assert_eq!(std::mem::size_of::<BzGpuHooks>(), 80);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compile_temp_so(tag: &str, c_src: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zeal_ffi_abi_test_{}_{}",
+            std::process::id(),
+            tag
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let c_path = dir.join("stub.c");
+        let so_path = dir.join("libstub.so");
+        std::fs::write(&c_path, c_src).expect("write stub.c");
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(&so_path)
+            .arg(&c_path)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed for {tag}");
+        so_path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn injected_abi_version_bump_fails_closed_at_dlopen() {
+        let bad_q4 = compile_temp_so("bad_q4", "int q4_abi_version(void) { return 999; }\n");
+        let err = AwzealLib::load(&bad_q4).expect_err("mismatched q4 ABI must fail closed");
+        assert!(matches!(err, ZealError::AbiMismatch { .. }), "got {err:?}");
+
+        let bad_bz = compile_temp_so("bad_bz", "int bz_abi_version(void) { return 999; }\n");
+        let err = match BonsaiLib::load(&bad_bz) {
+            Err(e) => e,
+            Ok(_) => panic!("mismatched bonsai ABI must fail closed"),
+        };
+        assert!(matches!(err, ZealError::AbiMismatch { .. }), "got {err:?}");
+
+        let bad_bz_sz = compile_temp_so(
+            "bad_bz_sz",
+            "#include <stddef.h>\n\
+             int bz_abi_version(void) { return 1; }\n\
+             int bz_abi_struct_sizes(size_t *a, size_t *b, size_t *c, size_t *d) {\n\
+               *a = 99; *b = 408; *c = 26528; *d = 80; return 0;\n\
+             }\n",
+        );
+        let err = match BonsaiLib::load(&bad_bz_sz) {
+            Err(e) => e,
+            Ok(_) => panic!("mismatched bonsai struct sizes must fail closed"),
+        };
+        assert!(matches!(err, ZealError::AbiMismatch { .. }), "got {err:?}");
+
+        let bad_ple = compile_temp_so(
+            "bad_ple",
+            "int ple_cache_abi_version(void) { return 42; }\n",
+        );
+        let err =
+            PleCacheLib::load(&bad_ple).expect_err("mismatched ple_cache ABI must fail closed");
+        assert!(matches!(err, ZealError::AbiMismatch { .. }), "got {err:?}");
     }
 }
